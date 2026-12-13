@@ -911,13 +911,21 @@ fn main() {
         .init();
 
     gpui_platform::application().run(|cx: &mut App| {
+        cx.activate(true);
         let bounds = Bounds::centered(None, gpui::size(px(1200.0), px(760.0)), cx);
-        let _ = cx.open_window(
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Lyra v2 — Liquid Glass Studio".into()),
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
                 ..Default::default()
             },
             |_, cx| cx.new(|_| LyraStudio::new()),
-        );
+        )
+        .detach();
     });
 }
