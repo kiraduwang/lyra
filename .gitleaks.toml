@@ -28,6 +28,7 @@ paths = [
   '''^config\.example\.toml$''',
   '''^target/''',
   '''^\.venv/''',
+  '''^workers/audio-cpp/bin/''',
 ]
 regexes = [
   '''sk-your-openai-key-stored-in-windows-credential-manager''',
