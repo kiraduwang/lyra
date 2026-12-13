@@ -16,6 +16,7 @@ disk_cache_lru_mb = 2048
 mode = "wasapi_shared" # "wasapi_shared" | "reaper_engine"
 sample_rate = 48000
 ring_buffer_frames = 4096
+instrument_policy = "real_vst3_or_isolated_stems_only"
 
 [astra]
 model = "gpt-6.3-astra"
@@ -25,13 +26,14 @@ max_auto_polish_passes = 2
 session_spend_cap_usd = 5.00
 
 [backend]
-mode = "local_cpu_gguf" # "local_cpu_gguf" | "colab_l4_gpu" | "colab_t4_gpu" | "local_gpu_auto"
+mode = "colab_l4_gpu" # Primary default: "colab_l4_gpu" (ACE Music) | "local_cpu_gguf" | "colab_t4_gpu" | "local_gpu_auto"
 ace_draft_chunk_secs = 30.72
 ace_draft_quant = "Q4_0"
 ace_final_quant = "Q8_0"
 
 [colab_gpu]
-monthly_compute_units = 100.0
+monthly_compute_units = 200.0
+cu_per_30s_song = 0.38
 warn_at_unit_pct = 35
 hard_stop_at_unit_pct = 50
 l4_units_per_hour = 5.0

@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,7 +227,11 @@ pub struct WasapiWavPlayer {
     playing: Arc<AtomicBool>,
     loop_on: Arc<AtomicBool>,
     cursor: Arc<AtomicUsize>,
+    pending_seek: Arc<AtomicUsize>,
     total_frames: usize,
+    sample_rate: u32,
+    level_l: Arc<AtomicU32>,
+    level_r: Arc<AtomicU32>,
 }
 
 impl WasapiWavPlayer {
@@ -296,23 +300,41 @@ impl WasapiWavPlayer {
         let playing = Arc::new(AtomicBool::new(false));
         let loop_on = Arc::new(AtomicBool::new(true));
         let cursor = Arc::new(AtomicUsize::new(0));
+        let pending_seek = Arc::new(AtomicUsize::new(usize::MAX));
+        let level_l = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let level_r = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
 
         let p_flag = playing.clone();
         let l_flag = loop_on.clone();
         let cur = cursor.clone();
+        let p_seek = pending_seek.clone();
+        let lvl_l = level_l.clone();
+        let lvl_r = level_r.clone();
         let data = pcm.clone();
 
         let stream = device.build_output_stream(
             &out_cfg.into(),
             move |out: &mut [f32], _| {
+                let req_seek = p_seek.swap(usize::MAX, Ordering::AcqRel);
+                if req_seek != usize::MAX {
+                    cur.store(req_seek.min(data.len().saturating_sub(1)), Ordering::Release);
+                }
                 if !p_flag.load(Ordering::Relaxed) || data.is_empty() {
                     for s in out.iter_mut() {
                         *s = 0.0;
                     }
+                    lvl_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    lvl_r.store(0.0_f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
-                let mut pos = cur.load(Ordering::Relaxed);
+                let mut pos = if req_seek != usize::MAX {
+                    req_seek.min(data.len().saturating_sub(1))
+                } else {
+                    cur.load(Ordering::Relaxed)
+                };
                 let looping = l_flag.load(Ordering::Relaxed);
+                let mut max_l = 0.0_f32;
+                let mut max_r = 0.0_f32;
                 for frame in out.chunks_mut(out_ch) {
                     if pos >= data.len() {
                         if looping {
@@ -326,6 +348,8 @@ impl WasapiWavPlayer {
                         }
                     }
                     let [l, r] = data[pos];
+                    max_l = max_l.max(l.abs());
+                    max_r = max_r.max(r.abs());
                     if out_ch >= 2 {
                         frame[0] = l;
                         frame[1] = r;
@@ -338,6 +362,14 @@ impl WasapiWavPlayer {
                     pos += 1;
                 }
                 cur.store(pos, Ordering::Relaxed);
+                let clamped_l = max_l.min(1.0);
+                let clamped_r = max_r.min(1.0);
+                let _ = lvl_l.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                    Some(f32::from_bits(prev).max(clamped_l).to_bits())
+                });
+                let _ = lvl_r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                    Some(f32::from_bits(prev).max(clamped_r).to_bits())
+                });
             },
             |err| eprintln!("[lyra-audio] WASAPI stream error: {err}"),
             None,
@@ -349,7 +381,11 @@ impl WasapiWavPlayer {
             playing,
             loop_on,
             cursor,
+            pending_seek,
             total_frames,
+            sample_rate: out_sr.max(1),
+            level_l,
+            level_r,
         })
     }
 
@@ -358,6 +394,10 @@ impl WasapiWavPlayer {
             self.cursor.store(0, Ordering::Relaxed);
         }
         self.playing.store(play, Ordering::Relaxed);
+        if !play {
+            self.level_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.level_r.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -370,6 +410,46 @@ impl WasapiWavPlayer {
 
     pub fn total_frames(&self) -> usize {
         self.total_frames
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.total_frames == 0 {
+            return 0.0;
+        }
+        (self.cursor.load(Ordering::Relaxed) as f32 / self.total_frames as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn position_secs(&self) -> (f32, f32) {
+        let sr = self.sample_rate as f32;
+        let cur = self.cursor.load(Ordering::Relaxed) as f32 / sr;
+        let tot = self.total_frames as f32 / sr;
+        (cur, tot)
+    }
+
+    pub fn seek_fraction(&self, frac: f32) {
+        let target = ((frac.clamp(0.0, 1.0) * self.total_frames as f32) as usize)
+            .min(self.total_frames.saturating_sub(1));
+        self.pending_seek.store(target, Ordering::Release);
+        if !self.is_playing() {
+            self.cursor.store(target, Ordering::Release);
+        }
+    }
+
+    pub fn decay_levels(&self, factor: f32) {
+        let f = factor.clamp(0.0, 1.0);
+        let _ = self.level_l.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+            Some((f32::from_bits(prev) * f).to_bits())
+        });
+        let _ = self.level_r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+            Some((f32::from_bits(prev) * f).to_bits())
+        });
+    }
+
+    pub fn live_levels(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.level_l.load(Ordering::Relaxed)),
+            f32::from_bits(self.level_r.load(Ordering::Relaxed)),
+        )
     }
 }
 

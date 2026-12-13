@@ -71,15 +71,21 @@ pub struct ColabUnitBudget {
 impl Default for ColabUnitBudget {
     fn default() -> Self {
         Self {
-            monthly_units: 100.0,
+            monthly_units: 200.0, // Google AI Pro: 200 CU/month (~500 songs @ 0.38 CU/30s)
             used_units: 0.0,
             warn_pct: 35,
-            hard_stop_pct: 50,
+            hard_stop_pct: 50, // 50% safety cap = 100 CU/month (~263 songs, $0 overage)
         }
     }
 }
 
 impl ColabUnitBudget {
+    pub const CU_PER_30S_ACE_L4: f64 = 0.38;
+
+    pub fn remaining_safe_songs(&self) -> u32 {
+        let rem_cu = (self.hard_stop_units() - self.used_units).max(0.0);
+        (rem_cu / Self::CU_PER_30S_ACE_L4).floor() as u32
+    }
     pub fn hard_stop_units(&self) -> f64 {
         self.monthly_units * (self.hard_stop_pct.min(100) as f64 / 100.0)
     }
@@ -175,9 +181,9 @@ mod tests {
 
     #[test]
     fn colab_unit_budget_enforces_50_percent_hard_stop() {
-        let mut b = ColabUnitBudget::default(); // 100 units, 50% stop = 50 units
-        assert!(b.record_usage(36.0).is_ok());
+        let mut b = ColabUnitBudget::default(); // 200 CU/mo, 50% stop = 100 CU (~263 songs)
+        assert!(b.record_usage(72.0).is_ok());
         assert!(b.is_warning());
-        assert!(b.record_usage(15.0).is_err());
+        assert!(b.record_usage(30.0).is_err());
     }
 }
