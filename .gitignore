@@ -20,6 +20,7 @@ crash_dumps/
 # Build artifacts & virtualenvs
 target/
 .venv/
+workers/audio-cpp/bin/
 __pycache__/
 *.pyc
 .pytest_cache/
