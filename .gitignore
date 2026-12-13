@@ -1,0 +1,51 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*credentials*.json
+*service-account*.json
+*secret*
+config.toml
+!config.example.toml
+
+# Logs & crash dumps
+*.log
+crash_dumps/
+*.dmp
+
+# Build artifacts & virtualenvs
+target/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# AI models, weights, audio media & caches
+models/
+*.gguf
+*.ckpt
+*.safetensors
+*.onnx
+brains/*.wav
+brains/*.mp3
+brains/*.flac
+samples/
+references/
+exports/
+.peaks/
+*.peaks
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

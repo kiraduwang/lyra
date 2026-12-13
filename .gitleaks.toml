@@ -1,0 +1,35 @@
+title = "Lyra Zero-Leak Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "windows-user-profile-path"
+description = "Prevent leaking local Windows user profile paths and usernames"
+regex = '''(?i)[A-Z]:[/\\]Users[/\\][A-Za-z0-9._-]+'''
+tags = ["pii", "local-path"]
+
+[[rules]]
+id = "openai-api-key-strict"
+description = "Block OpenAI API keys (sk- / sk-proj-)"
+regex = '''sk-(?:proj-)?[A-Za-z0-9_-]{20,}'''
+tags = ["key", "openai"]
+
+[[rules]]
+id = "gcp-private-key-id"
+description = "Block GCP service account private key JSON fields"
+regex = '''"private_key_id"\s*:\s*"[a-f0-9]{20,}"'''
+tags = ["key", "gcp"]
+
+[allowlist]
+description = "Allow sanitized example placeholders and gitignored build dirs only"
+paths = [
+  '''^\.env\.example$''',
+  '''^config\.example\.toml$''',
+  '''^target/''',
+  '''^\.venv/''',
+]
+regexes = [
+  '''sk-your-openai-key-stored-in-windows-credential-manager''',
+  '''C:\\Users\\<you>''',
+]

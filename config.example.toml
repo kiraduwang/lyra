@@ -1,0 +1,46 @@
+# Lyra Sanitized Configuration Template
+# Copy to config.toml locally (gitignored) to override defaults.
+
+[ui]
+theme = "liquid_glass_dark"
+default_fps = 60
+allow_120fps = true
+pause_when_unfocused = true
+
+[resources]
+idle_worker_ttl_secs = 90
+cpu_worker_threads = 6 # physical_cores - 2 on 8C/16T CPU
+disk_cache_lru_mb = 2048
+
+[audio]
+mode = "wasapi_shared" # "wasapi_shared" | "reaper_engine"
+sample_rate = 48000
+ring_buffer_frames = 4096
+
+[astra]
+model = "gpt-6.3-astra"
+default_reasoning_effort = "medium"
+listen_window_secs = 14
+max_auto_polish_passes = 2
+session_spend_cap_usd = 5.00
+
+[backend]
+mode = "local_cpu_gguf" # "local_cpu_gguf" | "cloud_run_l4" | "local_gpu_auto"
+ace_draft_chunk_secs = 30.72
+ace_draft_quant = "Q4_0"
+ace_final_quant = "Q8_0"
+
+[cloud_run]
+region = "us-central1"
+service_name = "lyra-l4-service"
+lora_job_name = "lyra-l4-lora-job"
+proxy_bind = "127.0.0.1:8790"
+estimated_hourly_usd = 1.08
+monthly_credit_allowance_usd = 10.00
+warn_at_credit_pct = 35
+hard_stop_at_credit_pct = 50
+stop_cloud_on_app_exit = true
+
+[reaper]
+mcp_package = "twelvetake-reaper-mcp==1.13.0"
+transport = "stdio"

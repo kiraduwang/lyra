@@ -1,0 +1,23 @@
+[package]
+name = "lyra-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lyra"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+lyra-audio = { path = "../lyra-audio" }
+lyra-backend = { path = "../lyra-backend" }
+lyra-brain = { path = "../lyra-brain" }
+lyra-composer = { path = "../lyra-composer" }
+lyra-core = { path = "../lyra-core" }
+lyra-midi = { path = "../lyra-midi" }
+lyra-reaper = { path = "../lyra-reaper" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

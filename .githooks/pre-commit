@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -e
+
+GITLEAKS_BIN=""
+if command -v gitleaks >/dev/null 2>&1; then
+  GITLEAKS_BIN="gitleaks"
+elif [ -x "$HOME/.local/bin/gitleaks.exe" ]; then
+  GITLEAKS_BIN="$HOME/.local/bin/gitleaks.exe"
+elif [ -x "$HOME/.local/bin/gitleaks" ]; then
+  GITLEAKS_BIN="$HOME/.local/bin/gitleaks"
+else
+  echo "[LYRA SECURITY] ERROR: gitleaks not found. Commit blocked."
+  exit 1
+fi
+
+"$GITLEAKS_BIN" protect --staged --redact --verbose --config .gitleaks.toml

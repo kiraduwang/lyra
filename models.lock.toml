@@ -1,0 +1,13 @@
+# Lyra Pre-Verified Model Weights Lockfile
+# Runtime auto-downloads are disabled. Every model file must have a verified
+# official URL, license, and SHA-256 checksum approved before download.
+
+version = 1
+
+# Entries populated in Phase 2 after explicit model verification:
+# [[models]]
+# id = "ace-music-v1-flash-q4_0"
+# source = "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF"
+# filename = "ace-music-v1-flash-q4_0.gguf"
+# license = "verify-before-download"
+# sha256 = "TBD"

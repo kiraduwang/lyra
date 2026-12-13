@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lyra-core",
+    "crates/lyra-midi",
+    "crates/lyra-audio",
+    "crates/lyra-reaper",
+    "crates/lyra-composer",
+    "crates/lyra-brain",
+    "crates/lyra-backend",
+    "crates/lyra-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+cpal = "0.15"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+hound = "3.5"
+keyring = { version = "3.6", features = ["windows-native"] }
+midir = "0.10"
+midly = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustfft = "6.2"
+secrecy = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
