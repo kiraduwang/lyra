@@ -4,10 +4,18 @@
 
 version = 1
 
-# Entries populated in Phase 2 after explicit model verification:
-# [[models]]
-# id = "ace-music-v1-flash-q4_0"
-# source = "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF"
-# filename = "ace-music-v1-flash-q4_0.gguf"
-# license = "verify-before-download"
-# sha256 = "TBD"
+[[models]]
+id = "ace-music-v1-flash-q4_0"
+source = "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/main/ace-music-v1-flash-q4_0.gguf"
+filename = "ace-music-v1-flash-q4_0.gguf"
+size_gb = 4.55
+role = "30.72s hook-first local CPU draft (audio.cpp v0.9.8)"
+sha256 = "6c29a9a25f1f4f4d303f36437f0a7055d4ecffcedb7d6a8885d61370fb66b9b3"
+
+[[models]]
+id = "ace-music-v1-flash-q8_0"
+source = "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/main/ace-music-v1-flash-q8_0.gguf"
+filename = "ace-music-v1-flash-q8_0.gguf"
+size_gb = 6.31
+role = "Full-song local/Colab render on winning hooks"
+sha256 = "ba4214d5165a7868c36971936d96da79d521d120c6bbadaa79bf7952400ea485"

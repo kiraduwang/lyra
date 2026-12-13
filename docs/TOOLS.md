@@ -18,3 +18,6 @@ All 12 tools below are strictly validated in Rust (`lyra-composer::validate_tool
 | 10 | `bounce_listen_window` | `bar_start < bar_end <= 2048` (opt-in "Let Lyra Listen" only) |
 | 11 | `match_genre_brain` | `brain_name`, `strength: 0.0..=1.0` |
 | 12 | `undo_last_block` | none |
+| 13 | `generate_vital_preset` | `preset_name` (1..64 safe chars), `sound_description`, `vital_json` (validated JSON written inside song folder for `Vital.vst3`) |
+| 14 | `create_jsfx_effect` | `effect_name` (1..64 safe chars), `target_stem`, `jsfx_code` (sandboxed REAPER JSFX DSP script, no file/system I/O) |
+| 15 | `tune_vocals` | `track_id: 1..=256`, `key`, `scale`, `correction_speed_ms: 5.0..=250.0` (drives REAPER built-in ReaTune) |

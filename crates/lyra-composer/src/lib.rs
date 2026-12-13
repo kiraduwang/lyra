@@ -122,6 +122,22 @@ pub enum MusicalToolCall {
         brain_name: String,
         strength: f32,
     },
+    GenerateVitalPreset {
+        preset_name: String,
+        sound_description: String,
+        vital_json: Value,
+    },
+    CreateJsfxEffect {
+        effect_name: String,
+        target_stem: String,
+        jsfx_code: String,
+    },
+    TuneVocals {
+        track_id: u32,
+        key: String,
+        scale: String,
+        correction_speed_ms: f32,
+    },
     UndoLastBlock,
 }
 
@@ -255,6 +271,33 @@ pub fn validate_tool_call(call: &MusicalToolCall) -> Result<()> {
                 bail!("strength out of range (0.0..=1.0)");
             }
         }
+        MusicalToolCall::GenerateVitalPreset { preset_name, vital_json, .. } => {
+            if preset_name.trim().is_empty() || preset_name.len() > 64 || preset_name.contains("..") {
+                bail!("invalid preset_name");
+            }
+            if !vital_json.is_object() {
+                bail!("vital_json must be a JSON object");
+            }
+        }
+        MusicalToolCall::CreateJsfxEffect { effect_name, target_stem, jsfx_code } => {
+            if effect_name.trim().is_empty() || effect_name.len() > 64 || effect_name.contains("..") {
+                bail!("invalid effect_name");
+            }
+            if target_stem.trim().is_empty() || jsfx_code.trim().is_empty() {
+                bail!("target_stem and jsfx_code are required");
+            }
+            if jsfx_code.contains("file_open") {
+                bail!("JSFX scripts created by composer may not perform arbitrary file I/O");
+            }
+        }
+        MusicalToolCall::TuneVocals { track_id, correction_speed_ms, .. } => {
+            if *track_id == 0 || *track_id > 256 {
+                bail!("track_id out of range (1..=256)");
+            }
+            if !(5.0..=250.0).contains(correction_speed_ms) {
+                bail!("correction_speed_ms out of range (5..=250)");
+            }
+        }
         MusicalToolCall::UndoLastBlock => {}
     }
     Ok(())
@@ -311,6 +354,9 @@ pub fn composer_musical_tools() -> Value {
         { "name": "write_performance_fx", "description": "Write 2-Bar Drop, Tape Brake, or Vocal Ghost automation on target_stem with intensity and curve." },
         { "name": "bounce_listen_window", "description": "Bounce a 12-16s surgical bar window (+ 6s reference) for opt-in Lyra listening." },
         { "name": "match_genre_brain", "description": "Align stem tone, stereo width, and LUFS toward the active Genre Brain." },
+        { "name": "generate_vital_preset", "description": "Analyze a favorite reference sound and generate a custom .vital JSON synth preset for Vital.vst3." },
+        { "name": "create_jsfx_effect", "description": "Develop a custom REAPER JSFX DSP effect on the spot and insert it onto target_stem." },
+        { "name": "tune_vocals", "description": "Drive REAPER ReaTune vocal pitch correction locked to the song key and scale." },
         { "name": "undo_last_block", "description": "Revert the last atomic REAPER Undo block cleanly." }
     ]))
 }
