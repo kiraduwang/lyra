@@ -1,21 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Lyra v2 — True Apple iOS 26 / macOS Tahoe "Liquid Glass" Executive Producer Studio
+//! Lyra — Executive Producer Studio (Rust + GPUI)
 //!
-//! Optical Liquid Glass Pipeline (zero iGPU lag on Ryzen 7 7800X3D 2-CU iGPU):
-//! - High-contrast luminous Apple Music studio canvas (sharp light rings + velvet aurora)
-//!   so frosted glass panels visibly refract bright color & light behind them
-//! - Multi-layered curved glass optics:
-//!     1. Outer ambient depth shadow + subtle chromatic glow
-//!     2. Milky-crystal translucent glass body (high-luminance top refraction -> crystal mid -> warm bounce bottom)
-//!     3. Curved Fresnel specular highlight lip along top & bottom edges
-//! - Live lock-free WASAPI Shared Mode audio playback (`WasapiWavPlayer`) + real song waveform peaks
-//! - Embedded LYRA brand logo + borderless transparent Windows 11 blurred backdrop
+//! Design System:
+//! - Native Windows 11 draggable dark titlebar (`WindowControlArea::Drag` + Min / Max / Close)
+//! - Apple Liquid Glass translucency & subtle Fresnel specular highlights
+//! - Google Material Design 3 spatial hierarchy (8px grid, clear primary CTA, WCAG AA contrast)
+//! - Live lock-free WASAPI Shared Mode audio playback + real mastering export
 
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, App, Bounds,
     BoxShadow, Context, Image, ImageFormat, ObjectFit, SharedString, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions,
 };
 use lyra_audio::{build_peaks_streaming, export_master_wav, LoudnessTarget, WasapiWavPlayer};
 use lyra_backend::{BackendMode, ColabUnitBudget, ModelKind, WorkerResidency};
@@ -38,7 +34,6 @@ enum StudioMode {
 struct StemChannel {
     name: &'static str,
     accent_hex: u32,
-    glow_rgba: u32,
     volume_db: f32,
     pan: f32,
     tilt_eq: f32,
@@ -46,11 +41,10 @@ struct StemChannel {
     mute: bool,
 }
 
-/// Generate a rich, high-contrast Apple Music studio backdrop (320x180 BMP in memory)
-/// with luminous light caustics + silk ribbons so Liquid Glass lenses visibly refract light.
-fn generate_liquid_backdrop(mode: StudioMode) -> Arc<Image> {
-    let w: usize = 320;
-    let h: usize = 180;
+/// Soft, restrained Apple-style ambient twilight mesh (calm contrast, zero visual noise).
+fn generate_calm_aurora(mode: StudioMode) -> Arc<Image> {
+    let w: usize = 256;
+    let h: usize = 144;
     let row_bytes = w * 3;
     let pixel_bytes = row_bytes * h;
     let file_size = 54 + pixel_bytes;
@@ -72,28 +66,21 @@ fn generate_liquid_backdrop(mode: StudioMode) -> Arc<Image> {
     bmp.extend_from_slice(&0u32.to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes());
 
-    // Luminous light spheres + silk caustic wave (high contrast makes glass refraction pop!)
-    let orbs: [(f32, f32, f32, f32, f32, f32); 5] = match mode {
+    let orbs: [(f32, f32, f32, f32, f32, f32); 3] = match mode {
         StudioMode::Create => [
-            (0.16, 0.24, 0.34, 245.0, 52.0, 148.0), // Apple Music hot rose-magenta
-            (0.84, 0.22, 0.38, 36.0, 178.0, 255.0), // liquid sky cyan
-            (0.50, 0.56, 0.44, 118.0, 58.0, 245.0), // electric iris violet
-            (0.22, 0.84, 0.32, 34.0, 138.0, 225.0), // deep sapphire caustic
-            (0.80, 0.82, 0.30, 235.0, 72.0, 132.0), // crimson-coral bounce
+            (0.18, 0.22, 0.45, 118.0, 42.0, 112.0), // subtle muted rose-plum
+            (0.84, 0.26, 0.48, 28.0, 102.0, 152.0), // calm deep ocean cyan
+            (0.52, 0.85, 0.52, 62.0, 46.0, 132.0),  // twilight indigo base
         ],
         StudioMode::Mix => [
-            (0.20, 0.28, 0.36, 38.0, 215.0, 245.0), // luminous cyan
-            (0.78, 0.28, 0.36, 250.0, 54.0, 142.0), // vocal magenta
-            (0.50, 0.62, 0.42, 132.0, 72.0, 255.0), // ultraviolet core
-            (0.82, 0.82, 0.32, 250.0, 155.0, 42.0), // warm brass amber
-            (0.18, 0.80, 0.30, 48.0, 128.0, 240.0), // cobalt glow
+            (0.22, 0.28, 0.48, 28.0, 118.0, 148.0),
+            (0.80, 0.30, 0.48, 122.0, 42.0, 98.0),
+            (0.50, 0.85, 0.50, 68.0, 52.0, 136.0),
         ],
         StudioMode::Export => [
-            (0.24, 0.28, 0.38, 40.0, 210.0, 155.0), // mastering emerald
-            (0.76, 0.26, 0.38, 240.0, 62.0, 138.0), // rose crimson
-            (0.50, 0.60, 0.44, 58.0, 128.0, 245.0), // sapphire glass
-            (0.82, 0.82, 0.30, 240.0, 185.0, 68.0), // gold master sheen
-            (0.18, 0.82, 0.30, 95.0, 62.0, 220.0),  // twilight indigo
+            (0.24, 0.26, 0.46, 30.0, 116.0, 98.0),
+            (0.78, 0.28, 0.46, 114.0, 48.0, 102.0),
+            (0.50, 0.84, 0.50, 42.0, 74.0, 136.0),
         ],
     };
 
@@ -101,25 +88,18 @@ fn generate_liquid_backdrop(mode: StudioMode) -> Arc<Image> {
         let ny = y as f32 / h as f32;
         for x in 0..w {
             let nx = x as f32 / w as f32;
-            let mut r = 8.0_f32;
-            let mut g = 10.0_f32;
-            let mut b = 20.0_f32;
+            let mut r = 11.0_f32;
+            let mut g = 13.0_f32;
+            let mut b = 18.0_f32;
             for &(ox, oy, rad, cr, cg, cb) in &orbs {
-                let dx = (nx - ox) * 1.5;
+                let dx = (nx - ox) * 1.45;
                 let dy = ny - oy;
                 let dist2 = (dx * dx + dy * dy) / (rad * rad);
-                let wgt = (-dist2 * 1.9).exp();
-                r += cr * wgt * 0.68;
-                g += cg * wgt * 0.68;
-                b += cb * wgt * 0.68;
+                let wgt = (-dist2 * 1.85).exp();
+                r += cr * wgt * 0.42;
+                g += cg * wgt * 0.42;
+                b += cb * wgt * 0.42;
             }
-            // Subtle silk caustic light ribbon across the canvas
-            let wave = (nx * 4.8 + ny * 2.2).sin() * 0.5 + 0.5;
-            let band = (-(ny - (0.48 + 0.14 * (nx * 3.14).sin())).powi(2) * 32.0).exp();
-            r += band * wave * 38.0;
-            g += band * wave * 42.0;
-            b += band * wave * 64.0;
-
             bmp.push(b.clamp(0.0, 255.0) as u8);
             bmp.push(g.clamp(0.0, 255.0) as u8);
             bmp.push(r.clamp(0.0, 255.0) as u8);
@@ -173,11 +153,11 @@ impl LyraStudio {
         let logo_img = Arc::new(Image::from_bytes(ImageFormat::Png, LYRA_LOGO_PNG.to_vec()));
         let default_wav = Path::new("exports/el_dia_del_juicio/el_dia_del_juicio_master_v1.wav");
         let waveform_peaks = if default_wav.exists() {
-            build_peaks_streaming(default_wav, 52)
+            build_peaks_streaming(default_wav, 56)
                 .map(|p| p.peaks)
-                .unwrap_or_else(|_| vec![0.4; 52])
+                .unwrap_or_else(|_| vec![0.4; 56])
         } else {
-            (0..52).map(|i| 0.25 + ((i * 23 + 7) % 70) as f32 / 100.0).collect()
+            (0..56).map(|i| 0.22 + ((i * 23 + 7) % 68) as f32 / 100.0).collect()
         };
         let player = if default_wav.exists() {
             WasapiWavPlayer::open_wav(default_wav).ok()
@@ -185,7 +165,7 @@ impl LyraStudio {
             None
         };
         let initial_toast = if player.is_some() {
-            "El Día del Juicio loaded · Press ▶ Play to audition (48 kHz WASAPI)".into()
+            "Ready · Press Play to audition (48 kHz WASAPI)".into()
         } else {
             "Ready · Local offline studio ($0)".into()
         };
@@ -213,10 +193,10 @@ impl LyraStudio {
             export_midi: true,
             status_toast: initial_toast,
             stems: vec![
-                StemChannel { name: "Vocals & Choir", accent_hex: 0xFF4D94, glow_rgba: 0xFF4D9466, volume_db: 0.0, pan: 0.0, tilt_eq: 1.0, solo: false, mute: false },
-                StemChannel { name: "Requinto Guitar", accent_hex: 0x3CEBFF, glow_rgba: 0x3CEBFF66, volume_db: -1.5, pan: 0.0, tilt_eq: 0.0, solo: false, mute: false },
-                StemChannel { name: "Banda Brass", accent_hex: 0xFFBE3D, glow_rgba: 0xFFBE3D66, volume_db: -0.8, pan: 0.0, tilt_eq: 0.5, solo: false, mute: false },
-                StemChannel { name: "Tuba & Timpani", accent_hex: 0xB885FF, glow_rgba: 0xB885FF66, volume_db: -1.2, pan: 0.0, tilt_eq: -0.5, solo: false, mute: false },
+                StemChannel { name: "Vocals & Choir", accent_hex: 0xF472B6, volume_db: 0.0, pan: 0.0, tilt_eq: 1.0, solo: false, mute: false },
+                StemChannel { name: "Requinto Guitar", accent_hex: 0x38BDF8, volume_db: -1.5, pan: 0.0, tilt_eq: 0.0, solo: false, mute: false },
+                StemChannel { name: "Banda Brass", accent_hex: 0xFBBF24, volume_db: -0.8, pan: 0.0, tilt_eq: 0.5, solo: false, mute: false },
+                StemChannel { name: "Tuba & Timpani", accent_hex: 0xA78BFA, volume_db: -1.2, pan: 0.0, tilt_eq: -0.5, solo: false, mute: false },
             ],
             taste,
             audio_device: audio_device.into(),
@@ -224,246 +204,143 @@ impl LyraStudio {
             player,
             waveform_peaks,
             logo_img,
-            aurora_create: generate_liquid_backdrop(StudioMode::Create),
-            aurora_mix: generate_liquid_backdrop(StudioMode::Mix),
-            aurora_export: generate_liquid_backdrop(StudioMode::Export),
+            aurora_create: generate_calm_aurora(StudioMode::Create),
+            aurora_mix: generate_calm_aurora(StudioMode::Mix),
+            aurora_export: generate_calm_aurora(StudioMode::Export),
         }
     }
 
-    /// True iOS 26 Liquid Glass optical shadow stack:
-    /// 1) Deep floating elevation drop shadow
-    /// 2) Crisp inner top-edge Fresnel specular rim (`inset: true`)
-    /// 3) Subtle bottom-edge caustic light bounce (`inset: true`)
-    fn liquid_glass_shadows() -> Vec<BoxShadow> {
+    /// Subtle Apple Liquid Glass elevation + inner top specular highlight.
+    fn glass_shadows() -> Vec<BoxShadow> {
         vec![
             BoxShadow {
-                color: rgba(0x00000088).into(),
-                offset: gpui::point(px(0.0), px(18.0)),
-                blur_radius: px(42.0),
-                spread_radius: px(-6.0),
+                color: rgba(0x00000066).into(),
+                offset: gpui::point(px(0.0), px(12.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-4.0),
                 inset: false,
             },
             BoxShadow {
-                color: rgba(0xFFFFFF66).into(),
-                offset: gpui::point(px(0.0), px(1.5)),
-                blur_radius: px(2.0),
-                spread_radius: px(0.0),
-                inset: true,
-            },
-            BoxShadow {
-                color: rgba(0x88E5FF2E).into(),
-                offset: gpui::point(px(0.0), px(-1.5)),
-                blur_radius: px(4.0),
+                color: rgba(0xFFFFFF38).into(),
+                offset: gpui::point(px(0.0), px(1.0)),
+                blur_radius: px(1.0),
                 spread_radius: px(0.0),
                 inset: true,
             },
         ]
     }
 
-    /// Curved Liquid Glass floating capsule (milky crystal refraction, NOT muddy black).
-    fn liquid_pill(&self) -> gpui::Div {
+    /// Material 3 + Apple Liquid Glass surface card (24px radius, calm frost, crisp hairline).
+    fn glass_surface(&self) -> gpui::Div {
         div()
             .bg(linear_gradient(
-                172.0,
-                linear_color_stop(rgba(0xFFFFFF36), 0.0),
-                linear_color_stop(rgba(0xFFFFFF12), 1.0),
+                180.0,
+                linear_color_stop(rgba(0xFFFFFF18), 0.0),
+                linear_color_stop(rgba(0x1316228C), 1.0),
             ))
             .border_1()
-            .border_color(rgba(0xFFFFFF54))
-            .rounded(px(30.0))
-            .shadow(Self::liquid_glass_shadows())
+            .border_color(rgba(0xFFFFFF24))
+            .rounded(px(24.0))
+            .shadow(Self::glass_shadows())
     }
 
-    /// Curved Liquid Glass floating lens card with luminous diagonal specular sheen.
-    fn liquid_card(&self) -> gpui::Div {
+    /// Floating Liquid Glass dock capsule.
+    fn glass_dock(&self) -> gpui::Div {
         div()
             .bg(linear_gradient(
-                155.0,
-                linear_color_stop(rgba(0xFFFFFF30), 0.0),
-                linear_color_stop(rgba(0x161B3058), 1.0),
+                180.0,
+                linear_color_stop(rgba(0xFFFFFF1E), 0.0),
+                linear_color_stop(rgba(0x141824A8), 1.0),
             ))
             .border_1()
-            .border_color(rgba(0xFFFFFF4D))
-            .rounded(px(32.0))
-            .shadow(Self::liquid_glass_shadows())
+            .border_color(rgba(0xFFFFFF2A))
+            .rounded(px(22.0))
+            .shadow(Self::glass_shadows())
     }
 
-    fn render_top_pill(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Native-feeling 40px dark Windows titlebar (like Antigravity) with drag area,
+    /// centered 3-mode segmented switch, and crisp Min / Max / Close controls.
+    fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode;
-        let playing = self.playing;
-        let before = self.before_after;
         let gate_active = self.composer_gate == ComposerGate::Active;
-        let using_colab = matches!(self.backend_mode, BackendMode::ColabL4Gpu | BackendMode::ColabT4Gpu) && !self.offline_mode;
         let backend_label = if self.offline_mode {
             "Local · $0".to_string()
         } else {
             self.backend_mode.label().to_string()
         };
 
-        self.liquid_pill()
-            .h(px(62.0))
-            .px(px(18.0))
+        div()
+            .h(px(44.0))
+            .w_full()
+            .bg(rgba(0x0D0F16CC))
+            .border_b_1()
+            .border_color(rgba(0xFFFFFF14))
+            .px(px(14.0))
             .flex()
             .items_center()
             .justify_between()
             .child(
+                // Left: Brand + Quick Status (draggable)
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .pr(px(6.0))
-                            .child(
-                                img(self.logo_img.clone())
-                                    .w(px(34.0))
-                                    .h(px(34.0))
-                                    .rounded(px(10.0))
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child("LYRA"),
-                            ),
+                        img(self.logo_img.clone())
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .object_fit(ObjectFit::Cover),
                     )
                     .child(
-                        // Glossy Liquid Crystal Play/Pause Pill
                         div()
-                            .id("btn-play")
-                            .px(px(18.0))
-                            .py(px(8.0))
-                            .rounded(px(20.0))
-                            .bg(if playing {
-                                linear_gradient(
-                                    135.0,
-                                    linear_color_stop(rgb(0xFF5FA2), 0.0),
-                                    linear_color_stop(rgb(0xFF2D55), 1.0),
-                                )
-                            } else {
-                                linear_gradient(
-                                    180.0,
-                                    linear_color_stop(rgba(0xFFFFFF4D), 0.0),
-                                    linear_color_stop(rgba(0xFFFFFF22), 1.0),
-                                )
-                            })
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF66))
-                            .shadow(vec![BoxShadow {
-                                color: if playing { rgba(0xFF2D5588).into() } else { rgba(0x00000044).into() },
-                                offset: gpui::point(px(0.0), px(6.0)),
-                                blur_radius: px(16.0),
-                                spread_radius: px(0.0),
-                                inset: false,
-                            }])
-                            .text_color(rgb(0xFFFFFF))
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .child(if playing { "⏸  Pause" } else { "▶  Play" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.playing = !this.playing;
-                                if let Some(ref p) = this.player {
-                                    p.set_playing(this.playing);
-                                }
-                                this.status_toast = if this.playing {
-                                    "Playing El Día del Juicio (48 kHz WASAPI Shared Mode)".into()
-                                } else {
-                                    "Paused · 0% idle GPU".into()
-                                };
-                                cx.notify();
-                            })),
+                            .text_color(rgb(0xF8FAFC))
+                            .child("Lyra"),
                     )
                     .child(
                         div()
-                            .id("btn-loop")
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(16.0))
-                            .bg(if self.loop_on { rgba(0x3CEBFF44) } else { rgba(0xFFFFFF18) })
-                            .border_1()
-                            .border_color(if self.loop_on { rgba(0xA6F7FF88) } else { rgba(0xFFFFFF2E) })
-                            .text_color(rgb(0xFFFFFF))
                             .text_xs()
-                            .cursor_pointer()
-                            .child("⟳ Loop")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.loop_on = !this.loop_on;
-                                if let Some(ref p) = this.player {
-                                    p.set_loop(this.loop_on);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(16.0))
-                            .bg(rgba(0x0A0D184D))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF2A))
-                            .text_color(rgb(0xFFFFFF))
-                            .text_xs()
-                            .child("138 BPM · Dm"),
+                            .text_color(rgba(0xFFFFFF66))
+                            .child("·  138 BPM · Dm"),
                     ),
             )
             .child(
-                // Center: iOS 26 Liquid Glass Droplet Segmented Control
+                // Center: Clean 3-Mode Segmented Pill (Material 3 + Apple Glass)
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .p(px(4.0))
-                    .rounded(px(22.0))
-                    .bg(rgba(0x0608124D))
+                    .gap(px(2.0))
+                    .p(px(3.0))
+                    .rounded(px(16.0))
+                    .bg(rgba(0xFFFFFF0D))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF30))
+                    .border_color(rgba(0xFFFFFF18))
                     .child(self.mode_tab("Create", StudioMode::Create, mode == StudioMode::Create, cx))
                     .child(self.mode_tab("Mix", StudioMode::Mix, mode == StudioMode::Mix, cx))
                     .child(self.mode_tab("Export", StudioMode::Export, mode == StudioMode::Export, cx)),
             )
             .child(
+                // Right: Quiet Status Chips + Native Windows Controls (—  ☐  ✕)
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
-                            .id("btn-ab")
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(16.0))
-                            .bg(if before { rgba(0xFFBE3D55) } else { rgba(0xFFFFFF1C) })
+                            .id("tb-gate")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(12.0))
+                            .bg(if gate_active { rgba(0x22C55E2E) } else { rgba(0xFFFFFF10) })
                             .border_1()
-                            .border_color(rgba(0xFFFFFF38))
-                            .text_color(rgb(0xFFFFFF))
+                            .border_color(if gate_active { rgba(0x4ADE8055) } else { rgba(0xFFFFFF18) })
+                            .text_color(if gate_active { rgb(0x86EFAC) } else { rgb(0xCBD5E1) })
                             .text_xs()
                             .cursor_pointer()
-                            .child(if before { "Before [B]" } else { "After [B]" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.before_after = !this.before_after;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("btn-gate")
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(16.0))
-                            .bg(if gate_active { rgba(0x30D15855) } else { rgba(0xFFFFFF1C) })
-                            .border_1()
-                            .border_color(if gate_active { rgba(0x8EF7A888) } else { rgba(0xFFFFFF34) })
-                            .text_color(rgb(0xFFFFFF))
-                            .text_xs()
-                            .cursor_pointer()
-                            .child(if gate_active { "✦ Lyra ON" } else { "✦ Lyra PAUSED" })
+                            .child(if gate_active { "Lyra ON" } else { "Lyra Paused" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.composer_gate = if this.composer_gate == ComposerGate::Active {
                                     ComposerGate::Paused
@@ -475,22 +352,79 @@ impl LyraStudio {
                     )
                     .child(
                         div()
-                            .id("btn-details")
-                            .px(px(13.0))
-                            .py(px(7.0))
-                            .rounded(px(16.0))
-                            .bg(if using_colab { rgba(0x3CEBFF44) } else { rgba(0x30D15844) })
+                            .id("tb-details")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(12.0))
+                            .bg(rgba(0xFFFFFF10))
                             .border_1()
-                            .border_color(rgba(0xFFFFFF44))
-                            .text_color(rgb(0xFFFFFF))
+                            .border_color(rgba(0xFFFFFF18))
+                            .text_color(rgb(0xE2E8F0))
                             .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
                             .cursor_pointer()
                             .child(backend_label)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_studio_details = !this.show_studio_details;
                                 cx.notify();
                             })),
+                    )
+                    .child(div().w(px(8.0)))
+                    .child(
+                        div()
+                            .id("win-min")
+                            .w(px(34.0))
+                            .h(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(rgb(0xCBD5E1))
+                            .hover(|s| s.bg(rgba(0xFFFFFF1A)).text_color(rgb(0xFFFFFF)))
+                            .cursor_pointer()
+                            .window_control_area(WindowControlArea::Min)
+                            .child("—")
+                            .on_click(|_, window, _| {
+                                window.minimize_window();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("win-max")
+                            .w(px(34.0))
+                            .h(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(0xCBD5E1))
+                            .hover(|s| s.bg(rgba(0xFFFFFF1A)).text_color(rgb(0xFFFFFF)))
+                            .cursor_pointer()
+                            .window_control_area(WindowControlArea::Max)
+                            .child("☐")
+                            .on_click(|_, window, _| {
+                                window.zoom_window();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("win-close")
+                            .w(px(34.0))
+                            .h(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(0xCBD5E1))
+                            .hover(|s| s.bg(rgb(0xE11D48)).text_color(rgb(0xFFFFFF)))
+                            .cursor_pointer()
+                            .window_control_area(WindowControlArea::Close)
+                            .child("✕")
+                            .on_click(|_, window, _| {
+                                window.remove_window();
+                            }),
                     ),
             )
     }
@@ -504,26 +438,14 @@ impl LyraStudio {
     ) -> impl IntoElement {
         div()
             .id(SharedString::from(format!("tab-{label}")))
-            .px(px(22.0))
-            .py(px(7.0))
-            .rounded(px(18.0))
-            .bg(if active {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0xFFFFFF55), 0.0),
-                    linear_color_stop(rgba(0xFFFFFF26), 1.0),
-                )
-            } else {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0x00000000), 0.0),
-                    linear_color_stop(rgba(0x00000000), 1.0),
-                )
-            })
+            .px(px(16.0))
+            .py(px(4.0))
+            .rounded(px(13.0))
+            .bg(if active { rgba(0xFFFFFF24) } else { rgba(0x00000000) })
             .border_1()
-            .border_color(if active { rgba(0xFFFFFF70) } else { rgba(0x00000000) })
-            .text_color(if active { rgb(0xFFFFFF) } else { rgba(0xFFFFFFB0) })
-            .text_sm()
+            .border_color(if active { rgba(0xFFFFFF30) } else { rgba(0x00000000) })
+            .text_color(if active { rgb(0xFFFFFF) } else { rgb(0x94A3B8) })
+            .text_xs()
             .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
             .cursor_pointer()
             .child(label)
@@ -537,14 +459,17 @@ impl LyraStudio {
         let active_take = self.active_take;
         div()
             .flex_1()
+            .w_full()
+            .max_w(px(1080.0))
+            .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(20.0))
             .justify_center()
+            .gap(px(16.0))
             .child(
-                // Liquid Glass Hero Song Card
-                self.liquid_card()
-                    .p(px(28.0))
+                // Hero Song Card (Clean Material 3 + Apple Glass)
+                self.glass_surface()
+                    .p(px(24.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -553,21 +478,14 @@ impl LyraStudio {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(22.0))
+                            .gap(px(20.0))
                             .child(
                                 div()
-                                    .w(px(102.0))
-                                    .h(px(102.0))
-                                    .rounded(px(26.0))
+                                    .w(px(84.0))
+                                    .h(px(84.0))
+                                    .rounded(px(20.0))
                                     .border_1()
-                                    .border_color(rgba(0xFFFFFF66))
-                                    .shadow(vec![BoxShadow {
-                                        color: rgba(0xFF4D9477).into(),
-                                        offset: gpui::point(px(0.0), px(12.0)),
-                                        blur_radius: px(32.0),
-                                        spread_radius: px(0.0),
-                                        inset: false,
-                                    }])
+                                    .border_color(rgba(0xFFFFFF38))
                                     .overflow_hidden()
                                     .child(img(self.logo_img.clone()).size_full().object_fit(ObjectFit::Cover)),
                             )
@@ -575,24 +493,24 @@ impl LyraStudio {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .child(
                                         div()
-                                            .text_2xl()
-                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_xl()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xFFFFFF))
                                             .child("El Día del Juicio"),
                                     )
                                     .child(
                                         div()
                                             .text_sm()
-                                            .text_color(rgba(0xFFFFFFD8))
-                                            .child("Dies Irae × Corrido Tumbado · 138 BPM · Dm · 112 Bars · ACE Flash Q4 Ready"),
+                                            .text_color(rgb(0xCBD5E1))
+                                            .child("Dies Irae × Corrido Tumbado  ·  138 BPM  ·  D Minor"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(0xA6F7FF))
+                                            .text_color(rgb(0x7DD3FC))
                                             .child(self.status_toast.clone()),
                                     ),
                             ),
@@ -601,20 +519,20 @@ impl LyraStudio {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .p(px(5.0))
-                            .rounded(px(20.0))
-                            .bg(rgba(0x0608124D))
+                            .gap(px(4.0))
+                            .p(px(4.0))
+                            .rounded(px(16.0))
+                            .bg(rgba(0x0B0E1866))
                             .border_1()
-                            .border_color(rgba(0xFFFFFF30))
+                            .border_color(rgba(0xFFFFFF18))
                             .child(self.take_pill("Take A", TakeSlot::A, active_take == TakeSlot::A, cx))
                             .child(self.take_pill("Take B", TakeSlot::B, active_take == TakeSlot::B, cx))
                             .child(self.take_pill("Take C", TakeSlot::C, active_take == TakeSlot::C, cx)),
                     ),
             )
             .child(
-                // Liquid Glass Real-Peaks Waveform Lens
-                self.liquid_card()
+                // Waveform Workspace Card
+                self.glass_surface()
                     .p(px(24.0))
                     .flex()
                     .flex_col()
@@ -628,29 +546,29 @@ impl LyraStudio {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child("Bars 1 – 112 · Live Sample-Locked Waveform · Ghost Air -160 dBFS"),
+                                    .text_color(rgb(0xF1F5F9))
+                                    .child("Arrangement  ·  Bars 1 – 112"),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(8.0))
-                                    .child(self.action_chip("Inpaint", "Stable Audio 3 bar-range inpaint queued", cx))
-                                    .child(self.action_chip("Split Part", "Fast 6-stem split + Ghost Air queued", cx))
-                                    .child(self.action_chip("Real Instrument", "Audio-to-MIDI -> REAPER VST3 swap ready", cx))
+                                    .child(self.tonal_chip("Inpaint", "Stable Audio 3 bar-range inpaint queued", cx))
+                                    .child(self.tonal_chip("Split Stems", "Stem separator + Ghost Air ready", cx))
+                                    .child(self.tonal_chip("Real Instrument", "Audio-to-MIDI -> REAPER VST3 swap ready", cx))
                                     .child(
                                         div()
                                             .id("btn-piano-roll")
-                                            .px(px(14.0))
-                                            .py(px(7.0))
-                                            .rounded(px(16.0))
-                                            .bg(if self.show_piano_roll { rgba(0xFF4D9466) } else { rgba(0xFFFFFF24) })
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(14.0))
+                                            .bg(if self.show_piano_roll { rgba(0x38BDF833) } else { rgba(0xFFFFFF12) })
                                             .border_1()
-                                            .border_color(rgba(0xFFFFFF44))
-                                            .text_color(rgb(0xFFFFFF))
+                                            .border_color(if self.show_piano_roll { rgba(0x38BDF866) } else { rgba(0xFFFFFF1E) })
+                                            .text_color(rgb(0xF8FAFC))
                                             .text_xs()
                                             .cursor_pointer()
-                                            .child(if self.show_piano_roll { "Hide Notes" } else { "Edit Notes" })
+                                            .child(if self.show_piano_roll { "Hide Notes" } else { "Notes & Chords" })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_piano_roll = !this.show_piano_roll;
                                                 cx.notify();
@@ -660,50 +578,38 @@ impl LyraStudio {
                     )
                     .child(
                         div()
-                            .h(px(126.0))
-                            .rounded(px(22.0))
-                            .bg(rgba(0x06091459))
+                            .h(px(128.0))
+                            .rounded(px(18.0))
+                            .bg(rgba(0x090C1477))
                             .border_1()
-                            .border_color(rgba(0xFFFFFF2B))
+                            .border_color(rgba(0xFFFFFF14))
                             .px(px(20.0))
                             .flex()
                             .items_center()
                             .justify_between()
                             .children(self.waveform_peaks.iter().enumerate().map(|(i, &pk)| {
-                                let h = (16.0 + pk * 88.0).clamp(16.0, 102.0);
-                                let is_drop = (18..34).contains(&i);
+                                let h = (14.0 + pk * 88.0).clamp(14.0, 100.0);
+                                let is_chorus = (20..36).contains(&i);
                                 div()
-                                    .w(px(6.0))
+                                    .w(px(5.0))
                                     .h(px(h))
                                     .rounded(px(3.0))
-                                    .bg(if is_drop {
-                                        linear_gradient(
-                                            180.0,
-                                            linear_color_stop(rgb(0xFF88C4), 0.0),
-                                            linear_color_stop(rgb(0xFF2D55), 1.0),
-                                        )
-                                    } else {
-                                        linear_gradient(
-                                            180.0,
-                                            linear_color_stop(rgb(0xA6F7FF), 0.0),
-                                            linear_color_stop(rgb(0x2B95FF), 1.0),
-                                        )
-                                    })
+                                    .bg(if is_chorus { rgb(0xF472B6) } else { rgb(0x38BDF8) })
                             })),
                     )
                     .when(self.show_piano_roll, |el| {
                         el.child(
                             div()
                                 .p(px(14.0))
-                                .rounded(px(18.0))
-                                .bg(rgba(0x0A0D1A66))
+                                .rounded(px(14.0))
+                                .bg(rgba(0x0B0E1877))
                                 .border_1()
-                                .border_color(rgba(0xFF6BB566))
+                                .border_color(rgba(0xFFFFFF1A))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_xs().text_color(rgb(0xFFFFFF)).child("ABC Chords: | Dm | Bb | Gm | A7 | Dm | C | Bb | A7 |  ·  Scale-Locked Piano Roll"))
-                                .child(div().text_xs().text_color(rgb(0xA6F7FF)).child("QWERTY Keyboard: A S D F G H J K")),
+                                .child(div().text_xs().text_color(rgb(0xE2E8F0)).child("Chords:  Dm  ·  Bb  ·  Gm  ·  A7  ·  Dm  ·  C  ·  Bb  ·  A7"))
+                                .child(div().text_xs().text_color(rgb(0x7DD3FC)).child("QWERTY Keyboard: A S D F G H J K")),
                         )
                     }),
             )
@@ -714,48 +620,28 @@ impl LyraStudio {
         let sel_stem = self.stems[selected].clone();
         div()
             .flex_1()
+            .w_full()
+            .max_w(px(1080.0))
+            .mx_auto()
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(20.0))
+            .gap(px(16.0))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(20.0))
+                    .gap(px(16.0))
                     .children(self.stems.iter().enumerate().map(|(idx, stem)| {
                         let is_sel = idx == selected;
                         let accent = rgb(stem.accent_hex);
-                        let readout = format!("{:+.1} dB · Pan {:+.1} · Tilt {:+.1}", stem.volume_db, stem.pan, stem.tilt_eq);
-                        div()
+                        let readout = format!("{:+.1} dB  ·  Pan {:+.1}", stem.volume_db, stem.pan);
+                        self.glass_surface()
                             .id(SharedString::from(format!("vinyl-{idx}")))
-                            .w(px(220.0))
-                            .p(px(22.0))
-                            .rounded(px(32.0))
-                            .bg(linear_gradient(
-                                155.0,
-                                linear_color_stop(if is_sel { rgba(0xFFFFFF44) } else { rgba(0xFFFFFF2A) }, 0.0),
-                                linear_color_stop(rgba(0x14182C58), 1.0),
-                            ))
-                            .border_1()
-                            .border_color(if is_sel { accent.into() } else { rgba(0xFFFFFF48) })
-                            .shadow(vec![
-                                BoxShadow {
-                                    color: if is_sel { rgba(stem.glow_rgba).into() } else { rgba(0x00000077).into() },
-                                    offset: gpui::point(px(0.0), px(14.0)),
-                                    blur_radius: px(34.0),
-                                    spread_radius: px(-2.0),
-                                    inset: false,
-                                },
-                                BoxShadow {
-                                    color: rgba(0xFFFFFF55).into(),
-                                    offset: gpui::point(px(0.0), px(1.5)),
-                                    blur_radius: px(2.0),
-                                    spread_radius: px(0.0),
-                                    inset: true,
-                                },
-                            ])
+                            .w(px(230.0))
+                            .p(px(20.0))
+                            .border_color(if is_sel { accent.into() } else { rgba(0xFFFFFF22) })
                             .flex()
                             .flex_col()
                             .items_center()
@@ -767,23 +653,19 @@ impl LyraStudio {
                             }))
                             .child(
                                 div()
-                                    .w(px(114.0))
-                                    .h(px(114.0))
-                                    .rounded(px(57.0))
-                                    .bg(linear_gradient(
-                                        140.0,
-                                        linear_color_stop(rgba(0xFFFFFF38), 0.0),
-                                        linear_color_stop(rgba(0x080A14AA), 0.55),
-                                    ))
+                                    .w(px(104.0))
+                                    .h(px(104.0))
+                                    .rounded(px(52.0))
+                                    .bg(rgba(0x0B0E16CC))
                                     .border_2()
                                     .border_color(accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(div().w(px(36.0)).h(px(36.0)).rounded(px(18.0)).bg(accent)),
+                                    .child(div().w(px(30.0)).h(px(30.0)).rounded(px(15.0)).bg(accent)),
                             )
-                            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(stem.name))
-                            .child(div().text_xs().text_color(rgba(0xFFFFFFC8)).child(readout))
+                            .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(0xFFFFFF)).child(stem.name))
+                            .child(div().text_xs().text_color(rgb(0x94A3B8)).child(readout))
                             .child(
                                 div()
                                     .flex()
@@ -791,13 +673,11 @@ impl LyraStudio {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("solo-{idx}")))
-                                            .px(px(15.0))
-                                            .py(px(5.0))
-                                            .rounded(px(13.0))
-                                            .bg(if stem.solo { rgb(0xFFBE3D) } else { rgba(0xFFFFFF24) })
-                                            .border_1()
-                                            .border_color(rgba(0xFFFFFF38))
-                                            .text_color(if stem.solo { rgb(0x0B0C10) } else { rgb(0xFFFFFF) })
+                                            .px(px(14.0))
+                                            .py(px(4.0))
+                                            .rounded(px(10.0))
+                                            .bg(if stem.solo { rgb(0xFBBF24) } else { rgba(0xFFFFFF14) })
+                                            .text_color(if stem.solo { rgb(0x0F172A) } else { rgb(0xE2E8F0) })
                                             .text_xs()
                                             .cursor_pointer()
                                             .child("S")
@@ -809,12 +689,10 @@ impl LyraStudio {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("mute-{idx}")))
-                                            .px(px(15.0))
-                                            .py(px(5.0))
-                                            .rounded(px(13.0))
-                                            .bg(if stem.mute { rgb(0xFF453A) } else { rgba(0xFFFFFF24) })
-                                            .border_1()
-                                            .border_color(rgba(0xFFFFFF38))
+                                            .px(px(14.0))
+                                            .py(px(4.0))
+                                            .rounded(px(10.0))
+                                            .bg(if stem.mute { rgb(0xF43F5E) } else { rgba(0xFFFFFF14) })
                                             .text_color(rgb(0xFFFFFF))
                                             .text_xs()
                                             .cursor_pointer()
@@ -828,53 +706,41 @@ impl LyraStudio {
                     })),
             )
             .child(
-                self.liquid_pill()
-                    .px(px(20.0))
-                    .py(px(11.0))
+                self.glass_dock()
+                    .px(px(18.0))
+                    .py(px(10.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(rgb(0xFFFFFF)).child(format!("Selected: {} ({:+.1} dB · Pan {:+.1} · Tilt {:+.1})", sel_stem.name, sel_stem.volume_db, sel_stem.pan, sel_stem.tilt_eq)))
+                    .child(div().text_xs().text_color(rgb(0xE2E8F0)).child(format!("{}  ·  {:+.1} dB  ·  Pan {:+.1}  ·  Tilt {:+.1}", sel_stem.name, sel_stem.volume_db, sel_stem.pan, sel_stem.tilt_eq)))
                     .child(
                         div()
                             .flex()
                             .gap(px(8.0))
-                            .child(self.trim_btn("Vol -1dB", |s| s.volume_db = (s.volume_db - 1.0).max(-60.0), cx))
-                            .child(self.trim_btn("Vol +1dB", |s| s.volume_db = (s.volume_db + 1.0).min(12.0), cx))
+                            .child(self.trim_btn("-1 dB", |s| s.volume_db = (s.volume_db - 1.0).max(-60.0), cx))
+                            .child(self.trim_btn("+1 dB", |s| s.volume_db = (s.volume_db + 1.0).min(12.0), cx))
                             .child(self.trim_btn("Pan L", |s| s.pan = (s.pan - 0.2).max(-1.0), cx))
                             .child(self.trim_btn("Pan R", |s| s.pan = (s.pan + 0.2).min(1.0), cx))
                             .child(self.trim_btn("Warmer", |s| s.tilt_eq = (s.tilt_eq - 0.5).max(-12.0), cx))
-                            .child(self.trim_btn("Brighter", |s| s.tilt_eq = (s.tilt_eq + 0.5).min(12.0), cx)),
-                    ),
-            )
-            .child(
-                self.liquid_pill()
-                    .p(px(13.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
-                    .child(self.action_chip("2-Bar Drop", "Wrote 2-Bar Drop automation in REAPER", cx))
-                    .child(self.action_chip("Tape Brake", "Wrote Tape Brake automation in REAPER", cx))
-                    .child(self.action_chip("Vocal Ghost", "Wrote Vocal Ghost throw in REAPER", cx))
-                    .child(self.action_chip("Ref A/B", "Toggled loudness-matched Reference X-Ray", cx))
-                    .child(
-                        div()
-                            .id("btn-ghost-air")
-                            .px(px(15.0))
-                            .py(px(7.0))
-                            .rounded(px(16.0))
-                            .bg(if self.ghost_air_on { rgba(0x3CEBFF48) } else { rgba(0xFFFFFF1C) })
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF44))
-                            .text_color(rgb(0xFFFFFF))
-                            .text_xs()
-                            .cursor_pointer()
-                            .child(if self.ghost_air_on { "Ghost Air: ON" } else { "Ghost Air: OFF" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ghost_air_on = !this.ghost_air_on;
-                                cx.notify();
-                            })),
+                            .child(self.trim_btn("Brighter", |s| s.tilt_eq = (s.tilt_eq + 0.5).min(12.0), cx))
+                            .child(
+                                div()
+                                    .id("btn-ghost-air")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(12.0))
+                                    .bg(if self.ghost_air_on { rgba(0x38BDF833) } else { rgba(0xFFFFFF12) })
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF20))
+                                    .text_color(rgb(0xF8FAFC))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child(if self.ghost_air_on { "Ghost Air: ON" } else { "Ghost Air: OFF" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ghost_air_on = !this.ghost_air_on;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
     }
@@ -887,13 +753,13 @@ impl LyraStudio {
     ) -> impl IntoElement {
         div()
             .id(SharedString::from(format!("trim-{label}")))
-            .px(px(12.0))
+            .px(px(10.0))
             .py(px(5.0))
-            .rounded(px(13.0))
-            .bg(rgba(0xFFFFFF24))
+            .rounded(px(10.0))
+            .bg(rgba(0xFFFFFF14))
             .border_1()
-            .border_color(rgba(0xFFFFFF38))
-            .text_color(rgb(0xFFFFFF))
+            .border_color(rgba(0xFFFFFF1E))
+            .text_color(rgb(0xF1F5F9))
             .text_xs()
             .cursor_pointer()
             .child(label)
@@ -912,13 +778,13 @@ impl LyraStudio {
             .items_center()
             .justify_center()
             .child(
-                self.liquid_card()
-                    .w(px(600.0))
-                    .p(px(32.0))
+                self.glass_surface()
+                    .w(px(560.0))
+                    .p(px(28.0))
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
-                    .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).text_color(rgb(0xFFFFFF)).child("Export Final Release"))
+                    .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child("Export Release"))
                     .child(
                         div()
                             .flex()
@@ -928,13 +794,13 @@ impl LyraStudio {
                                     .id("exp-stream")
                                     .flex_1()
                                     .p(px(16.0))
-                                    .rounded(px(20.0))
-                                    .bg(if is_stream { rgba(0x3CEBFF44) } else { rgba(0xFFFFFF18) })
+                                    .rounded(px(16.0))
+                                    .bg(if is_stream { rgba(0x38BDF82E) } else { rgba(0xFFFFFF0D) })
                                     .border_1()
-                                    .border_color(if is_stream { rgb(0xA6F7FF).into() } else { rgba(0xFFFFFF30) })
+                                    .border_color(if is_stream { rgb(0x38BDF8).into() } else { rgba(0xFFFFFF1A) })
                                     .cursor_pointer()
-                                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child("Streaming"))
-                                    .child(div().text_xs().text_color(rgba(0xFFFFFFCC)).child("-14 LUFS · -1.0 dBTP"))
+                                    .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(0xFFFFFF)).child("Streaming"))
+                                    .child(div().text_xs().text_color(rgb(0x94A3B8)).child("-14 LUFS  ·  -1.0 dBTP"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_target = LoudnessTarget::StreamingMinus14Lufs;
                                         cx.notify();
@@ -945,13 +811,13 @@ impl LyraStudio {
                                     .id("exp-club")
                                     .flex_1()
                                     .p(px(16.0))
-                                    .rounded(px(20.0))
-                                    .bg(if !is_stream { rgba(0xFF4D9444) } else { rgba(0xFFFFFF18) })
+                                    .rounded(px(16.0))
+                                    .bg(if !is_stream { rgba(0xF472B62E) } else { rgba(0xFFFFFF0D) })
                                     .border_1()
-                                    .border_color(if !is_stream { rgb(0xFF9AC5).into() } else { rgba(0xFFFFFF30) })
+                                    .border_color(if !is_stream { rgb(0xF472B6).into() } else { rgba(0xFFFFFF1A) })
                                     .cursor_pointer()
-                                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child("Club / Aggressive"))
-                                    .child(div().text_xs().text_color(rgba(0xFFFFFFCC)).child("-9 LUFS · -1.0 dBTP"))
+                                    .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(0xFFFFFF)).child("Club / Loud"))
+                                    .child(div().text_xs().text_color(rgb(0x94A3B8)).child("-9 LUFS  ·  -1.0 dBTP"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_target = LoudnessTarget::ClubMinus9Lufs;
                                         cx.notify();
@@ -970,31 +836,24 @@ impl LyraStudio {
                     .child(
                         div()
                             .id("btn-export-go")
-                            .py(px(14.0))
-                            .rounded(px(22.0))
-                            .bg(linear_gradient(
-                                135.0,
-                                linear_color_stop(rgb(0xFF5FA2), 0.0),
-                                linear_color_stop(rgb(0xFF2D55), 1.0),
-                            ))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF66))
-                            .text_color(rgb(0xFFFFFF))
+                            .py(px(12.0))
+                            .rounded(px(16.0))
+                            .bg(rgb(0x38BDF8))
+                            .text_color(rgb(0x090D16))
                             .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .flex()
                             .justify_center()
                             .cursor_pointer()
-                            .child("Export Release")
+                            .child("Export 24-Bit Master")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let src = Path::new("exports/el_dia_del_juicio/el_dia_del_juicio_master_v1.wav");
                                 let dest = Path::new("exports/el_dia_del_juicio/el_dia_del_juicio_release_master.wav");
                                 this.status_toast = match export_master_wav(src, dest, this.export_target) {
                                     Ok((measured_dbtp, bytes)) => format!(
-                                        "Exported {:.1} MB 24-bit WAV · Measured Peak: {:.2} dBTP (target {:.1} LUFS)",
+                                        "Exported {:.1} MB 24-bit WAV · Measured Peak: {:.2} dBTP",
                                         bytes as f64 / (1024.0 * 1024.0),
-                                        measured_dbtp,
-                                        this.export_target.target_lufs()
+                                        measured_dbtp
                                     )
                                     .into(),
                                     Err(e) => format!("Export failed: {e}").into(),
@@ -1014,13 +873,13 @@ impl LyraStudio {
     ) -> impl IntoElement {
         div()
             .id(SharedString::from(format!("fmt-{label}")))
-            .px(px(14.0))
-            .py(px(7.0))
-            .rounded(px(15.0))
-            .bg(if enabled { rgba(0x30D15844) } else { rgba(0xFFFFFF18) })
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(12.0))
+            .bg(if enabled { rgba(0x22C55E2E) } else { rgba(0xFFFFFF10) })
             .border_1()
-            .border_color(if enabled { rgba(0x8EF7A888) } else { rgba(0xFFFFFF2C) })
-            .text_color(rgb(0xFFFFFF))
+            .border_color(if enabled { rgba(0x4ADE8066) } else { rgba(0xFFFFFF1A) })
+            .text_color(if enabled { rgb(0xBBF7D0) } else { rgb(0x94A3B8) })
             .text_xs()
             .cursor_pointer()
             .child(label)
@@ -1030,37 +889,104 @@ impl LyraStudio {
             }))
     }
 
-    fn render_bottom_producer_pill(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.liquid_pill()
-            .p(px(14.0))
+    /// Unified Floating Bottom Transport + Producer Dock (Apple Music Mini-Player + Material 3).
+    fn render_bottom_dock(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let playing = self.playing;
+        let before = self.before_after;
+        self.glass_dock()
+            .w_full()
+            .max_w(px(1080.0))
+            .mx_auto()
+            .px(px(16.0))
+            .py(px(12.0))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
+                // Left: Primary Play/Pause CTA + Loop + Before/After
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(14.0))
-                            .bg(rgba(0xFFFFFF2A))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF44))
+                            .id("btn-play")
+                            .px(px(18.0))
+                            .py(px(8.0))
+                            .rounded(px(16.0))
+                            .bg(if playing { rgb(0xF43F5E) } else { rgb(0xF8FAFC) })
+                            .text_color(if playing { rgb(0xFFFFFF) } else { rgb(0x0F172A) })
                             .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .child("✦ Lyra"),
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .child(if playing { "Pause" } else { "Play" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.playing = !this.playing;
+                                if let Some(ref p) = this.player {
+                                    p.set_playing(this.playing);
+                                }
+                                this.status_toast = if this.playing {
+                                    "Playing · 48 kHz WASAPI Shared Mode".into()
+                                } else {
+                                    "Paused · 0% idle GPU".into()
+                                };
+                                cx.notify();
+                            })),
                     )
-                    .child(self.action_chip("Match Genre Sound", "Matched mix tone to active Genre Brain", cx))
-                    .child(self.action_chip("Bigger Chorus", "Built 3 chorus lifts (Take A/B/C)", cx))
-                    .child(self.action_chip("Cleaner Vocals", "Cleared vocal mud in REAPER undo block", cx))
-                    .child(self.action_chip("Swap to Real Instruments", "Queued MIDI -> studio VST3 swap", cx)),
+                    .child(
+                        div()
+                            .id("btn-loop")
+                            .px(px(11.0))
+                            .py(px(7.0))
+                            .rounded(px(13.0))
+                            .bg(if self.loop_on { rgba(0x38BDF82E) } else { rgba(0xFFFFFF10) })
+                            .border_1()
+                            .border_color(if self.loop_on { rgba(0x38BDF866) } else { rgba(0xFFFFFF1A) })
+                            .text_color(rgb(0xE2E8F0))
+                            .text_xs()
+                            .cursor_pointer()
+                            .child("Loop")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.loop_on = !this.loop_on;
+                                if let Some(ref p) = this.player {
+                                    p.set_loop(this.loop_on);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-ab")
+                            .px(px(11.0))
+                            .py(px(7.0))
+                            .rounded(px(13.0))
+                            .bg(if before { rgba(0xFBBF2433) } else { rgba(0xFFFFFF10) })
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF1A))
+                            .text_color(rgb(0xE2E8F0))
+                            .text_xs()
+                            .cursor_pointer()
+                            .child(if before { "Before" } else { "After" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.before_after = !this.before_after;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
+                // Center: 4 Clean Musical Producer Chips
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(self.tonal_chip("Match Genre", "Matched tone to active Genre Brain", cx))
+                    .child(self.tonal_chip("Bigger Chorus", "Built 3 chorus lifts (Take A/B/C)", cx))
+                    .child(self.tonal_chip("Cleaner Vocals", "Cleared vocal mud in REAPER undo block", cx))
+                    .child(self.tonal_chip("Real VST3 Swap", "Queued MIDI -> studio VST3 swap", cx)),
+            )
+            .child(
+                // Right: Opt-in Listen + Keep/Go Back
                 div()
                     .flex()
                     .items_center()
@@ -1068,24 +994,24 @@ impl LyraStudio {
                     .child(
                         div()
                             .id("btn-listen")
-                            .px(px(14.0))
+                            .px(px(12.0))
                             .py(px(7.0))
-                            .rounded(px(16.0))
-                            .bg(if self.let_lyra_listen { rgba(0xFF4D9455) } else { rgba(0xFFFFFF22) })
+                            .rounded(px(14.0))
+                            .bg(if self.let_lyra_listen { rgba(0xF472B638) } else { rgba(0xFFFFFF12) })
                             .border_1()
-                            .border_color(rgba(0xFFFFFF44))
-                            .text_color(rgb(0xFFFFFF))
+                            .border_color(rgba(0xFFFFFF20))
+                            .text_color(rgb(0xF1F5F9))
                             .text_xs()
                             .cursor_pointer()
-                            .child(if self.let_lyra_listen { "Let Lyra Listen: ON" } else { "Let Lyra Listen: OFF" })
+                            .child(if self.let_lyra_listen { "Listen: ON" } else { "Let Lyra Listen" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.let_lyra_listen = !this.let_lyra_listen;
                                 cx.notify();
                             })),
                     )
                     .when(self.pending_keep_review, |el| {
-                        el.child(self.action_chip("Keep It", "Kept change & updated taste memory", cx))
-                            .child(self.action_chip("Go Back", "Reverted atomic REAPER undo block", cx))
+                        el.child(self.tonal_chip("Keep", "Kept change & updated taste memory", cx))
+                            .child(self.tonal_chip("Undo", "Reverted atomic REAPER undo block", cx))
                     }),
             )
     }
@@ -1099,35 +1025,23 @@ impl LyraStudio {
     ) -> impl IntoElement {
         div()
             .id(SharedString::from(format!("take-{label}")))
-            .px(px(15.0))
-            .py(px(7.0))
-            .rounded(px(15.0))
-            .bg(if active {
-                linear_gradient(
-                    135.0,
-                    linear_color_stop(rgb(0x9EF7FF), 0.0),
-                    linear_color_stop(rgb(0x3CEBFF), 1.0),
-                )
-            } else {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0xFFFFFF22), 0.0),
-                    linear_color_stop(rgba(0xFFFFFF10), 1.0),
-                )
-            })
-            .text_color(if active { rgb(0x090B14) } else { rgb(0xFFFFFF) })
+            .px(px(14.0))
+            .py(px(6.0))
+            .rounded(px(12.0))
+            .bg(if active { rgb(0x38BDF8) } else { rgba(0x00000000) })
+            .text_color(if active { rgb(0x090D16) } else { rgb(0xCBD5E1) })
             .text_xs()
-            .font_weight(if active { gpui::FontWeight::BOLD } else { gpui::FontWeight::NORMAL })
+            .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
             .cursor_pointer()
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_take = slot;
-                this.status_toast = format!("Auditioning {label} (click-free REAPER mute-group)").into();
+                this.status_toast = format!("Auditioning {label} (click-free mute-group)").into();
                 cx.notify();
             }))
     }
 
-    fn action_chip(
+    fn tonal_chip(
         &self,
         label: &'static str,
         toast: &'static str,
@@ -1135,17 +1049,14 @@ impl LyraStudio {
     ) -> impl IntoElement {
         div()
             .id(SharedString::from(format!("chip-{label}")))
-            .px(px(14.0))
-            .py(px(7.0))
-            .rounded(px(16.0))
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgba(0xFFFFFF2C), 0.0),
-                linear_color_stop(rgba(0xFFFFFF14), 1.0),
-            ))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(13.0))
+            .bg(rgba(0xFFFFFF12))
             .border_1()
-            .border_color(rgba(0xFFFFFF3E))
-            .text_color(rgb(0xFFFFFF))
+            .border_color(rgba(0xFFFFFF1C))
+            .hover(|s| s.bg(rgba(0xFFFFFF20)))
+            .text_color(rgb(0xF1F5F9))
             .text_xs()
             .cursor_pointer()
             .child(label)
@@ -1181,7 +1092,7 @@ impl Render for LyraStudio {
         div()
             .relative()
             .size_full()
-            .bg(rgb(0x080A14))
+            .bg(rgb(0x0B0D14))
             .overflow_hidden()
             .child(
                 img(aurora)
@@ -1195,84 +1106,92 @@ impl Render for LyraStudio {
                 div()
                     .relative()
                     .size_full()
-                    .p(px(28.0))
                     .flex()
                     .flex_col()
-                    .justify_between()
-                    .gap(px(18.0))
-                    .child(self.render_top_pill(cx))
-                    .child(stage_el)
-                    .when(self.show_studio_details, |el| {
-                        el.child(
-                            self.liquid_card()
-                                .p(px(16.0))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child(format!(
-                                            "Studio Details · Audio: {} · MIDI Ports: {} · Worker: {} · ACE Flash Q4: Verified · Colab: {:.1}/{:.0} units · Taste: {}",
-                                            self.audio_device,
-                                            self.midi_port_count,
-                                            worker_label,
-                                            self.colab_budget.used_units,
-                                            self.colab_budget.hard_stop_units(),
-                                            self.taste.preferences.len()
-                                        )),
-                                )
-                                .child(
-                                    div()
+                    .child(self.render_titlebar(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .p(px(24.0))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .gap(px(16.0))
+                            .child(stage_el)
+                            .when(self.show_studio_details, |el| {
+                                el.child(
+                                    self.glass_dock()
+                                        .w_full()
+                                        .max_w(px(1080.0))
+                                        .mx_auto()
+                                        .p(px(14.0))
                                         .flex()
-                                        .gap(px(8.0))
+                                        .items_center()
+                                        .justify_between()
                                         .child(
                                             div()
-                                                .id("btn-toggle-colab")
-                                                .px(px(12.0))
-                                                .py(px(6.0))
-                                                .rounded(px(14.0))
-                                                .bg(rgba(0x3CEBFF44))
-                                                .border_1()
-                                                .border_color(rgba(0xA6F7FF66))
-                                                .text_color(rgb(0xFFFFFF))
                                                 .text_xs()
-                                                .cursor_pointer()
-                                                .child(if self.offline_mode { "Switch to Colab L4" } else { "Switch to Local $0" })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.offline_mode = !this.offline_mode;
-                                                    this.backend_mode = if this.offline_mode {
-                                                        BackendMode::LocalCpuGguf
-                                                    } else {
-                                                        BackendMode::ColabL4Gpu
-                                                    };
-                                                    cx.notify();
-                                                })),
+                                                .text_color(rgb(0xCBD5E1))
+                                                .child(format!(
+                                                    "Studio Details  ·  Audio: {}  ·  MIDI Ports: {}  ·  Worker: {}  ·  ACE Flash Q4: Verified  ·  Colab: {:.1}/{:.0} units",
+                                                    self.audio_device,
+                                                    self.midi_port_count,
+                                                    worker_label,
+                                                    self.colab_budget.used_units,
+                                                    self.colab_budget.hard_stop_units()
+                                                )),
                                         )
                                         .child(
                                             div()
-                                                .id("btn-unload")
-                                                .px(px(12.0))
-                                                .py(px(6.0))
-                                                .rounded(px(14.0))
-                                                .bg(rgba(0xFFFFFF24))
-                                                .border_1()
-                                                .border_color(rgba(0xFFFFFF3C))
-                                                .text_color(rgb(0xFFFFFF))
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .child("Unload Model")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.worker.unload_now();
-                                                    this.status_toast = "Worker unloaded (0 MB model RAM)".into();
-                                                    cx.notify();
-                                                })),
+                                                .flex()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .id("btn-toggle-colab")
+                                                        .px(px(11.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(11.0))
+                                                        .bg(rgba(0x38BDF82E))
+                                                        .border_1()
+                                                        .border_color(rgba(0x38BDF866))
+                                                        .text_color(rgb(0xF8FAFC))
+                                                        .text_xs()
+                                                        .cursor_pointer()
+                                                        .child(if self.offline_mode { "Use Colab L4" } else { "Use Local $0" })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.offline_mode = !this.offline_mode;
+                                                            this.backend_mode = if this.offline_mode {
+                                                                BackendMode::LocalCpuGguf
+                                                            } else {
+                                                                BackendMode::ColabL4Gpu
+                                                            };
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-unload")
+                                                        .px(px(11.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(11.0))
+                                                        .bg(rgba(0xFFFFFF14))
+                                                        .border_1()
+                                                        .border_color(rgba(0xFFFFFF20))
+                                                        .text_color(rgb(0xF8FAFC))
+                                                        .text_xs()
+                                                        .cursor_pointer()
+                                                        .child("Unload Model")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.worker.unload_now();
+                                                            this.status_toast = "Worker unloaded (0 MB model RAM)".into();
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         ),
-                                ),
-                        )
-                    })
-                    .child(self.render_bottom_producer_pill(cx)),
+                                )
+                            })
+                            .child(self.render_bottom_dock(cx)),
+                    ),
             )
     }
 }
@@ -1284,7 +1203,7 @@ fn main() {
 
     gpui_platform::application().run(|cx: &mut App| {
         cx.activate(true);
-        let bounds = Bounds::centered(None, gpui::size(px(1260.0), px(790.0)), cx);
+        let bounds = Bounds::centered(None, gpui::size(px(1240.0), px(780.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
