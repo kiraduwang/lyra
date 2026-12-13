@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Lyra v2 — True Apple iOS 26 / macOS Tahoe "Liquid Glass" Executive Producer Studio
 //!
 //! Optical Liquid Glass Pipeline (zero iGPU lag on Ryzen 7 7800X3D 2-CU iGPU):
