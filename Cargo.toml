@@ -28,11 +28,9 @@ midir = "0.10"
 midly = "0.5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
-rustfft = "6.2"
 secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
 toml = "0.8"
 tracing = "0.1"

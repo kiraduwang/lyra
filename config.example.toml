@@ -25,21 +25,18 @@ max_auto_polish_passes = 2
 session_spend_cap_usd = 5.00
 
 [backend]
-mode = "local_cpu_gguf" # "local_cpu_gguf" | "cloud_run_l4" | "local_gpu_auto"
+mode = "local_cpu_gguf" # "local_cpu_gguf" | "colab_l4_gpu" | "colab_t4_gpu" | "local_gpu_auto"
 ace_draft_chunk_secs = 30.72
 ace_draft_quant = "Q4_0"
 ace_final_quant = "Q8_0"
 
-[cloud_run]
-region = "us-central1"
-service_name = "lyra-l4-service"
-lora_job_name = "lyra-l4-lora-job"
-proxy_bind = "127.0.0.1:8790"
-estimated_hourly_usd = 1.08
-monthly_credit_allowance_usd = 10.00
-warn_at_credit_pct = 35
-hard_stop_at_credit_pct = 50
-stop_cloud_on_app_exit = true
+[colab_gpu]
+monthly_compute_units = 100.0
+warn_at_unit_pct = 35
+hard_stop_at_unit_pct = 50
+l4_units_per_hour = 5.0
+t4_units_per_hour = 2.0
+notebook_path = "colab/lyra_gpu_worker.ipynb"
 
 [reaper]
 mcp_package = "twelvetake-reaper-mcp==1.13.0"

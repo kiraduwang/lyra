@@ -1,15 +1,35 @@
-//! Pluggable `GenerationBackend` trait (Local CPU GGUF / Cloud Run L4 / Local GPU Auto)
-//! with strict single-active-model residency and configurable 90s idle worker eviction.
+//! Pluggable `GenerationBackend` trait (Local CPU GGUF / Google Colab L4-T4 GPU / Local GPU Auto)
+//! with strict single-active-model residency, 90s idle worker eviction, and 50% Colab unit cap.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendMode {
     LocalCpuGguf,
-    CloudRunL4,
+    ColabL4Gpu,
+    ColabT4Gpu,
     LocalGpuAuto,
+}
+
+impl BackendMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalCpuGguf => "Local · $0",
+            Self::ColabL4Gpu => "Colab L4 · Included",
+            Self::ColabT4Gpu => "Colab T4 · Included",
+            Self::LocalGpuAuto => "Local GPU · $0",
+        }
+    }
+
+    pub fn colab_units_per_hour(self) -> f64 {
+        match self {
+            Self::ColabL4Gpu => 5.0,
+            Self::ColabT4Gpu => 2.0,
+            _ => 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,8 +37,9 @@ pub enum ModelKind {
     AceFlashHookQ4,
     AceFlashFullQ8,
     StableAudio3Small,
-    StableAudio3MediumL4,
+    StableAudio3MediumColab,
     StemSeparatorCpu,
+    StemSeparatorRoformerColab,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +58,55 @@ pub struct GenerationHandle {
     pub status: String,
 }
 
-/// Tracks the single active local/cloud AI worker and enforces TTL eviction.
+/// Tracks monthly Google AI Pro Colab compute units with a hard 50% stop
+/// and 35% early warning (zero credit-card overage risk).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColabUnitBudget {
+    pub monthly_units: f64,
+    pub used_units: f64,
+    pub warn_pct: u8,
+    pub hard_stop_pct: u8,
+}
+
+impl Default for ColabUnitBudget {
+    fn default() -> Self {
+        Self {
+            monthly_units: 100.0,
+            used_units: 0.0,
+            warn_pct: 35,
+            hard_stop_pct: 50,
+        }
+    }
+}
+
+impl ColabUnitBudget {
+    pub fn hard_stop_units(&self) -> f64 {
+        self.monthly_units * (self.hard_stop_pct.min(100) as f64 / 100.0)
+    }
+
+    pub fn warn_units(&self) -> f64 {
+        self.monthly_units * (self.warn_pct.min(100) as f64 / 100.0)
+    }
+
+    pub fn is_warning(&self) -> bool {
+        self.used_units >= self.warn_units()
+    }
+
+    pub fn record_usage(&mut self, units: f64) -> Result<()> {
+        let next = self.used_units + units.max(0.0);
+        if next > self.hard_stop_units() {
+            bail!(
+                "Colab compute unit 50% safety cap reached ({:.1} / {:.1} units). Switched back to Local CPU ($0).",
+                next,
+                self.monthly_units
+            );
+        }
+        self.used_units = next;
+        Ok(())
+    }
+}
+
+/// Tracks the single active local/Colab AI worker and enforces TTL eviction.
 pub struct WorkerResidency {
     pub active_model: Option<ModelKind>,
     pub last_used: Option<Instant>,
@@ -86,4 +155,29 @@ impl WorkerResidency {
 pub trait GenerationBackend: Send + Sync {
     fn mode(&self) -> BackendMode;
     fn submit(&mut self, req: &GenerationRequest) -> Result<GenerationHandle>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_active_model_evicts_previous_and_unloads_cleanly() {
+        let mut res = WorkerResidency::new(90);
+        assert_eq!(res.activate(ModelKind::AceFlashHookQ4), None);
+        assert_eq!(
+            res.activate(ModelKind::StableAudio3Small),
+            Some(ModelKind::AceFlashHookQ4)
+        );
+        assert_eq!(res.unload_now(), Some(ModelKind::StableAudio3Small));
+        assert_eq!(res.active_model, None);
+    }
+
+    #[test]
+    fn colab_unit_budget_enforces_50_percent_hard_stop() {
+        let mut b = ColabUnitBudget::default(); // 100 units, 50% stop = 50 units
+        assert!(b.record_usage(36.0).is_ok());
+        assert!(b.is_warning());
+        assert!(b.record_usage(15.0).is_err());
+    }
 }

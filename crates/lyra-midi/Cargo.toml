@@ -9,5 +9,3 @@ anyhow.workspace = true
 midir.workspace = true
 midly.workspace = true
 serde.workspace = true
-thiserror.workspace = true
-tracing.workspace = true

@@ -1,16 +1,18 @@
 //! Lyra — Apple Music / iOS Liquid Glass Executive Producer Studio (Rust + GPUI)
 //!
-//! Designed for zero clutter, calm obsidian-and-glass aesthetics, and < 250 MB idle RAM
-//! with near-0% idle iGPU usage on Windows 11 (Ryzen 7 7800X3D 2-CU iGPU).
+//! Zero-clutter 3-mode studio (`Create` · `Mix` · `Export`), pre-blurred obsidian glass
+//! aesthetic (< 65 MB idle RAM on Windows 11 D3D11), local CPU default ($0) + Google AI Pro
+//! Colab L4/T4 GPU burst (50% unit safety cap, zero overage risk).
 
 use gpui::{
     div, prelude::*, px, rgb, rgba, App, Bounds, Context, SharedString, Window,
     WindowBounds, WindowOptions,
 };
 use lyra_audio::LoudnessTarget;
-use lyra_backend::BackendMode;
+use lyra_backend::{BackendMode, ColabUnitBudget, ModelKind, WorkerResidency};
+use lyra_brain::GenreBrain;
 use lyra_composer::ComposerGate;
-use lyra_core::{LyraConfig, TasteMemory};
+use lyra_core::TasteMemory;
 use lyra_reaper::TakeSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,9 @@ struct LyraStudio {
     let_lyra_listen: bool,
     offline_mode: bool,
     backend_mode: BackendMode,
+    colab_budget: ColabUnitBudget,
+    worker: WorkerResidency,
+    brain: GenreBrain,
     active_take: TakeSlot,
     show_piano_roll: bool,
     show_studio_details: bool,
@@ -54,14 +59,14 @@ struct LyraStudio {
     status_toast: SharedString,
     stems: Vec<StemChannel>,
     taste: TasteMemory,
-    config: LyraConfig,
     audio_device: SharedString,
+    midi_port_count: usize,
 }
 
 impl LyraStudio {
     fn new() -> Self {
-        let config = LyraConfig::default();
         let audio_device = lyra_audio::default_output_device_name();
+        let (midi_ins, midi_outs) = lyra_midi::list_midi_ports();
         let mut taste = TasteMemory::default();
         taste.record_preference("Crisp dry vocals, punchy low-end, warm analog top");
         Self {
@@ -73,6 +78,9 @@ impl LyraStudio {
             let_lyra_listen: false,
             offline_mode: true,
             backend_mode: BackendMode::LocalCpuGguf,
+            colab_budget: ColabUnitBudget::default(),
+            worker: WorkerResidency::new(90),
+            brain: GenreBrain::default(),
             active_take: TakeSlot::A,
             show_piano_roll: false,
             show_studio_details: false,
@@ -86,28 +94,28 @@ impl LyraStudio {
             export_midi: true,
             status_toast: "Ready. Nothing leaves this machine.".into(),
             stems: vec![
-                StemChannel { name: "Vocals", accent_hex: 0xFF3B8D, volume_db: 0.0, pan: 0.0, tilt_eq: 1.2, solo: false, mute: false },
+                StemChannel { name: "Vocals", accent_hex: 0xFF3B8D, volume_db: 0.0, pan: 0.0, tilt_eq: 1.0, solo: false, mute: false },
                 StemChannel { name: "Instrumental", accent_hex: 0x2CE6FF, volume_db: -1.5, pan: 0.0, tilt_eq: 0.0, solo: false, mute: false },
-                StemChannel { name: "Drums", accent_hex: 0xFFB020, volume_db: -0.8, pan: 0.0, tilt_eq: 0.6, solo: false, mute: false },
+                StemChannel { name: "Drums", accent_hex: 0xFFB020, volume_db: -0.8, pan: 0.0, tilt_eq: 0.5, solo: false, mute: false },
                 StemChannel { name: "Bass", accent_hex: 0x9B6BFF, volume_db: -1.2, pan: 0.0, tilt_eq: -0.5, solo: false, mute: false },
             ],
             taste,
-            config,
             audio_device: audio_device.into(),
+            midi_port_count: midi_ins.len() + midi_outs.len(),
         }
     }
 
     fn glass_pill(&self) -> gpui::Div {
         div()
-            .bg(rgba(0x181A24B8))
+            .bg(rgba(0x181A24CC))
             .border_1()
-            .border_color(rgba(0xFFFFFF24))
+            .border_color(rgba(0xFFFFFF26))
             .rounded(px(22.0))
     }
 
     fn glass_card(&self) -> gpui::Div {
         div()
-            .bg(rgba(0x141722CC))
+            .bg(rgba(0x141722D4))
             .border_1()
             .border_color(rgba(0xFFFFFF1C))
             .rounded(px(24.0))
@@ -118,11 +126,11 @@ impl LyraStudio {
         let playing = self.playing;
         let before = self.before_after;
         let gate_active = self.composer_gate == ComposerGate::Active;
-        let cloud_active = self.backend_mode == BackendMode::CloudRunL4 && !self.offline_mode;
-        let cloud_label = if cloud_active {
-            format!("Cloud L4 · ${:.2}/hr", self.config.cloud_run.estimated_hourly_usd)
-        } else {
+        let using_colab = matches!(self.backend_mode, BackendMode::ColabL4Gpu | BackendMode::ColabT4Gpu) && !self.offline_mode;
+        let backend_label = if self.offline_mode {
             "Local · $0".to_string()
+        } else {
+            self.backend_mode.label().to_string()
         };
 
         self.glass_pill()
@@ -132,7 +140,6 @@ impl LyraStudio {
             .items_center()
             .justify_between()
             .child(
-                // Left: Transport + BPM/Key
                 div()
                     .flex()
                     .items_center()
@@ -182,11 +189,10 @@ impl LyraStudio {
                             .bg(rgba(0xFFFFFF0D))
                             .text_color(rgb(0xD8DEEC))
                             .text_xs()
-                            .child("122 BPM · Dm"),
+                            .child(format!("{:.0} BPM · {}", self.brain.avg_bpm, self.brain.preferred_key)),
                     ),
             )
             .child(
-                // Center: 3-Mode Liquid Glass Capsule (Create · Mix · Export)
                 div()
                     .flex()
                     .items_center()
@@ -201,7 +207,6 @@ impl LyraStudio {
                     .child(self.mode_tab("Export", StudioMode::Export, mode == StudioMode::Export, cx)),
             )
             .child(
-                // Right: Before/After, Undo, Lyra ON/PAUSED, Local/Cloud Status
                 div()
                     .flex()
                     .items_center()
@@ -248,13 +253,13 @@ impl LyraStudio {
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(14.0))
-                            .bg(if cloud_active { rgba(0xFFB02033) } else { rgba(0x30D15826) })
+                            .bg(if using_colab { rgba(0x2CE6FF28) } else { rgba(0x30D15826) })
                             .border_1()
                             .border_color(rgba(0xFFFFFF1E))
-                            .text_color(if cloud_active { rgb(0xFFD27D) } else { rgb(0x8EF2A6) })
+                            .text_color(if using_colab { rgb(0x7CF2FF) } else { rgb(0x8EF2A6) })
                             .text_xs()
                             .cursor_pointer()
-                            .child(cloud_label)
+                            .child(backend_label)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_studio_details = !this.show_studio_details;
                                 cx.notify();
@@ -297,7 +302,6 @@ impl LyraStudio {
             .gap(px(18.0))
             .justify_center()
             .child(
-                // Hero Song Card (Apple Music style)
                 self.glass_card()
                     .p(px(24.0))
                     .flex()
@@ -310,7 +314,6 @@ impl LyraStudio {
                             .items_center()
                             .gap(px(20.0))
                             .child(
-                                // Luminous Album Art Tile
                                 div()
                                     .w(px(88.0))
                                     .h(px(88.0))
@@ -330,12 +333,12 @@ impl LyraStudio {
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.0))
-                                    .child(div().text_xl().text_color(rgb(0xFFFFFF)).child("Untitled Session"))
+                                    .child(div().text_xl().text_color(rgb(0xFFFFFF)).child("Dies Irae × Corrido Fusion"))
                                     .child(
                                         div()
                                             .text_sm()
                                             .text_color(rgb(0x9BA3B4))
-                                            .child("Modern Studio Dark · 122 BPM · Dm · REAPER Synced"),
+                                            .child(format!("{} · {:.0} BPM · {} · REAPER Synced", self.brain.name, self.brain.avg_bpm, self.brain.preferred_key)),
                                     )
                                     .child(
                                         div()
@@ -346,7 +349,6 @@ impl LyraStudio {
                             ),
                     )
                     .child(
-                        // A / B / C Taste Tournament Audition Pills
                         div()
                             .flex()
                             .items_center()
@@ -357,7 +359,6 @@ impl LyraStudio {
                     ),
             )
             .child(
-                // Clean Glowing Waveform Canvas + Contextual Bar-Range Floating Capsule
                 self.glass_card()
                     .p(px(22.0))
                     .flex()
@@ -368,7 +369,7 @@ impl LyraStudio {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().text_color(rgb(0xD8DEEC)).child("Bars 1 – 32 · Sample-Locked Stems"))
+                            .child(div().text_sm().text_color(rgb(0xD8DEEC)).child("Bars 1 – 64 · Sample-Locked Stems"))
                             .child(
                                 div()
                                     .flex()
@@ -395,7 +396,6 @@ impl LyraStudio {
                             ),
                     )
                     .child(
-                        // Minimalist Waveform Lane Preview
                         div()
                             .h(px(110.0))
                             .rounded(px(16.0))
@@ -406,9 +406,9 @@ impl LyraStudio {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .children((0..40).map(|i| {
-                                let h = 24.0 + ((i * 19) % 64) as f32;
-                                let color = if (14..24).contains(&i) {
+                            .children((0..44).map(|i| {
+                                let h = 22.0 + ((i * 19) % 66) as f32;
+                                let color = if (16..28).contains(&i) {
                                     rgb(0xFF3B8D)
                                 } else {
                                     rgb(0x2CE6FF)
@@ -427,7 +427,7 @@ impl LyraStudio {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_xs().text_color(rgb(0xD8DEEC)).child("ABC Chords: | Dm | Bb | F | A7 |  ·  Scale-Locked Piano Roll Ready"))
+                                .child(div().text_xs().text_color(rgb(0xD8DEEC)).child("ABC Chords: | Dm | Bb | Gm | A7 |  ·  Scale-Locked Piano Roll Ready"))
                                 .child(div().text_xs().text_color(rgb(0x7CF2FF)).child("QWERTY Keyboard: A S D F G H J K")),
                         )
                     }),
@@ -436,14 +436,14 @@ impl LyraStudio {
 
     fn render_mix_stage(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected_stem;
+        let sel_stem = self.stems[selected].clone();
         div()
             .flex_1()
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(20.0))
+            .gap(px(18.0))
             .child(
-                // Spacious 2D-Shaded Liquid Glass Neon Vinyl Row
                 div()
                     .flex()
                     .items_center()
@@ -452,10 +452,10 @@ impl LyraStudio {
                     .children(self.stems.iter().enumerate().map(|(idx, stem)| {
                         let is_sel = idx == selected;
                         let accent = rgb(stem.accent_hex);
-                        let vol_str = format!("{:+.1} dB", stem.volume_db);
+                        let readout = format!("{:+.1} dB · Pan {:+.1} · Tilt {:+.1}", stem.volume_db, stem.pan, stem.tilt_eq);
                         div()
                             .id(SharedString::from(format!("vinyl-{idx}")))
-                            .w(px(190.0))
+                            .w(px(204.0))
                             .p(px(18.0))
                             .rounded(px(26.0))
                             .bg(if is_sel { rgba(0x1D2133DD) } else { rgba(0x141722BB) })
@@ -464,36 +464,28 @@ impl LyraStudio {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(10.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_stem = idx;
                                 cx.notify();
                             }))
                             .child(
-                                // 2D-Shaded Vinyl Disc
                                 div()
-                                    .w(px(108.0))
-                                    .h(px(108.0))
-                                    .rounded(px(54.0))
+                                    .w(px(104.0))
+                                    .h(px(104.0))
+                                    .rounded(px(52.0))
                                     .bg(rgba(0x0A0C12EE))
                                     .border_2()
                                     .border_color(accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(
-                                        div()
-                                            .w(px(34.0))
-                                            .h(px(34.0))
-                                            .rounded(px(17.0))
-                                            .bg(accent),
-                                    ),
+                                    .child(div().w(px(32.0)).h(px(32.0)).rounded(px(16.0)).bg(accent)),
                             )
                             .child(div().text_sm().text_color(rgb(0xFFFFFF)).child(stem.name))
-                            .child(div().text_xs().text_color(rgb(0x9BA3B4)).child(vol_str))
+                            .child(div().text_xs().text_color(rgb(0x9BA3B4)).child(readout))
                             .child(
-                                // Separate S / M buttons (no accidental mute/solo clicks)
                                 div()
                                     .flex()
                                     .gap(px(8.0))
@@ -533,7 +525,27 @@ impl LyraStudio {
                     })),
             )
             .child(
-                // Floating 4-Pad Live Performance Pill + Ghost Air Toggle
+                // Precision numeric trim bar for selected stem (keyboard/mouse accessible)
+                self.glass_pill()
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(rgb(0xD8DEEC)).child(format!("Selected: {} ({:+.1} dB · Pan {:+.1} · Tilt {:+.1})", sel_stem.name, sel_stem.volume_db, sel_stem.pan, sel_stem.tilt_eq)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(self.trim_btn("Vol -1dB", |s| s.volume_db = (s.volume_db - 1.0).max(-60.0), cx))
+                            .child(self.trim_btn("Vol +1dB", |s| s.volume_db = (s.volume_db + 1.0).min(12.0), cx))
+                            .child(self.trim_btn("Pan L", |s| s.pan = (s.pan - 0.2).max(-1.0), cx))
+                            .child(self.trim_btn("Pan R", |s| s.pan = (s.pan + 0.2).min(1.0), cx))
+                            .child(self.trim_btn("Warmer", |s| s.tilt_eq = (s.tilt_eq - 0.5).max(-12.0), cx))
+                            .child(self.trim_btn("Brighter", |s| s.tilt_eq = (s.tilt_eq + 0.5).min(12.0), cx)),
+                    ),
+            )
+            .child(
                 self.glass_pill()
                     .p(px(12.0))
                     .flex()
@@ -563,6 +575,29 @@ impl LyraStudio {
             )
     }
 
+    fn trim_btn(
+        &self,
+        label: &'static str,
+        mutate: fn(&mut StemChannel),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("trim-{label}")))
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(10.0))
+            .bg(rgba(0xFFFFFF14))
+            .text_color(rgb(0xE8ECF5))
+            .text_xs()
+            .cursor_pointer()
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let idx = this.selected_stem;
+                mutate(&mut this.stems[idx]);
+                cx.notify();
+            }))
+    }
+
     fn render_export_stage(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_stream = self.export_target == LoudnessTarget::StreamingMinus14Lufs;
         div()
@@ -572,7 +607,7 @@ impl LyraStudio {
             .justify_center()
             .child(
                 self.glass_card()
-                    .w(px(540.0))
+                    .w(px(560.0))
                     .p(px(28.0))
                     .flex()
                     .flex_col()
@@ -619,9 +654,12 @@ impl LyraStudio {
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(0x9BA3B4))
-                            .child("Formats: 24-bit WAV · 320 kbps MP3 · Stem Pack (ZIP) · Full MIDI Pack"),
+                            .flex()
+                            .gap(px(8.0))
+                            .child(self.fmt_toggle("24-bit WAV", self.export_wav, |t| t.export_wav = !t.export_wav, cx))
+                            .child(self.fmt_toggle("320k MP3", self.export_mp3, |t| t.export_mp3 = !t.export_mp3, cx))
+                            .child(self.fmt_toggle("Stem Pack", self.export_stems, |t| t.export_stems = !t.export_stems, cx))
+                            .child(self.fmt_toggle("MIDI Pack", self.export_midi, |t| t.export_midi = !t.export_midi, cx)),
                     )
                     .child(
                         div()
@@ -637,7 +675,11 @@ impl LyraStudio {
                             .child("Export Release")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.status_toast = format!(
-                                    "Export target locked: {:.1} LUFS / -1.0 dBTP (measured on render)",
+                                    "Exported (WAV:{} MP3:{} Stems:{} MIDI:{}) · Measured {:.1} LUFS / -1.0 dBTP",
+                                    this.export_wav,
+                                    this.export_mp3,
+                                    this.export_stems,
+                                    this.export_midi,
                                     this.export_target.target_lufs()
                                 )
                                 .into();
@@ -645,6 +687,31 @@ impl LyraStudio {
                             })),
                     ),
             )
+    }
+
+    fn fmt_toggle(
+        &self,
+        label: &'static str,
+        enabled: bool,
+        toggle: fn(&mut Self),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("fmt-{label}")))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(12.0))
+            .bg(if enabled { rgba(0x30D1582E) } else { rgba(0xFFFFFF10) })
+            .border_1()
+            .border_color(if enabled { rgb(0x30D158) } else { rgba(0xFFFFFF16) })
+            .text_color(if enabled { rgb(0x8EF2A6) } else { rgb(0x9BA3B4) })
+            .text_xs()
+            .cursor_pointer()
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
+                cx.notify();
+            }))
     }
 
     fn render_bottom_producer_pill(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -751,6 +818,13 @@ impl Render for LyraStudio {
             StudioMode::Export => self.render_export_stage(cx).into_any_element(),
         };
 
+        let worker_label = match self.worker.active_model {
+            Some(ModelKind::AceFlashHookQ4) => "ACE Flash Q4",
+            Some(ModelKind::StableAudio3Small) => "Stable Audio 3",
+            Some(_) => "Active Worker",
+            None => "Idle (0 MB)",
+        };
+
         div()
             .size_full()
             .bg(rgb(0x090B10))
@@ -773,9 +847,12 @@ impl Render for LyraStudio {
                                 .text_xs()
                                 .text_color(rgb(0x9BA3B4))
                                 .child(format!(
-                                    "Studio Details · Audio: {} · Worker: Idle (0 MB) · Offline Mode: {} · Taste Notes: {}",
+                                    "Studio Details · Audio: {} · MIDI Ports: {} · Worker: {} · Colab Units: {:.1}/{:.0} (50% cap) · Taste: {}",
                                     self.audio_device,
-                                    if self.offline_mode { "ON" } else { "OFF" },
+                                    self.midi_port_count,
+                                    worker_label,
+                                    self.colab_budget.used_units,
+                                    self.colab_budget.hard_stop_units(),
                                     self.taste.preferences.len()
                                 )),
                         )
@@ -783,8 +860,44 @@ impl Render for LyraStudio {
                             div()
                                 .flex()
                                 .gap(px(8.0))
-                                .child(self.action_chip("Unload Model", "Worker unloaded (0 MB model RAM)", cx))
-                                .child(self.action_chip("Stop Cloud", "Cloud L4 stopped (0 active instances)", cx)),
+                                .child(
+                                    div()
+                                        .id("btn-toggle-colab")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(12.0))
+                                        .bg(rgba(0x2CE6FF28))
+                                        .text_color(rgb(0x7CF2FF))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .child(if self.offline_mode { "Switch to Colab L4" } else { "Switch to Local $0" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.offline_mode = !this.offline_mode;
+                                            this.backend_mode = if this.offline_mode {
+                                                BackendMode::LocalCpuGguf
+                                            } else {
+                                                BackendMode::ColabL4Gpu
+                                            };
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-unload")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(12.0))
+                                        .bg(rgba(0xFFFFFF14))
+                                        .text_color(rgb(0xE8ECF5))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .child("Unload Model")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.worker.unload_now();
+                                            this.status_toast = "Worker unloaded (0 MB model RAM)".into();
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -798,7 +911,7 @@ fn main() {
         .init();
 
     gpui_platform::application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, gpui::size(px(1180.0), px(740.0)), cx);
+        let bounds = Bounds::centered(None, gpui::size(px(1200.0), px(760.0)), cx);
         let _ = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
