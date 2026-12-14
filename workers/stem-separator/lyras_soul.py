@@ -403,7 +403,6 @@ def verify_soul_composition(
                 }
             )
 
-    # Keep per-stem chord pitch classes SEPARATE per bar (do NOT merge into one permissive union)
     bar_stem_chords: dict[int, list[tuple[str, str, set[int]]]] = {}
     harmonic_stem_names: list[str] = []
     for sname, smap in stem_maps.items():
@@ -477,7 +476,6 @@ def verify_soul_composition(
                 end_step = step + dur_steps
                 pc = int(n.get("pitch", 60)) % 12
 
-                # Check BOTH note onset (if on strong beat) AND every sustained quarter-note strong beat inside [step, end_step)
                 first_beat = int(math.ceil((step - 0.25) / 4.0))
                 last_beat = int(math.floor((end_step - 0.01) / 4.0))
                 for beat_i in range(first_beat, last_beat + 1):
@@ -510,7 +508,6 @@ def verify_soul_composition(
             "out_of_range": out_of_range,
         }
 
-    # Zero-coverage guard: never silently pass with 0 harmonic checks when pitched MIDI & harmonic stems exist!
     if require_cov and pitched_midi_count > 0:
         if not harmonic_stem_names:
             violations.append(

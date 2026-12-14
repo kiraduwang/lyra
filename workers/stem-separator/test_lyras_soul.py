@@ -1,9 +1,8 @@
 """Offline unit tests for Lyra's Soul (Composes song with soul -> Edits with audio tokens)."""
 from __future__ import annotations
 
-import json
-
 import tempfile
+import json
 import unittest
 from pathlib import Path
 
@@ -221,7 +220,6 @@ class TestLyrasSoul(unittest.TestCase):
 
 
     def test_verifier_rejects_zero_harmonic_coverage_and_sustained_clashes(self) -> None:
-        # 1. Zero stem maps with pitched MIDI must FAIL (never silently pass with 0 checks)
         empty_dossier = {
             "brain_version": "3.0.0",
             "verifier_thresholds": {"require_harmonic_coverage": True, "max_strong_beat_clash_ratio": 0.15},
@@ -242,7 +240,6 @@ class TestLyrasSoul(unittest.TestCase):
         self.assertFalse(rep_zero["passed"])
         self.assertIn("harmonic_coverage_required", {v["law"] for v in rep_zero["violations"]})
 
-        # 2. Sustained note starting on bar 0 (Dm) held into bar 1 (F#m/C# clash) must be caught on bar 1 strong beats
         sustained_dossier = {
             "brain_version": "3.0.0",
             "verifier_thresholds": {"require_harmonic_coverage": True, "max_strong_beat_clash_ratio": 0.15},
@@ -267,15 +264,12 @@ class TestLyrasSoul(unittest.TestCase):
         t = np.arange(SR * 2, dtype=np.float64) / SR
         master = np.column_stack((np.sin(2 * np.pi * 440.0 * t) * 0.2, np.sin(2 * np.pi * 440.0 * t + 0.4) * 0.2)).astype(np.float32)
         lead = np.zeros_like(master)
-        # Active lead only from 0.20s to 0.50s (leaves 0.50..0.66s for room tail, and 1.0..2.0s completely silent)
         s0, s1 = round(0.20 * SR), round(0.50 * SR)
         lead[s0:s1, 0] = np.sin(2 * np.pi * 1500.0 * t[s0:s1]) * 0.25
         lead[s0:s1, 1] = lead[s0:s1, 0]
 
         out = overdub_lead_on_intact_master(master, lead, sr=SR, early_room_mix=0.12, preserve_silence=True)
-        # 1. Truly silent region (1.2s..1.9s) must remain bit-for-bit identical to master
         np.testing.assert_allclose(out[round(1.2 * SR) : round(1.9 * SR)], master[round(1.2 * SR) : round(1.9 * SR)], atol=1e-6)
-        # 2. Early-reflection room tail right after lead ends (0.51s..0.54s) must NOT be chopped to zero
         diff_tail = np.max(np.abs(out[round(0.51 * SR) : round(0.54 * SR)] - master[round(0.51 * SR) : round(0.54 * SR)]))
         self.assertGreater(float(diff_tail), 1e-4)
 
@@ -306,13 +300,20 @@ class TestLyrasSoul(unittest.TestCase):
                 scope["req_model"] = scope["ACE_MODEL"]
                 exec(code, scope)
 
-    def test_lyra_hybrid_daw_preserves_fractional_downbeats_and_astra_curation(self) -> None:
-        daw_path = Path(__file__).resolve().parents[2] / "scripts" / "lyra_hybrid_daw.py"
-        if not daw_path.is_file():
-            self.skipTest("scripts/lyra_hybrid_daw.py not present")
+    def test_lyra_hybrid_daw_and_colab_notebook_guards(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        daw_path = repo_root / "scripts" / "lyra_hybrid_daw.py"
+        nb_path = repo_root / "notebooks" / "lyra_ace_step_15_colab_l4.ipynb"
+        if not daw_path.is_file() or not nb_path.is_file():
+            self.skipTest("repo scripts/notebooks not present")
         src = daw_path.read_text(encoding="utf-8")
         self.assertIn("def _curate_best_take_with_astra(", src)
         self.assertIn('snapped_theory["chorus_bar"] = max(0.0, float(snapped_chorus_bar))', src)
+        import json as _json
+        nb = _json.loads(nb_path.read_text(encoding="utf-8"))
+        c3 = "".join(nb["cells"][3]["source"])
+        self.assertEqual(c3.count("raise HTTPException(409,"), 2)
+        self.assertIn("body.get('model') or body.get('model_name')", c3)
 
 
 if __name__ == "__main__":
