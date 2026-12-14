@@ -22,6 +22,26 @@ import numpy as np
 import soundfile as sf
 
 SR = 44100
+REAL_STUDIO_SFZ_PRESETS: frozenset[str] = frozenset(
+    {
+        "sfz_strings",
+        "sfz_viola",
+        "sfz_cello",
+        "sfz_cello_spic",
+        "sfz_violin_spic",
+        "sfz_contrabass",
+        "sfz_brass",
+        "sfz_trombone",
+        "sfz_trumpet",
+        "sfz_timpani",
+        "sfz_piano",
+        "sfz_organ",
+        "sfz_harp",
+        "sfz_bass",
+        "sfz_drums_full",
+        "sfz_drums",
+    }
+)
 PITCH_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _ENHARMONIC = {
     "DB": 1,
@@ -175,6 +195,23 @@ def compute_harmonic_shift(
     return (clamped, float(meta.get("estimated_bpm", 140.0) or 140.0), compatible)
 
 
+def filter_real_studio_midi_tracks(midi_tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enforce Real Acoustic Studio Instruments Only (sfizz.vst3); strip synths & empty tracks."""
+    clean: list[dict[str, Any]] = []
+    for idx, trk in enumerate(midi_tracks):
+        if not isinstance(trk, dict):
+            continue
+        preset = str(trk.get("preset", "")).strip()
+        notes = trk.get("notes") or []
+        if preset not in REAL_STUDIO_SFZ_PRESETS or not notes:
+            continue
+        item = copy.deepcopy(trk)
+        item.setdefault("name", f"Studio_{idx + 1}")
+        item.setdefault("bus", item["name"])
+        clean.append(item)
+    return clean
+
+
 def build_composer_brain_counterline(
     root_pc: int,
     mode: str,
@@ -183,7 +220,7 @@ def build_composer_brain_counterline(
     chorus_bar: int,
     climax_bar: int,
 ) -> list[dict[str, Any]]:
-    """Generate Key/BPM-locked Composer Brain `sfizz.vst3` Strings + Brass tracks."""
+    """Compose 3 independent Mozart/Rachmaninoff/Meguro acoustic `sfizz.vst3` voices."""
     # Natural minor: 0, 2, 3, 5, 7, 8, 10; Major: 0, 2, 4, 5, 7, 9, 11
     intervals = (0, 2, 3, 5, 7, 8, 10) if mode == "minor" else (0, 2, 4, 5, 7, 9, 11)
 
@@ -193,6 +230,7 @@ def build_composer_brain_counterline(
         return octave_base + root_pc + intervals[deg] + 12 * oct_off
 
     string_notes: list[dict[str, Any]] = []
+    cello_notes: list[dict[str, Any]] = []
     brass_notes: list[dict[str, Any]] = []
     # Shoji Meguro 2nd-Cycle progression motif (degrees): i -> VI -> III -> VII (bVI / bIII / bVII cadence)
     prog_roots = (0, 5, 2, 6)
@@ -205,7 +243,7 @@ def build_composer_brain_counterline(
         deg_idx = (b - chorus_bar) % len(prog_roots)
         chord_deg = prog_roots[deg_idx]
 
-        # Pythagoras wide spacing: warm upper-mid string fifths / soaring octave counterline in climax
+        # 1. Mozart Violin Period + Fux contrary motion (soaring octave counterline in Climax)
         low_voice = _scale_pitch(60, chord_deg)
         mel_deg = lead_degrees[(b - chorus_bar) % len(lead_degrees)]
         hi_voice = _scale_pitch(72, mel_deg)
@@ -227,7 +265,21 @@ def build_composer_brain_counterline(
                 }
             )
 
-        # Mozart/Rachmaninoff horn swell ONLY at downbeats of 2-bar phrases in Chorus/Climax
+        # 2. Mozart Dies Irae / Meguro driving 8th-note Spiccato Cello ostinato (humanized accents)
+        ost_degs = (chord_deg, chord_deg + 4, chord_deg + 2, chord_deg + 4)
+        for sub_i in range(8):
+            o_deg = ost_degs[sub_i % len(ost_degs)]
+            vel_ost = (98 if in_climax else 84) if (sub_i % 4 == 0) else (74 if sub_i % 2 == 0 else 68)
+            cello_notes.append(
+                {
+                    "step": bar_step + sub_i * 2.0,
+                    "duration_steps": 1.65,
+                    "pitch": _scale_pitch(48, o_deg),
+                    "velocity": vel_ost,
+                }
+            )
+
+        # 3. Rachmaninoff/Mozart French Horn pedal swells at 2-bar climax boundaries
         if (b - chorus_bar) % 2 == 0 and b >= (climax_bar if bars - climax_bar >= 4 else chorus_bar):
             horn_p = _scale_pitch(48, chord_deg)
             brass_notes.append(
@@ -259,6 +311,25 @@ def build_composer_brain_counterline(
                 },
             }
         )
+    if cello_notes:
+        tracks.append(
+            {
+                "name": "Cello_Spic",
+                "bus": "Cello_Spic",
+                "preset": "sfz_cello_spic",
+                "gain_db": -5.0,
+                "pan": 0.14,
+                "notes": cello_notes,
+                "fx": {
+                    "highpass_hz": 130.0,
+                    "eq_mid_hz": 1600.0,
+                    "eq_mid_db": -1.2,
+                    "drive": 0.12,
+                    "width": 1.08,
+                    "reverb_mix": 0.12,
+                },
+            }
+        )
     if brass_notes:
         tracks.append(
             {
@@ -277,7 +348,7 @@ def build_composer_brain_counterline(
                 },
             }
         )
-    return tracks
+    return filter_real_studio_midi_tracks(tracks)
 
 
 def apply_producer_video_arrangement(mix_plan: dict[str, Any], theory: dict[str, Any]) -> dict[str, Any]:

@@ -517,7 +517,7 @@ def _publish_session(
         if prev.startswith("session-") and (EXPORTS / prev / "session.json").is_file():
             before_id = prev
 
-    priority = list((*STEM_NAMES, "Strings", "Brass", "Overdub", "Transitions"))
+    priority = list((*STEM_NAMES, "Strings", "Cello_Spic", "Brass", "Overdub", "Transitions"))
     extra_keys = sorted(k for k in best_stems if k not in priority)
     ordered_names = [n for n in (*priority, *extra_keys) if n in best_stems]
     out_paths: list[Path] = []
@@ -821,13 +821,18 @@ def main(argv: list[str] | None = None) -> int:
     best_dir, best_stems, best_report, best_meta, best_mix_plan = best_state
     MIX_PLAN_PATH.write_text(json.dumps(best_mix_plan, indent=2), encoding="utf-8")
 
-    # Optional Astra Call 2 (Director Critique & Polish, ONLY when --skip-astra is NOT set)
+    # Optional Astra Call 2 (Director Audio-Token Critique + Custom Mozart Counterpoint Writing)
     if not args.skip_astra:
-        print("=== Phase 4b: Astra 6.3 Multimodal Audio Council Critique (Call 2/2) ===", flush=True)
+        print("=== Phase 4b: Astra 6.3 Multimodal Audio-Token Listening & Mozart Counterpoint (Call 2/2) ===", flush=True)
         call2_prompt = (
-            f"Audition the finished Hybrid AI DAW master ({best_dir / 'Lyra Master.wav'}) and all 6 stems in {stems_dir}.\n"
-            "Grade pocket_chair, architect_chair, hook_chair, and mix_chair (>=8/10) in exports/studio_council_log.json, "
-            "and refine exports/hybrid_mix_plan.json (track gains, fx, automation, transitions) if any musical fix raises quality."
+            f"Use your audio-token capabilities to directly listen to the live-recorded session master ({raw_wav}), "
+            f"the current Hybrid DAW master ({best_dir / 'Lyra Master.wav'}), and the 6 cleaned stems in {stems_dir} "
+            f"(detected key={detected_key}, bpm={bpm:.1f}, bars={theory['bars']}, chorus_bar={theory['chorus_bar']}, climax_bar={theory['climax_bar']}).\n"
+            "1. Grade pocket_chair, architect_chair, hook_chair, and mix_chair (>=8/10) in exports/studio_council_log.json.\n"
+            "2. Refine exports/hybrid_mix_plan.json (track gain_db, fx, automation, transitions) AND compose original Mozart/Rachmaninoff/Meguro "
+            "counterpoint in `midi_tracks` inside exports/hybrid_mix_plan.json using ONLY real acoustic `sfizz.vst3` studio presets "
+            "(sfz_strings, sfz_cello_spic, sfz_brass, sfz_piano, sfz_timpani — NO synths), with notes shaped as "
+            "{step, duration_steps, pitch, velocity}, harmonizing strictly with the real vocal melody & chords you heard."
         )
         _run_astra_turn(call2_prompt, EXPORTS / "logs" / "hybrid_astra_call2.log", timeout_secs=420)
         if COUNCIL_LOG_PATH.is_file():
@@ -840,6 +845,29 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[Council notes] errs={fmt_errs} vetoed={vetoed}", flush=True)
         if MIX_PLAN_PATH.is_file():
             astra_plan = json.loads(MIX_PLAN_PATH.read_text(encoding="utf-8"))
+            astra_layers = dict(extra_layers)
+            raw_midi = astra_plan.get("midi_tracks")
+            if isinstance(raw_midi, list) and raw_midi:
+                real_midi = theory_arranger.filter_real_studio_midi_tracks(raw_midi)
+                if real_midi:
+                    try:
+                        astra_vst = work_dir / "vst3_astra"
+                        if astra_vst.exists():
+                            shutil.rmtree(astra_vst)
+                        rendered = _render_reaper_stems(
+                            real_midi, bpm=bpm, bars=int(theory["bars"]), workdir=astra_vst
+                        )
+                        for orch_k in ("Strings", "Cello_Spic", "Brass"):
+                            astra_layers.pop(orch_k, None)
+                        fx_map = {t["name"]: dict(t.get("fx") or {}) for t in real_midi}
+                        for t_name, wav_p in rendered:
+                            astra_layers[t_name] = (wav_p, fx_map.get(t_name, {}))
+                        print(
+                            f"  [Astra Audio-Token Mozart MIDI] Rendered {[n for n, _ in rendered]} via sfizz.vst3",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"  [Astra MIDI render fallback] {exc}", flush=True)
             a_dir = work_dir / "loop_astra"
             a_master, a_stems, a_rep, a_meta = _render_mix_iteration(
                 stem_files,
@@ -847,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                 a_dir,
                 bpm=bpm,
                 overdub_stem=args.overdub_stem,
-                extra_layers=extra_layers,
+                extra_layers=astra_layers,
             )
             if float(a_rep["hit_score"]) >= best_score - 1.0:
                 best_dir, best_stems, best_report, best_meta, best_mix_plan = (
@@ -857,6 +885,7 @@ def main(argv: list[str] | None = None) -> int:
                     a_meta,
                     astra_plan,
                 )
+                extra_layers = astra_layers
 
     # Phase 5: Publish Native Lyra Session
     print("=== Phase 5: Publishing Lyra Multitrack Session ===", flush=True)

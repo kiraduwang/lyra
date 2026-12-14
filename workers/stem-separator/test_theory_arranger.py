@@ -15,6 +15,7 @@ from theory_arranger import (
     apply_producer_video_arrangement,
     build_composer_brain_counterline,
     compute_harmonic_shift,
+    filter_real_studio_midi_tracks,
     parse_key_root,
 )
 
@@ -64,11 +65,17 @@ class TestTheoryArranger(unittest.TestCase):
         midi_tracks = build_composer_brain_counterline(
             root_pc=root_pc, mode=mode, bpm=136.0, bars=24, chorus_bar=10, climax_bar=16
         )
-        self.assertEqual(len(midi_tracks), 2)
+        self.assertEqual(len(midi_tracks), 3)
+        names = {t["name"] for t in midi_tracks}
+        self.assertEqual(names, {"Strings", "Cello_Spic", "Brass"})
         for trk in midi_tracks:
-            self.assertIn(trk["preset"], ("sfz_strings", "sfz_brass"))
+            self.assertIn(trk["preset"], ("sfz_strings", "sfz_cello_spic", "sfz_brass"))
             self.assertTrue(all(n["step"] >= 10 * 16 for n in trk["notes"]))
             self.assertTrue(all("duration_steps" in n and "velocity" in n for n in trk["notes"]))
+
+        mixed = midi_tracks + [{"name": "Synth", "preset": "lead_pluck", "notes": [{"step": 0, "duration_steps": 4, "pitch": 60, "velocity": 90}]}]
+        filtered = filter_real_studio_midi_tracks(mixed)
+        self.assertEqual({t["name"] for t in filtered}, {"Strings", "Cello_Spic", "Brass"})
 
         plan = apply_producer_video_arrangement(
             {"bpm": 136.0, "bars": 24, "tracks": {}, "transitions": []},
