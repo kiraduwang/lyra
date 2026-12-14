@@ -16,5 +16,5 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- One score-conditioned L4 instrumental with real Mozart choir. No local substitute. L4 XL cover uses CPU offload, expandable segments and no startup LM.
+- Keep the JUDICIUM L4 take. Bass velocity fix in exports/judicium/score_revision.json is for next render only. Soul MIDI revision passes but chord checks had zero coverage. No automatic reroll.
 
