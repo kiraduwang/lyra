@@ -16,5 +16,5 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- User capped the run at one take. Do not resume generation without a new request. Choir-only requirement remains unmet.
+- One score-conditioned L4 instrumental with real Mozart choir. No local substitute. Diagnose existing tasks before retry.
 
