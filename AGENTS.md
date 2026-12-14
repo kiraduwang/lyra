@@ -10,7 +10,7 @@ Read and follow these rules on every session (Antigravity, Gemini, Codex/Astra, 
 ## 2. Lyra Architecture & UX Rules
 - **Clean Dark GPUI Only:** No Liquid Glass. Zero dead, fake, or unwired buttons—every visible control must perform real work.
 - **Low Footprint:** Keep idle RAM low, idle CPU near 0% (pause animations when paused/minimized), lock-free zero-allocation audio callbacks, and `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so no console window pops up.
-- **Desktop Shortcut Standing Rule:** Whenever rebuilding `target/release/lyra.exe`, automatically update the user's Desktop `Lyra.lnk` shortcut with `crates/lyra-ui/assets/icon.ico` and relaunch without asking.
+- **Desktop Shortcut & Detached Launch Standing Rule:** Whenever rebuilding `target/release/lyra.exe`, automatically update the user's Desktop `Lyra.lnk` shortcut with `crates/lyra-ui/assets/icon.ico` and relaunch without asking. Always launch Lyra detached outside the shell job object via `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '<lyra.exe>'; CurrentDirectory = '<repo>' }` (never plain `Start-Process` or `explorer.exe` inside a short-lived shell command, which closes child GUI processes on exit), and verify `Get-Process lyra` (`MainWindowTitle = Lyra`) in a separate follow-up call.
 - **Google AI Pro Colab Budget:** If using Colab L4 GPU (`200 CU/mo`, `$0` overage), enforce a hard 50% safety cap (`100 CU/mo`). Do not spin up paid Cloud Run billing.
 
 ## 3. Strict Division of Duties & Permanent Composer Brain Law (`crates/lyra-composer/src/producer.md`)

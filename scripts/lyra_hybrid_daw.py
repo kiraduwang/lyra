@@ -50,6 +50,8 @@ from score_engine import (  # noqa: E402
     _render_natural_stem_tracks,
     _render_reaper_stems,
     _render_transitions,
+    apply_impact_master_bus,
+    overdub_lead_on_intact_master,
 )
 
 STEM_NAMES = ("Vocals", "Guitar", "Bass", "Drums", "Piano", "Other")
@@ -180,7 +182,7 @@ def _build_default_mix_plan(bpm: float, duration_secs: float) -> dict[str, Any]:
     }
 
 
-def _parallel_drum_crush(arr: np.ndarray, bpm: float = 136.0, blend: float = 0.28) -> np.ndarray:
+def _parallel_drum_crush(arr: np.ndarray, bpm: float = 136.0, blend: float = 0.0) -> np.ndarray:
     """Blend a heavily compressed NY parallel drum crush layer underneath dry punchy drums."""
     if len(arr) < 64 or blend <= 0.001 or float(np.max(np.abs(arr))) <= 1e-6:
         return arr
@@ -363,6 +365,128 @@ def _run_colab_lego_backend(
     return raw_wav, stem_files, gen_info
 
 
+def _detect_downbeat_snap_secs(wav_path: Path, fallback_bpm: float, target_bar: int) -> float:
+    """Detect measured downbeat timestamps on `wav_path` and snap `target_bar` to the nearest downbeat."""
+    bar_secs = 240.0 / max(40.0, fallback_bpm)
+    nominal_sec = max(0.0, float(target_bar) * bar_secs)
+    try:
+        import librosa
+
+        y, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+        mono = y.mean(axis=1)
+        if sr != 22050 and len(mono) > 64:
+            mono = librosa.resample(mono, orig_sr=sr, target_sr=22050)
+            sr = 22050
+        _, beat_frames = librosa.beat.beat_track(y=mono, sr=sr, start_bpm=fallback_bpm)
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr)
+        if len(beat_times) >= 4:
+            downbeats = beat_times[::4]
+            nearest = float(downbeats[int(np.argmin(np.abs(downbeats - nominal_sec)))])
+            if abs(nearest - nominal_sec) <= bar_secs * 1.25:
+                return round(nearest, 4)
+    except Exception:
+        pass
+    return round(nominal_sec, 4)
+
+
+def _run_master_intact_pipeline(
+    *,
+    raw_master_wav: Path,
+    work_dir: Path,
+    bpm: float,
+    theory: dict[str, Any],
+    fuse_ripped: str | None,
+    master_target_lufs: float = -9.5,
+) -> tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any]]:
+    """Master-Intact Path: NEVER runs htdemucs_6s on `raw_master_wav`; snaps & overdubs lead directly."""
+    out_dir = work_dir / "master_intact"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    master_arr = hit_critic._read_audio_44k(raw_master_wav)
+    n_frames = len(master_arr)
+    bar_secs = 240.0 / max(40.0, bpm)
+    bars = max(8, int(round((n_frames / float(SR)) / bar_secs)))
+
+    # Extract per-bar chords on raw_master_wav (non-fatal)
+    try:
+        bar_map = lyras_soul.extract_bar_harmonic_map(raw_master_wav, bpm=bpm)
+        (out_dir / "raw_master_chords.json").write_text(json.dumps(bar_map, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    chorus_bar = int(theory.get("chorus_bar", max(4, round(bars * 0.30))))
+    climax_bar = int(theory.get("climax_bar", max(chorus_bar + 4, round(bars * 0.62))))
+    chorus_sec = _detect_downbeat_snap_secs(raw_master_wav, bpm, chorus_bar)
+    climax_sec = _detect_downbeat_snap_secs(raw_master_wav, bpm, climax_bar)
+    snapped_chorus_bar = round(chorus_sec / bar_secs, 3)
+    snapped_climax_bar = round(climax_sec / bar_secs, 3)
+
+    combined = master_arr.astype(np.float32)
+    out_stems: dict[str, Path] = {}
+    backing_p = out_dir / "Backing_Master.wav"
+    sf.write(str(backing_p), master_arr.astype(np.float32), SR, subtype="FLOAT")
+    out_stems["Backing_Master"] = backing_p
+
+    if fuse_ripped:
+        snapped_theory = dict(theory)
+        snapped_theory["chorus_bar"] = max(2, int(round(snapped_chorus_bar)))
+        snapped_theory["climax_bar"] = max(snapped_theory["chorus_bar"] + 4, int(round(snapped_climax_bar)))
+        lead_layers = _prepare_extra_layers(
+            work_dir=out_dir,
+            bpm=bpm,
+            bars=bars,
+            theory=snapped_theory,
+            add_real_orchestra=False,
+            fuse_ripped=fuse_ripped,
+        )
+        for l_name, (l_wav, _) in lead_layers.items():
+            l_arr = hit_critic._read_audio_44k(l_wav)
+            combined = overdub_lead_on_intact_master(
+                combined,
+                l_arr,
+                sr=SR,
+                target_rel_db=-0.5,
+                duck_db=-1.8,
+                pocket_lo_hz=1200.0,
+                pocket_hi_hz=2600.0,
+                guitar_hpf_hz=140.0,
+                early_room_mix=0.07,
+            )
+            dst_l = out_dir / f"{l_name}.wav"
+            sf.write(str(dst_l), l_arr[:n_frames].astype(np.float32), SR, subtype="FLOAT")
+            out_stems[l_name] = dst_l
+            print(
+                f"  [Master-Intact Overdub] {l_name} snapped to downbeats "
+                f"({chorus_sec:.2f}s / {climax_sec:.2f}s) via Mid-only dynamic pocket",
+                flush=True,
+            )
+
+    mix_wav = out_dir / "mix.wav"
+    sf.write(str(mix_wav), combined.astype(np.float32), SR, subtype="FLOAT")
+
+    master_wav = out_dir / "Lyra Master.wav"
+    apply_impact_master_bus(
+        mix_wav,
+        master_wav,
+        target_lufs=master_target_lufs,
+        true_peak_dbtp=-1.0,
+        side_air_db=1.2,
+    )
+    m_j, m_lo, m_all, crest_db = measure_audio(master_wav)
+    report = hit_critic.evaluate_hybrid_mix(
+        master_wav, out_stems, bpm=bpm, loudnorm_info=m_j, target_lufs=master_target_lufs
+    )
+    audio_meta = {
+        "lufs": round(float(m_j["input_i"]), 2),
+        "tp_dbtp": round(float(m_j["input_tp"]), 2),
+        "lra": float(m_j["input_lra"]),
+        "crest_db": round(crest_db, 2),
+        "cor_lo": round(m_lo, 3),
+        "cor_all": round(m_all, 3),
+    }
+    return master_wav, out_stems, report, audio_meta
+
+
 def _prepare_extra_layers(
     *,
     work_dir: Path,
@@ -490,7 +614,7 @@ def _prepare_extra_layers(
                     "name": layer_name,
                     "source_wav": rel_wav,
                     "gain_db": -1.5 if is_vocal else -2.8,
-                    "pan": 0.0 if is_vocal else (0.22 if stem.lower() == "guitar" else -0.16),
+                    "pan": 0.0 if is_vocal else (-0.22 if "vino" in slug else (0.22 if stem.lower() == "guitar" else -0.16)),
                     "placements": placements,
                 }
             ]
@@ -571,7 +695,7 @@ def _render_mix_iteration(
         buf[: len(arr)] = arr
         cfg = tracks_cfg.get(name, {})
         if name == "Drums":
-            buf = _parallel_drum_crush(buf, bpm=bpm, blend=float(cfg.get("parallel_crush", 0.28)))
+            buf = _parallel_drum_crush(buf, bpm=bpm, blend=float(cfg.get("parallel_crush", 0.0)))
         buf = _apply_gain_and_pan(buf, float(cfg.get("gain_db", 0.0)), float(cfg.get("pan", 0.0)))
         raw_stems.append((name, buf.astype(np.float32)))
         track_meta[name] = {
@@ -677,16 +801,20 @@ def _render_mix_iteration(
         check=True,
     )
 
-    # SSL-style radio master bus glue before 2-pass exact EBU R128 loudnorm
+    # SSL-style radio master bus glue + strict <140 Hz mono collapse before 2-pass exact EBU R128 loudnorm
     glued_wav = iter_dir / "mix_glued.wav"
-    glue_af = (
+    glue_fc = (
+        "[0:a]asplit=2[lo][hi];"
+        "[lo]lowpass=f=140,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[lom];"
+        "[hi]highpass=f=140[his];"
+        "[lom][his]amix=inputs=2:normalize=0,"
         "highpass=f=28,"
         "equalizer=f=290:t=q:w=1.2:g=-1.0,"
         "equalizer=f=10500:t=q:w=0.8:g=1.2,"
         "acompressor=threshold=-14dB:ratio=2.0:attack=20:release=90:makeup=1.18"
     )
     sp.run(
-        ["ffmpeg", "-y", "-v", "error", "-i", str(mix_wav), "-af", glue_af, "-c:a", "pcm_f32le", str(glued_wav)],
+        ["ffmpeg", "-y", "-v", "error", "-i", str(mix_wav), "-filter_complex", glue_fc, "-c:a", "pcm_f32le", str(glued_wav)],
         check=True,
     )
     mix_j, _, _, _ = measure_audio(glued_wav)
@@ -941,14 +1069,50 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--ace-backend",
-        choices=("local-cpu", "colab-lego", "colab-cover"),
+        choices=("local-cpu", "colab-text2music", "colab-lego", "colab-cover"),
         default="local-cpu",
-        help="Path A backend: local-cpu (ACE-Music GGUF), colab-lego (Sample-First ACE-Step 1.5 lego stems), or colab-cover (ACE-Step 1.5 cover on ripped skeleton).",
+        help="Path A backend: local-cpu, colab-text2music (unconstrained XL-SFT/Turbo), colab-lego, or colab-cover (low-strength cover on Bloomi_Guitar).",
     )
     parser.add_argument(
         "--ace-url",
         default=None,
         help="Remote Colab L4 ACE-Step 1.5 API base URL (falls back to $env:LYRA_ACE_URL; never hardcoded).",
+    )
+    parser.add_argument(
+        "--ace-model",
+        default="acestep-v15-xl-sft",
+        help="ACE-Step 1.5 model config for Colab text2music/cover (e.g. acestep-v15-xl-sft or acestep-v15-xl-turbo).",
+    )
+    parser.add_argument(
+        "--num-takes",
+        type=int,
+        default=3,
+        help="Number of Colab L4 takes to generate in colab-text2music / colab-cover mode (default 3).",
+    )
+    parser.add_argument(
+        "--reference-audio",
+        type=Path,
+        default=None,
+        help="Optional reference audio clip (e.g. orchestral scale ref) for Colab text2music.",
+    )
+    parser.add_argument(
+        "--master-intact",
+        dest="master_intact",
+        action="store_true",
+        default=None,
+        help="Skip htdemucs_6s round-tripping on GPU master; overdub ripped lead directly via Mid-only dynamic pocket (default ON for colab-text2music/colab-cover).",
+    )
+    parser.add_argument(
+        "--no-master-intact",
+        dest="master_intact",
+        action="store_false",
+        help="Force legacy 6-stem Demucs split on GPU master.",
+    )
+    parser.add_argument(
+        "--master-target-lufs",
+        type=float,
+        default=-9.5,
+        help="Mastering target LUFS (-9.5 Impact Master default, or -14.0 Streaming).",
     )
     parser.add_argument(
         "--lego-tracks",
@@ -958,8 +1122,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--cover-strength",
         type=float,
-        default=0.75,
-        help="Audio cover strength (0..1) when --ace-backend colab-cover (default: 0.75).",
+        default=0.28,
+        help="Audio cover strength (0..1) when --ace-backend colab-cover (default: 0.28 for Bloomi_Guitar-conditioned cover).",
     )
     parser.add_argument("--ace-timeout", type=int, default=1800, help="Timeout seconds for ACE-Music generation.")
     parser.add_argument("--skip-astra", action="store_true")
@@ -1018,7 +1182,9 @@ def main(argv: list[str] | None = None) -> int:
             f"{vocal_rule_line}"
             f"Fused Ripped Stems Planned: {args.fuse_ripped or 'none'}.\n"
             "Write ONLY `exports/hybrid_plan.json` (keys: title, bpm, key, duration_secs, seed, caption, lyrics) and STOP immediately without reading extra files.\n"
-            "If --ripped-vocals-only is active, set lyrics to \"\" and write an instrumental-only caption."
+            "STRICT CAPTION RULE: `caption` MUST be 30-40 words of dense acoustic/production tags (NO bar-by-bar prose essays!). "
+            "Put ALL structural/energy cues (`[Intro - ...]`, `[Pre-Chorus - ...]`, `[Chorus - ...]`, `[Climax - ...]`) inside `lyrics`.\n"
+            "If --ripped-vocals-only is active, keep `lyrics` strictly instrumental section tags (e.g. `[Intro - brass fanfare]\\n[Chorus - explosive full symphony]`) with zero sung words."
         )
         _run_astra_turn(call1_prompt, EXPORTS / "logs" / "hybrid_astra_call1.log", timeout_secs=360)
         plan = json.loads(HYBRID_PLAN_PATH.read_text(encoding="utf-8"))
@@ -1029,12 +1195,108 @@ def main(argv: list[str] | None = None) -> int:
     key = str(plan.get("key", args.key))
     base_seed = int(plan.get("seed", args.seed))
 
-    # Phase 2 & 3: Path A Audio Generation + Stem Prep (Sample-First for Colab Setup B, or Local CPU)
+    # Resolve master-intact default (ON for colab-text2music and colab-cover unless explicitly disabled)
+    use_master_intact = (
+        bool(args.master_intact)
+        if args.master_intact is not None
+        else args.ace_backend in ("colab-text2music", "colab-cover")
+    )
+
+    # Phase 2 & 3: Path A Audio Generation + Stem Prep (Master-Intact Colab, Sample-First Lego, or Local CPU)
     prebuilt_extra_layers: dict[str, tuple[Path, dict[str, Any]]] | None = None
     stems_dir = work_dir / "stems"
     registered_pack: str | None = None
 
-    if args.ace_backend in ("colab-lego", "colab-cover") and not (args.reuse_raw and args.reuse_raw.is_file()):
+    if args.ace_backend == "colab-text2music" and not (args.reuse_raw and args.reuse_raw.is_file()):
+        print(
+            f"=== Phase 2 (Colab L4 text2music | model={args.ace_model} | takes={args.num_takes} | master_intact={use_master_intact}) ===",
+            flush=True,
+        )
+        ace_caption = str(plan["caption"])
+        ace_lyrics = str(plan.get("lyrics", "[Instrumental]"))
+        if args.ripped_vocals_only and "instrumental" not in ace_caption.lower():
+            ace_caption = f"{ace_caption}, strictly instrumental, zero vocals"
+        take_wavs: list[Path] = []
+        best_take: Path | None = None
+        best_rms = -999.0
+        for take_i in range(max(1, int(args.num_takes))):
+            t_wav = work_dir / f"raw_take_{take_i + 1}.wav"
+            payload = colab_ace_client.build_task_payload(
+                "text2music",
+                caption=ace_caption,
+                lyrics=ace_lyrics or "[Instrumental]",
+                bpm=bpm,
+                keyscale=key,
+                duration=dur,
+                seed=base_seed + take_i * 19,
+                reference_audio=args.reference_audio,
+                model_name=args.ace_model,
+            )
+            colab_ace_client.run_ace_task_async(
+                out_wav=t_wav, payload=payload, base_url=args.ace_url, timeout_secs=args.ace_timeout
+            )
+            arr_t = hit_critic._read_audio_44k(t_wav)
+            r_db = 20.0 * math.log10(float(np.sqrt(np.mean(arr_t**2)) + 1e-12))
+            take_wavs.append(t_wav)
+            print(f"  [Colab L4 Take {take_i + 1}/{args.num_takes}] {t_wav.name} (rms={r_db:.1f} dB)", flush=True)
+            if r_db > best_rms:
+                best_rms = r_db
+                best_take = t_wav
+        assert best_take is not None
+        raw_wav = work_dir / "raw_master.wav"
+        shutil.copy2(best_take, raw_wav)
+        gen_info = {
+            "backend": "colab-text2music",
+            "model": args.ace_model,
+            "wav": str(raw_wav),
+            "takes": [str(p) for p in take_wavs],
+            "master_intact": use_master_intact,
+        }
+        theory = theory_arranger.analyze_audio_theory(raw_wav, fallback_bpm=bpm)
+        theory = _apply_reference_blueprint(theory, args.reference)
+        detected_key = str(theory.get("key") or key)
+        if use_master_intact:
+            print("=== Phase 3 & 4 (Master-Intact Mode — Skipping htdemucs_6s Round-Trip!) ===", flush=True)
+            m_wav, m_stems, m_rep, m_meta = _run_master_intact_pipeline(
+                raw_master_wav=raw_wav,
+                work_dir=work_dir,
+                bpm=bpm,
+                theory=theory,
+                fuse_ripped=args.fuse_ripped,
+                master_target_lufs=args.master_target_lufs,
+            )
+            pub_dir = _publish_session(
+                title=title,
+                bpm=bpm,
+                key=detected_key,
+                plan=plan,
+                mix_plan={"mode": "master_intact", "target_lufs": args.master_target_lufs},
+                best_dir=m_wav.parent,
+                best_report=m_rep,
+                audio_meta=m_meta,
+                best_stems=m_stems,
+                theory=theory,
+                registered_pack=None,
+            )
+            summary = {
+                "session_id": pub_dir.name,
+                "session_dir": str(pub_dir),
+                "title": title,
+                "bpm": bpm,
+                "key": detected_key,
+                "used_astra": not args.skip_astra,
+                "master_intact": True,
+                "hit_score": m_rep["hit_score"],
+                "meter": m_meta,
+                "gen_info": gen_info,
+            }
+            SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            print(f"PUBLISHED_HYBRID_SESSION={pub_dir}", flush=True)
+            return 0
+        split_info = ace_engine.split_and_clean_ace_master(raw_wav, stems_dir)
+        stem_files = {k: Path(v) for k, v in split_info["stems"].items()}
+
+    elif args.ace_backend in ("colab-lego", "colab-cover") and not (args.reuse_raw and args.reuse_raw.is_file()):
         print(f"=== Phase 2 (Setup B Sample-First): Building Ripped Skeleton + {args.ace_backend} ===", flush=True)
         root_pc_init, mode_init = theory_arranger.parse_key_root(key)
         skel_bars = max(8, int(round(dur / (240.0 / max(40.0, bpm)))))
@@ -1093,27 +1355,87 @@ def main(argv: list[str] | None = None) -> int:
             )
             stems_dir = work_dir / "lego_stems"
         else:
+            take_wavs = []
+            best_take = None
+            best_rms = -999.0
+            for take_i in range(max(1, int(args.num_takes))):
+                t_wav = work_dir / f"raw_cover_take_{take_i + 1}.wav"
+                cover_payload = colab_ace_client.build_task_payload(
+                    "cover",
+                    caption=ace_caption,
+                    lyrics=ace_lyrics or "[Instrumental]",
+                    bpm=bpm,
+                    keyscale=key,
+                    duration=dur,
+                    seed=base_seed + take_i * 19,
+                    src_audio=skeleton_wav,
+                    model_name=args.ace_model,
+                    audio_cover_strength=args.cover_strength,
+                )
+                colab_ace_client.run_ace_task_async(
+                    out_wav=t_wav,
+                    payload=cover_payload,
+                    base_url=args.ace_url,
+                    timeout_secs=args.ace_timeout,
+                )
+                arr_t = hit_critic._read_audio_44k(t_wav)
+                r_db = 20.0 * math.log10(float(np.sqrt(np.mean(arr_t**2)) + 1e-12))
+                take_wavs.append(t_wav)
+                if r_db > best_rms:
+                    best_rms = r_db
+                    best_take = t_wav
+            assert best_take is not None
             raw_wav = work_dir / "raw_master.wav"
-            cover_payload = colab_ace_client.build_task_payload(
-                "cover",
-                caption=ace_caption,
-                lyrics=ace_lyrics or "[Instrumental]",
-                bpm=bpm,
-                keyscale=key,
-                duration=dur,
-                seed=base_seed,
-                src_audio=skeleton_wav,
-                audio_cover_strength=args.cover_strength,
-            )
-            gen_info = colab_ace_client.run_ace_task(
-                out_wav=raw_wav,
-                payload=cover_payload,
-                base_url=args.ace_url,
-                endpoint="/lyra_generate",
-                timeout_secs=args.ace_timeout,
-            )
-            gen_info["backend"] = "colab-cover"
-            gen_info["skeleton_wav"] = str(skeleton_wav)
+            shutil.copy2(best_take, raw_wav)
+            gen_info = {
+                "backend": "colab-cover",
+                "model": args.ace_model,
+                "wav": str(raw_wav),
+                "takes": [str(p) for p in take_wavs],
+                "skeleton_wav": str(skeleton_wav),
+                "master_intact": use_master_intact,
+            }
+            if use_master_intact:
+                theory = theory_arranger.analyze_audio_theory(raw_wav, fallback_bpm=bpm)
+                theory = _apply_reference_blueprint(theory, args.reference)
+                detected_key = str(theory.get("key") or key)
+                print("=== Phase 3 & 4 (Master-Intact Mode — Skipping htdemucs_6s Round-Trip!) ===", flush=True)
+                m_wav, m_stems, m_rep, m_meta = _run_master_intact_pipeline(
+                    raw_master_wav=raw_wav,
+                    work_dir=work_dir,
+                    bpm=bpm,
+                    theory=theory,
+                    fuse_ripped=args.fuse_ripped,
+                    master_target_lufs=args.master_target_lufs,
+                )
+                pub_dir = _publish_session(
+                    title=title,
+                    bpm=bpm,
+                    key=detected_key,
+                    plan=plan,
+                    mix_plan={"mode": "master_intact", "target_lufs": args.master_target_lufs},
+                    best_dir=m_wav.parent,
+                    best_report=m_rep,
+                    audio_meta=m_meta,
+                    best_stems=m_stems,
+                    theory=theory,
+                    registered_pack=None,
+                )
+                summary = {
+                    "session_id": pub_dir.name,
+                    "session_dir": str(pub_dir),
+                    "title": title,
+                    "bpm": bpm,
+                    "key": detected_key,
+                    "used_astra": not args.skip_astra,
+                    "master_intact": True,
+                    "hit_score": m_rep["hit_score"],
+                    "meter": m_meta,
+                    "gen_info": gen_info,
+                }
+                SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                print(f"PUBLISHED_HYBRID_SESSION={pub_dir}", flush=True)
+                return 0
             print("=== Phase 3: htdemucs_6s + stem_cleaner + Theory Analysis ===", flush=True)
             split_info = ace_engine.split_and_clean_ace_master(raw_wav, stems_dir)
             stem_files = {k: Path(v) for k, v in split_info["stems"].items()}

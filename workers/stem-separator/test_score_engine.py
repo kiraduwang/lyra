@@ -209,6 +209,95 @@ class TestScoreEngine(unittest.TestCase):
             self.assertTrue(np.isfinite(arr).all())
             self.assertGreater(float(np.max(np.abs(arr))), 0.05)
 
+    def test_declicker_removes_needle_spikes_without_crushing_stem(self):
+        sr = score_engine.SR
+        t = np.arange(sr * 2, dtype=np.float32) / sr
+        clean = np.column_stack((0.18 * np.sin(2.0 * np.pi * 440.0 * t),) * 2).astype(np.float32)
+        spiked = clean.copy()
+        spiked[sr : sr + 2, :] = 10.0
+
+        out = dict(score_engine._polish_mix_stems([("Vocals", spiked)], bpm=152.0))["Vocals"]
+        self.assertLessEqual(float(np.max(np.abs(out))), 0.96)
+        body_rms = float(np.sqrt(np.mean(out[sr // 4 : sr // 2] ** 2)))
+        clean_rms = float(np.sqrt(np.mean(clean[sr // 4 : sr // 2] ** 2)))
+        self.assertGreater(body_rms, clean_rms * 0.75)
+
+    def test_overdub_lead_on_intact_master_silent_window_and_low_phase(self):
+        sr = score_engine.SR
+        t = np.arange(sr * 3, dtype=np.float64) / sr
+        # Stereo master with wide >140Hz side content and mono <140Hz bass
+        sub = 0.20 * np.sin(2.0 * np.pi * 65.0 * t)
+        mid_hi_l = 0.16 * np.sin(2.0 * np.pi * 1600.0 * t)
+        mid_hi_r = 0.16 * np.sin(2.0 * np.pi * 1600.0 * t + 0.7)
+        master = np.column_stack((sub + mid_hi_l, sub + mid_hi_r)).astype(np.float32)
+
+        # Lead is completely silent in [0..1.5s], active in [1.5..3.0s]
+        lead = np.zeros_like(master)
+        lead_sig = (0.04 * np.sin(2.0 * np.pi * 1800.0 * t[int(1.5 * sr) :])).astype(np.float32)
+        lead[int(1.5 * sr) :, 0] = lead_sig
+        lead[int(1.5 * sr) :, 1] = lead_sig
+
+        out = score_engine.overdub_lead_on_intact_master(master, lead, sr=sr, target_rel_db=-0.5)
+        # (a1) Silent window [0.2s..1.2s] must leave master virtually bit-identical
+        diff = float(np.max(np.abs(out[int(0.2 * sr) : int(1.2 * sr)] - master[int(0.2 * sr) : int(1.2 * sr)])))
+        self.assertLess(diff, 1e-4)
+
+        # (a2) <140 Hz mono phase correlation >= 0.98
+        from scipy import signal as sp_sig
+
+        sos = sp_sig.butter(2, 140.0, btype="lowpass", fs=sr, output="sos")
+        lo = sp_sig.sosfilt(sos, out, axis=0)
+        cor_lo = float(np.corrcoef(lo[:, 0], lo[:, 1])[0, 1])
+        self.assertGreaterEqual(cor_lo, 0.98)
+
+    def test_overdub_lead_active_rms_stages_within_1db_of_target(self):
+        sr = score_engine.SR
+        t = np.arange(sr * 2, dtype=np.float64) / sr
+        master = np.column_stack((0.18 * np.sin(2.0 * np.pi * 300.0 * t),) * 2).astype(np.float32)
+        # Quiet raw lead (-19 dB below master, above -38 dBFS active gate) at 900 Hz (outside duck band)
+        quiet_lead = np.column_stack((0.03 * np.sin(2.0 * np.pi * 900.0 * t),) * 2).astype(np.float32)
+
+        out = score_engine.overdub_lead_on_intact_master(
+            master, quiet_lead, sr=sr, target_rel_db=-0.5, duck_db=0.0, early_room_mix=0.0
+        )
+        added_lead = out - master
+        m_rms = float(np.sqrt(np.mean(master[sr // 4 : (3 * sr) // 4] ** 2)))
+        l_rms = float(np.sqrt(np.mean(added_lead[sr // 4 : (3 * sr) // 4] ** 2)))
+        rel_db = 20.0 * np.log10((l_rms + 1e-12) / (m_rms + 1e-12))
+        self.assertAlmostEqual(rel_db, -0.5, delta=1.0)
+
+    def test_master_intact_never_invokes_htdemucs_on_raw_master(self):
+        import tempfile
+        import soundfile as sf
+        from unittest import mock
+
+        scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import lyra_hybrid_daw as lhd
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            sr = score_engine.SR
+            t = np.arange(sr * 2, dtype=np.float32) / sr
+            raw = np.column_stack((0.2 * np.sin(2.0 * np.pi * 220.0 * t),) * 2).astype(np.float32)
+            raw_p = work / "raw_master.wav"
+            sf.write(str(raw_p), raw, sr, subtype="FLOAT")
+
+            with mock.patch.object(lhd.ace_engine, "split_and_clean_ace_master") as m_split:
+                m_wav, stems, rep, meta = lhd._run_master_intact_pipeline(
+                    raw_master_wav=raw_p,
+                    work_dir=work,
+                    bpm=152.0,
+                    theory={"bars": 8, "chorus_bar": 2, "climax_bar": 6},
+                    fuse_ripped=None,
+                    master_target_lufs=-9.5,
+                )
+            m_split.assert_not_called()
+            self.assertTrue(m_wav.is_file())
+            self.assertIn("Backing_Master", stems)
+            self.assertLessEqual(meta["tp_dbtp"], -1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

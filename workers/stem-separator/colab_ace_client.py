@@ -134,6 +134,8 @@ def build_task_payload(
     duration: float | None = None,
     seed: int = 42,
     src_audio: Path | None = None,
+    reference_audio: Path | None = None,
+    model_name: str | None = None,
     audio_cover_strength: float = 0.75,
     repainting_start: float = 0.0,
     repainting_end: float = -1.0,
@@ -157,6 +159,11 @@ def build_task_payload(
         payload["keyscale"] = str(keyscale)
     if duration is not None:
         payload["duration"] = round(float(duration), 2)
+    if model_name:
+        payload["model"] = str(model_name).strip()
+    if reference_audio is not None and Path(reference_audio).is_file():
+        payload["reference_audio_b64"] = _encode_audio_b64(reference_audio)
+        payload["reference_audio_name"] = Path(reference_audio).name
 
     if task in ("cover", "repaint", "lego", "extract"):
         if src_audio is None:
@@ -264,3 +271,54 @@ def generate_lego_stem(
         endpoint=endpoint,
         api_token=api_token,
     )
+
+
+def run_ace_task_async(
+    out_wav: Path,
+    payload: dict[str, Any],
+    base_url: str | None = None,
+    timeout_secs: int = 420,
+    poll_interval_secs: float = 2.0,
+    api_token: str | None = None,
+) -> dict[str, Any]:
+    """Submit via /lyra_submit and poll /lyra_poll/{task_id} (immune to Cloudflare 100s timeout)."""
+    import time
+
+    root = get_ace_url(base_url)
+    hdrs = _auth_headers(api_token)
+    try:
+        _, sub_body, _ = _http_json(f"{root}/lyra_submit", payload=payload, timeout_secs=60, headers=hdrs)
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc):
+            return run_ace_task(
+                out_wav=out_wav,
+                payload=payload,
+                base_url=base_url,
+                endpoint="/lyra_generate",
+                timeout_secs=timeout_secs,
+                api_token=api_token,
+            )
+        raise
+    sub_j = json.loads(sub_body.decode("utf-8", errors="replace"))
+    task_id = sub_j.get("task_id")
+    if not task_id:
+        raise RuntimeError(f"/lyra_submit did not return task_id: {str(sub_j)[:300]}")
+
+    deadline = time.time() + timeout_secs
+    while time.time() < deadline:
+        status, body, headers = _http_json(
+            f"{root}/lyra_poll/{task_id}", payload=None, timeout_secs=60, headers=hdrs
+        )
+        ctype = (headers.get("Content-Type") or headers.get("content-type") or "").lower()
+        if "audio/" in ctype or body[:4] == b"RIFF":
+            out_wav.parent.mkdir(parents=True, exist_ok=True)
+            out_wav.write_bytes(body)
+            return {
+                "wav": str(out_wav),
+                "status": status,
+                "task_type": payload.get("task_type"),
+                "task_id": task_id,
+                "bytes": len(body),
+            }
+        time.sleep(poll_interval_secs)
+    raise RuntimeError(f"ACE-Step async task {task_id} timed out after {timeout_secs}s")

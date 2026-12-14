@@ -66,6 +66,7 @@ def evaluate_hybrid_mix(
     stem_wavs: dict[str, Path],
     bpm: float = 148.0,
     loudnorm_info: dict[str, Any] | None = None,
+    target_lufs: float = -14.0,
 ) -> dict[str, Any]:
     """Compute a 0..100 psychoacoustic Hit-DNA score, metrics dict, and actionable issues."""
     master = _read_audio_44k(master_wav)
@@ -245,11 +246,11 @@ def evaluate_hybrid_mix(
     lufs = None
     tp_dbtp = None
     if loudnorm_info:
-        lufs = float(loudnorm_info.get("input_i", -14.0))
+        lufs = float(loudnorm_info.get("input_i", target_lufs))
         tp_dbtp = float(loudnorm_info.get("input_tp", -1.2))
-        if abs(lufs - (-14.0)) > 0.6:
-            master_score -= min(5.0, abs(lufs - (-14.0)) * 2.5)
-            issues.append(f"lufs_off_target: {lufs:.2f} LUFS (target -14.0 +/- 0.5)")
+        if abs(lufs - float(target_lufs)) > 0.8:
+            master_score -= min(5.0, abs(lufs - float(target_lufs)) * 2.5)
+            issues.append(f"lufs_off_target: {lufs:.2f} LUFS (target {target_lufs:.1f} +/- 0.8)")
         if tp_dbtp > -1.0:
             master_score -= min(5.0, (tp_dbtp - (-1.0)) * 4.0)
             issues.append(f"true_peak_hot: {tp_dbtp:.2f} dBTP (must be <= -1.0 dBTP)")

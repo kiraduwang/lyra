@@ -9,8 +9,11 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 - **Hard Code Gates Over Prompt Wishes:** Vocal constraints (`--ripped-vocals-only`), non-stacking automation, dry-first stems, and preserving Astra's mix against heuristic overwrites are enforced in Python code.
 - **Thin Rust Shell & Repo Hygiene:** Keep Rust/GPUI frozen as transport/viewer until offline audio proves release-grade. Run `pytest`, `cargo test --workspace`, and `scripts/pre-push-audit.ps1` (`0` leaks) before every push.
 
-## Current Engineering Handoff
-The all-in-one **Lyra's Soul** package is ready for local verification (`pytest`, `cargo test`, `pre-push-audit.ps1`) without altering `session-1797268595217816400` or spending Astra tokens. Pause for user GO before pushing to GitHub or running CORONA IRAE V2.
+## Current Engineering State
+- **Clean "Mog Suno" Master-Intact Pipeline** implemented & verified (`48/48` Python tests, `16/16` Rust tests, `0` `gitleaks` leaks, `0` Astra tokens spent):
+  - `score_engine.py`: `overdub_lead_on_intact_master()` (Mid-only zero-phase `1.2–2.6 kHz` dynamic pocket, active-window `-0.5 dB` staging, 45ms early room on lead only, `<140 Hz` mono lock, `_declick_and_tame_peaks`) + `apply_impact_master_bus()` (`-9.5 LUFS` Impact Master default / `-14.0` Streaming, Side-only `>7 kHz` air, `<= -1.0 dBTP`).
+  - `lyra_hybrid_daw.py`: `--master-intact` skips `htdemucs_6s` on our own GPU stereo master, `_parallel_drum_crush` default `blend=0.0`, `--ace-backend colab-text2music`, `--ace-model acestep-v15-xl-sft`, `--num-takes`, downbeat-snapped `Bloomi_Guitar`, and dense 30–40 word tag captions.
+  - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- Choose post-push MIR & VST3 upgrades after Antigravity's 8-bar prototype benchmark: (a) keep lightweight FFT bar-chord mapper vs. add `sheetsage-infer` / `basic-pitch`, (b) keep REAPER `.rpp` vs. `pedalboard` VST3 host, and (c) pick which studio VST3 instrument libraries replace `VSCO-2-CE`.
+- Give **GO** to run the 4-take Colab L4 prototype (2 `xl-sft`/`xl-turbo` `text2music` + 2 `cover 0.28` on `Bloomi_Guitar`, zero `VSCO-2-CE`) for blind A/B with Astra, and/or **GO** to commit & push to GitHub.

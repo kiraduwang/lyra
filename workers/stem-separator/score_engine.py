@@ -1210,6 +1210,236 @@ def _apply_track_fx(
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def _declick_and_tame_peaks(buf: np.ndarray, is_drum: bool = False) -> np.ndarray:
+    """Shave sub-5ms digital needle spikes & soft-limit peaks > -1 dBFS without crushing stem RMS."""
+    if len(buf) < 16:
+        return buf
+    out = np.nan_to_num(buf.astype(np.float64, copy=True), nan=0.0, posinf=0.0, neginf=0.0)
+    # 1. Local 50ms RMS envelope to detect unnatural needle clicks (e.g. 40-60 dB above local floor)
+    win = max(64, round(0.050 * SR))
+    ker = np.ones(win, dtype=np.float64) / float(win)
+    sq_mono = 0.5 * (out[:, 0] ** 2 + out[:, 1] ** 2)
+    local_rms = np.sqrt(np.convolve(sq_mono, ker, mode="same") + 1e-12)
+    crest_mult = 8.0 if is_drum else 5.5
+    # Cap local needle ceiling so a single stray sample on silence cannot jump to 0 dBFS
+    needle_ceil = np.maximum(local_rms * crest_mult, 0.04 if not is_drum else 0.08)
+    abs_out = np.abs(out)
+    over = abs_out > needle_ceil[:, None]
+    if np.any(over):
+        ceil_2d = np.broadcast_to(needle_ceil[:, None], out.shape)
+        excess = (abs_out[over] - ceil_2d[over]) / np.maximum(ceil_2d[over], 1e-6)
+        tamed = ceil_2d[over] * (1.0 + 0.15 * np.tanh(excess / 0.15))
+        out[over] = np.sign(out[over]) * tamed
+
+    # 2. Transparent soft-knee ceiling at 0.95 (-0.45 dBFS) instead of whole-track peak scaling
+    knee = 0.89
+    headroom = 0.06
+    abs_out = np.abs(out)
+    hot = abs_out > knee
+    if np.any(hot):
+        out[hot] = np.sign(out[hot]) * (knee + headroom * np.tanh((abs_out[hot] - knee) / headroom))
+    return out
+
+
+def _as_stereo_f64(arr: np.ndarray) -> np.ndarray:
+    x = np.asarray(arr, dtype=np.float64)
+    if x.ndim == 1:
+        x = np.column_stack((x, x))
+    elif x.shape[1] == 1:
+        x = np.column_stack((x[:, 0], x[:, 0]))
+    elif x.shape[1] > 2:
+        x = x[:, :2]
+    return np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _envelope_ar(mono: np.ndarray, sr: int, attack_ms: float = 10.0, release_ms: float = 140.0) -> np.ndarray:
+    """Smooth attack/release peak-RMS envelope; stays strictly 0.0 on zero input."""
+    x = np.abs(mono)
+    if len(x) == 0 or float(np.max(x)) <= 1e-12:
+        return np.zeros_like(x, dtype=np.float64)
+    a_att = math.exp(-1.0 / max(1.0, (attack_ms / 1000.0) * sr))
+    a_rel = math.exp(-1.0 / max(1.0, (release_ms / 1000.0) * sr))
+    env = np.empty_like(x, dtype=np.float64)
+    cur = 0.0
+    for i in range(len(x)):
+        v = float(x[i])
+        if v > cur:
+            cur = a_att * cur + (1.0 - a_att) * v
+        else:
+            cur = a_rel * cur + (1.0 - a_rel) * v
+        env[i] = cur
+    return env
+
+
+def overdub_lead_on_intact_master(
+    master: np.ndarray,
+    lead: np.ndarray,
+    sr: int = SR,
+    target_rel_db: float = -0.5,
+    duck_db: float = -1.8,
+    pocket_lo_hz: float = 1200.0,
+    pocket_hi_hz: float = 2600.0,
+    guitar_hpf_hz: float = 140.0,
+    early_room_mix: float = 0.07,
+) -> np.ndarray:
+    """Overdub a dry lead stem (e.g. Blooming Villain Guitar) onto an intact stereo master.
+
+    - Leaves `master` bit-for-bit untouched during silent `lead` windows (except <140 Hz mono lock).
+    - Stages `lead` active windows (> -38 dBFS) to `target_rel_db` relative to `master`.
+    - Carves a zero-phase Mid-only dynamic pocket (`pocket_lo_hz..pocket_hi_hz`, `duck_db`)
+      driven by `lead`'s 10ms/140ms envelope so stereo sides stay wide.
+    - Adds subtle 45ms early-reflection room glue to `lead` only, enforces <140 Hz mono
+      (`cor_lo >= 0.98`), and finishes with `_declick_and_tame_peaks()`.
+    """
+    m = _as_stereo_f64(master)
+    n_frames = len(m)
+    if n_frames == 0:
+        return m.astype(np.float32)
+
+    l_raw = _as_stereo_f64(lead)
+    l_buf = np.zeros((n_frames, 2), dtype=np.float64)
+    copy_n = min(len(l_raw), n_frames)
+    if copy_n > 0:
+        l_buf[:copy_n] = l_raw[:copy_n]
+
+    # 1. 2nd-order HPF (140 Hz) on lead ONLY
+    if 20.0 < guitar_hpf_hz < (sr * 0.45) and n_frames >= 32 and float(np.max(np.abs(l_buf))) > 1e-9:
+        sos_hp = signal.butter(2, guitar_hpf_hz, btype="highpass", fs=sr, output="sos")
+        l_buf = signal.sosfiltfilt(sos_hp, l_buf, axis=0)
+
+    # 2. Active-window RMS staging (> -38 dBFS) so lead sits at target_rel_db over master
+    win = max(64, round(0.050 * sr))
+    ker = np.ones(win, dtype=np.float64) / float(win)
+    lead_sq = 0.5 * (l_buf[:, 0] ** 2 + l_buf[:, 1] ** 2)
+    lead_win_rms = np.sqrt(np.convolve(lead_sq, ker, mode="same") + 1e-18)
+    thresh_lin = 10.0 ** (-38.0 / 20.0)
+    active_mask = lead_win_rms > thresh_lin
+
+    has_active_lead = bool(np.any(active_mask))
+    if has_active_lead:
+        lead_act_rms = float(np.sqrt(np.mean(lead_sq[active_mask]) + 1e-18))
+        master_sq = 0.5 * (m[:, 0] ** 2 + m[:, 1] ** 2)
+        master_act_rms = float(np.sqrt(np.mean(master_sq[active_mask]) + 1e-18))
+        if lead_act_rms > 1e-9 and master_act_rms > 1e-9:
+            desired_rms = master_act_rms * (10.0 ** (float(target_rel_db) / 20.0))
+            gain = float(np.clip(desired_rms / lead_act_rms, 0.1, 16.0))
+            l_buf = l_buf * gain
+    else:
+        l_buf[:] = 0.0
+
+    # 3. Zero-phase Mid-only dynamic pocket (1.2-2.6 kHz, duck_db, 10ms/140ms) driven by lead
+    m_out = m.copy()
+    if has_active_lead and n_frames >= 32 and duck_db < -0.05:
+        lead_mono = 0.5 * (l_buf[:, 0] + l_buf[:, 1])
+        lead_env = _envelope_ar(lead_mono, sr=sr, attack_ms=10.0, release_ms=140.0)
+        # Gate strictly to 0.0 wherever lead is silent so master stays bit-for-bit untouched
+        lead_env = np.where(lead_env > 1e-5, lead_env, 0.0)
+        ref = max(float(np.percentile(lead_env[active_mask], 90)), 1e-5)
+        depth = np.clip(lead_env / ref, 0.0, 1.0)
+
+        mid = 0.5 * (m[:, 0] + m[:, 1])
+        side = 0.5 * (m[:, 0] - m[:, 1])
+        lo_c = max(40.0, min(pocket_lo_hz, sr * 0.40))
+        hi_c = max(lo_c + 50.0, min(pocket_hi_hz, sr * 0.45))
+        sos_bp = signal.butter(2, [lo_c, hi_c], btype="bandpass", fs=sr, output="sos")
+        mid_pocket = signal.sosfiltfilt(sos_bp, mid)
+        atten = (1.0 - 10.0 ** (float(duck_db) / 20.0)) * depth
+        mid_ducked = mid - mid_pocket * atten
+        m_out[:, 0] = mid_ducked + side
+        m_out[:, 1] = mid_ducked - side
+
+    # 4. Subtle 45ms early-reflection room glue on lead ONLY
+    if has_active_lead and early_room_mix > 0.001 and n_frames >= 32:
+        er_len = max(32, round(0.045 * sr))
+        er_ir = np.zeros((er_len, 2), dtype=np.float64)
+        for ms, amp_l, amp_r in ((11.0, 0.55, -0.35), (19.0, -0.40, 0.50), (29.0, 0.32, 0.28), (41.0, -0.22, 0.25)):
+            idx = min(er_len - 1, max(1, round((ms / 1000.0) * sr)))
+            er_ir[idx, 0] += amp_l
+            er_ir[idx, 1] += amp_r
+        er_norm = float(np.sqrt(np.mean(np.sum(er_ir ** 2, axis=0))) + 1e-9)
+        er_ir /= er_norm
+        wet_l = signal.fftconvolve(l_buf[:, 0], er_ir[:, 0], mode="full")[:n_frames]
+        wet_r = signal.fftconvolve(l_buf[:, 1], er_ir[:, 1], mode="full")[:n_frames]
+        l_buf = l_buf + np.column_stack((wet_l, wet_r)) * float(np.clip(early_room_mix, 0.0, 0.25))
+
+    # 5. Sum master + lead, enforce <140 Hz mono (cor_lo >= 0.98), and run _declick_and_tame_peaks
+    combined = m_out + l_buf
+    if n_frames >= 32:
+        mid_c = 0.5 * (combined[:, 0] + combined[:, 1])
+        side_c = 0.5 * (combined[:, 0] - combined[:, 1])
+        sos_lp = signal.butter(2, 140.0, btype="lowpass", fs=sr, output="sos")
+        side_lo = signal.sosfiltfilt(sos_lp, side_c)
+        if float(np.max(np.abs(side_lo))) > 1e-6:
+            side_clean = side_c - side_lo
+            combined[:, 0] = mid_c + side_clean
+            combined[:, 1] = mid_c - side_clean
+
+    # Only run peak tamer if peaks/spikes exceed safe bounds (keeps silent-lead master bit-clean)
+    if has_active_lead or float(np.max(np.abs(combined))) > 0.89:
+        combined = _declick_and_tame_peaks(combined, is_drum=False)
+    return combined.astype(np.float32)
+
+
+def apply_impact_master_bus(
+    in_wav: Path,
+    out_wav: Path,
+    target_lufs: float = -9.5,
+    true_peak_dbtp: float = -1.0,
+    side_air_db: float = 1.2,
+) -> dict[str, Any]:
+    """Master stereo WAV with optional Side-only >7 kHz air, soft-clipper (Impact), and EBU R128."""
+    data, sr = sf.read(str(in_wav), dtype="float32", always_2d=True)
+    x = _as_stereo_f64(data)
+    n_frames = len(x)
+
+    # 1. Subtle Side-only air shelf (> 7 kHz, +1.2 dB) + <140 Hz mono guarantee
+    if n_frames >= 64:
+        mid = 0.5 * (x[:, 0] + x[:, 1])
+        side = 0.5 * (x[:, 0] - x[:, 1])
+        sos_lp = signal.butter(2, 140.0, btype="lowpass", fs=sr, output="sos")
+        side = side - signal.sosfiltfilt(sos_lp, side)
+        if abs(side_air_db) > 0.05 and sr > 16000:
+            sos_air = signal.butter(2, 7000.0, btype="highpass", fs=sr, output="sos")
+            side_hi = signal.sosfiltfilt(sos_air, side)
+            side = side + side_hi * (10.0 ** (float(side_air_db) / 20.0) - 1.0)
+        x[:, 0] = mid + side
+        x[:, 1] = mid - side
+
+    # 2. Gentle transparent soft-clipper for Impact Master loudness (target_lufs > -12.0)
+    if float(target_lufs) > -12.0:
+        drive_lin = 1.25
+        x = np.tanh(x * drive_lin) / math.tanh(drive_lin)
+
+    x = _declick_and_tame_peaks(x, is_drum=False)
+    pre_wav = out_wav.parent / "_impact_pre.wav"
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(pre_wav), x.astype(np.float32), sr, subtype="FLOAT")
+
+    # 3. 2-pass EBU R128 loudnorm + strict <= true_peak_dbtp limiter (24-bit / 48 kHz)
+    m_res = sp.run(
+        [
+            "ffmpeg", "-hide_banner", "-i", str(pre_wav),
+            "-af", f"loudnorm=I={target_lufs:.1f}:LRA=11:TP={true_peak_dbtp:.1f}:print_format=json",
+            "-f", "null", "-",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    info = json.loads(m_res.stderr[m_res.stderr.rindex("{") : m_res.stderr.rindex("}") + 1])
+    params = "".join(f":measured_{k}={info['input_' + k]}" for k in ("i", "tp", "lra", "thresh"))
+    lim_db = min(-1.05, float(true_peak_dbtp) - 0.1)
+    chain = (
+        f"loudnorm=I={target_lufs:.1f}:LRA=11:TP={lim_db:.2f}{params}:offset={info['target_offset']}:linear=true,"
+        f"alimiter=limit={lim_db:.2f}dB:level=false,"
+        "aresample=48000:filter_size=64:osf=s32:output_sample_bits=24:dither_method=triangular"
+    )
+    sp.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(pre_wav), "-af", chain, "-c:a", "pcm_s24le", str(out_wav)],
+        check=True,
+    )
+    pre_wav.unlink(missing_ok=True)
+    return {"target_lufs": target_lufs, "true_peak_limit": lim_db, "wav": str(out_wav)}
+
+
 def _polish_mix_stems(
     stems: list[tuple[str, np.ndarray]],
     bpm: float,
@@ -1323,10 +1553,7 @@ def _polish_mix_stems(
             wet_r = signal.fftconvolve(buf[:, 1], ir[:, 1], mode="full")[:n_frames]
             buf = buf + np.column_stack((wet_l, wet_r)) * wet_mix
 
-        buf = np.nan_to_num(buf, nan=0.0, posinf=0.0, neginf=0.0)
-        peak = float(np.max(np.abs(buf)))
-        if peak > 0.98:
-            buf *= 0.98 / peak
+        buf = _declick_and_tame_peaks(buf, is_drum=r["drum"])
         polished.append((name, buf.astype(np.float32)))
     return polished
 
