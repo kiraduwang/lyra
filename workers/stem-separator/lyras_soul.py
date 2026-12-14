@@ -1,9 +1,9 @@
-"""Lyra's Soul — Executable Composer Brain, Producer-Video SOP & Ripped-Stem Lead-Sheet Engine.
+"""Lyra's Soul — Unified Producer-Video SOP & Ripped-Stem Lead-Sheet Engine.
 
 Core Flow: Lyra's Soul -> Composes song with soul -> Edits with audio tokens.
 
 Solves the "dead prompt / Potemkin integration" gap by:
-  1. Loading the structured role-routed Composer Brain (`lyras_soul.json`) plus
+  1. Loading the structured role-routed Lyra's Soul (`lyras_soul.json`) plus
      any local treatises (`composer_brain.md`, `composer_treatise.md`, `producer.md`)
      directly into Astra Call 1 and Call 2 prompts.
   2. Extracting a beat-synchronous bar-by-bar harmonic lead sheet (chord, active pitch
@@ -45,7 +45,7 @@ def _safe_read_text(path: Path, max_chars: int = 3500) -> str:
 
 
 def load_lyras_soul(repo_root: Path) -> dict[str, Any]:
-    """Load structured Composer Brain + any local producer/composer treatises on disk."""
+    """Load unified Lyra's Soul + any local producer/composer treatises on disk."""
     worker_dir = repo_root / "workers" / "stem-separator"
     brain_json = worker_dir / "lyras_soul.json"
     if brain_json.is_file():
@@ -237,7 +237,7 @@ def build_soul_dossier(
     vocal_rule: str = "",
     ripped_vocals_only: bool = False,
 ) -> dict[str, Any]:
-    """Assemble the complete runtime dossier (Composer Brain + Producer SOPs + Bar Lead Sheets)."""
+    """Assemble the complete runtime dossier (Lyra's Soul + Producer SOPs + Bar Lead Sheets)."""
     brain = load_lyras_soul(repo_root)
     max_bars = max(8, int(theory.get("bars", 48)))
     stem_maps: dict[str, dict[str, Any]] = {}
@@ -272,7 +272,7 @@ def build_soul_dossier(
 
 
 def format_call1_soul_prompt(dossier: dict[str, Any]) -> str:
-    """Compact, role-routed Composer Brain + Producer SOP block injected into Astra Call 1."""
+    """Compact, role-routed Lyra's Soul + Producer SOP block injected into Astra Call 1."""
     lines = [
         f"=== LYRA'S SOUL v{dossier['brain_version']} (LOADED FROM: {', '.join(dossier.get('loaded_sources') or ['built-in'])}) ==="
     ]
@@ -295,7 +295,7 @@ def format_call1_soul_prompt(dossier: dict[str, Any]) -> str:
 
 
 def format_call2_soul_prompt(dossier: dict[str, Any]) -> str:
-    """Full role-routed Composer Brain + Producer SOPs + Per-Bar Ripped-Stem Lead Sheet for Astra Call 2."""
+    """Full role-routed Lyra's Soul + Producer SOPs + Per-Bar Ripped-Stem Lead Sheet for Astra Call 2."""
     lines = [
         f"=== ACTIVE LYRA'S SOUL v{dossier['brain_version']} (SOURCES: {', '.join(dossier.get('loaded_sources') or ['built-in'])}) ==="
     ]
@@ -375,12 +375,13 @@ def verify_soul_composition(
     dossier: dict[str, Any],
     instrument_ranges: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Executable Composer Brain + Producer-Video SOP Verifier run BEFORE REAPER renders."""
+    """Executable Lyra's Soul Verifier run BEFORE rendering (catches 0-coverage, sustained clashes, range, dynamics, contrary motion)."""
     thr = dossier.get("verifier_thresholds") or {}
-    max_clash_ratio = float(thr.get("max_strong_beat_clash_ratio", 0.22))
-    min_contrary = float(thr.get("min_contrary_motion_ratio", 0.30))
+    max_clash_ratio = float(thr.get("max_strong_beat_clash_ratio", 0.15))
+    min_contrary = float(thr.get("min_contrary_motion_ratio", 0.35))
     min_vel_std = float(thr.get("min_velocity_std", 4.0))
     max_ident_vel = float(thr.get("max_identical_consecutive_vel_ratio", 0.80))
+    require_cov = bool(thr.get("require_harmonic_coverage", True))
 
     violations: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -402,24 +403,31 @@ def verify_soul_composition(
                 }
             )
 
-    bar_allowed_pcs: dict[int, set[int]] = {}
-    bar_chords_ref: dict[int, list[str]] = {}
+    # Keep per-stem chord pitch classes SEPARATE per bar (do NOT merge into one permissive union)
+    bar_stem_chords: dict[int, list[tuple[str, str, set[int]]]] = {}
+    harmonic_stem_names: list[str] = []
     for sname, smap in stem_maps.items():
         if any(tok in sname.lower() for tok in ("drum", "timpani", "transition")):
             continue
+        has_any_bar = False
         for binfo in smap.get("bars") or []:
             if not binfo.get("active"):
                 continue
             b = int(binfo["bar"])
-            pcs_here = set(binfo.get("pcs") or []) | set(binfo.get("strong_pcs") or [])
-            if pcs_here:
-                bar_allowed_pcs.setdefault(b, set()).update(pcs_here)
-                bar_chords_ref.setdefault(b, []).append(f"{sname}:{binfo.get('chord')}")
+            chord_pcs = set(binfo.get("pcs") or [])
+            if not chord_pcs:
+                chord_pcs = set(binfo.get("strong_pcs") or [])
+            if chord_pcs:
+                has_any_bar = True
+                bar_stem_chords.setdefault(b, []).append((sname, str(binfo.get("chord", "?")), chord_pcs))
+        if has_any_bar:
+            harmonic_stem_names.append(sname)
 
     strong_beat_total = 0
     strong_beat_clashes = 0
     clash_examples: list[str] = []
     track_stats: dict[str, Any] = {}
+    pitched_midi_count = 0
 
     for trk in midi_tracks:
         tname = str(trk.get("name", "Track"))
@@ -460,24 +468,38 @@ def verify_soul_composition(
                 }
             )
 
-        if not any(tok in preset.lower() for tok in ("drum",)):
+        is_perc = any(tok in preset.lower() for tok in ("drum",))
+        if not is_perc:
+            pitched_midi_count += 1
             for n in notes:
                 step = float(n.get("step", 0.0))
-                if (step % 4.0) > 0.25:
-                    continue
-                bar_idx = int(step // 16.0)
-                ref_pcs = bar_allowed_pcs.get(bar_idx)
-                if not ref_pcs:
-                    continue
-                strong_beat_total += 1
+                dur_steps = max(0.25, float(n.get("duration_steps", 1.0)))
+                end_step = step + dur_steps
                 pc = int(n.get("pitch", 60)) % 12
-                if pc not in ref_pcs:
-                    min_dist = min(min((pc - rpc) % 12, (rpc - pc) % 12) for rpc in ref_pcs)
-                    if min_dist == 1:
+
+                # Check BOTH note onset (if on strong beat) AND every sustained quarter-note strong beat inside [step, end_step)
+                first_beat = int(math.ceil((step - 0.25) / 4.0))
+                last_beat = int(math.floor((end_step - 0.01) / 4.0))
+                for beat_i in range(first_beat, last_beat + 1):
+                    beat_step = beat_i * 4.0
+                    if beat_step < step - 0.25 or beat_step >= end_step:
+                        continue
+                    bar_idx = int(beat_step // 16.0)
+                    stems_here = bar_stem_chords.get(bar_idx)
+                    if not stems_here:
+                        continue
+                    strong_beat_total += 1
+                    clashed_against: list[str] = []
+                    for sname, chord_lbl, chord_pcs in stems_here:
+                        if pc not in chord_pcs:
+                            min_dist = min(min((pc - rpc) % 12, (rpc - pc) % 12) for rpc in chord_pcs)
+                            if min_dist == 1:
+                                clashed_against.append(f"{sname}:{chord_lbl}")
+                    if clashed_against:
                         strong_beat_clashes += 1
                         if len(clash_examples) < 8:
                             clash_examples.append(
-                                f"bar {bar_idx} {tname} pitch={PITCH_NAMES[pc]}({n['pitch']}) vs {','.join(bar_chords_ref.get(bar_idx, []))}"
+                                f"bar {bar_idx} beat {beat_i % 4} {tname} pitch={PITCH_NAMES[pc]}({n['pitch']}) vs {','.join(clashed_against)}"
                             )
 
         track_stats[tname] = {
@@ -487,6 +509,25 @@ def verify_soul_composition(
             "identical_vel_ratio": round(ident_ratio, 3),
             "out_of_range": out_of_range,
         }
+
+    # Zero-coverage guard: never silently pass with 0 harmonic checks when pitched MIDI & harmonic stems exist!
+    if require_cov and pitched_midi_count > 0:
+        if not harmonic_stem_names:
+            violations.append(
+                {
+                    "law": "harmonic_coverage_required",
+                    "severity": "error",
+                    "detail": "Zero active harmonic stem lead sheets in dossier; rebuild stem_harmonic_maps before rendering.",
+                }
+            )
+        elif strong_beat_total == 0:
+            violations.append(
+                {
+                    "law": "harmonic_coverage_required",
+                    "severity": "error",
+                    "detail": f"0 strong-beat harmonic checks executed against {harmonic_stem_names}; check bar indexing or note timing.",
+                }
+            )
 
     clash_ratio = (strong_beat_clashes / float(strong_beat_total)) if strong_beat_total > 0 else 0.0
     if strong_beat_total >= 4 and clash_ratio > max_clash_ratio:
@@ -550,6 +591,7 @@ def verify_soul_composition(
         "violations": violations,
         "warnings": warnings,
         "metrics": {
+            "checked_stems": harmonic_stem_names,
             "strong_beat_checked": strong_beat_total,
             "strong_beat_clashes": strong_beat_clashes,
             "strong_beat_clash_ratio": round(clash_ratio, 3),

@@ -227,11 +227,15 @@ class TestScoreEngine(unittest.TestCase):
         master = rng.normal(0, .14, (48000, 2)).astype(np.float32)
         lead = np.zeros_like(master)
         lead[8000:18000] = master[8000:18000]
-        lead[27000:35000] = master[27000:35000]
+        lead[29000:35000] = master[29000:35000]
         out = score_engine.overdub_lead_on_intact_master(master, lead, sr=48000)
-        gaps = ~lead.any(axis=1)
-        np.testing.assert_array_equal(out[gaps], master[gaps])
-        self.assertGreater(np.max(np.abs(out[~gaps]-master[~gaps])), .01)
+        tail_frames = round(48000 * .160)
+        protected = np.ones(len(lead), dtype=bool)
+        for start, end in ((8000, 18000), (29000, 35000)):
+            protected[start:end + tail_frames] = False
+            self.assertGreater(np.max(np.abs(out[start:end] - master[start:end])), .01)
+            self.assertGreater(np.max(np.abs(out[end:end + 2400] - master[end:end + 2400])), .001)
+        np.testing.assert_array_equal(out[protected], master[protected])
 
     def test_overdub_lead_on_intact_master_silent_window_and_low_phase(self):
         sr = score_engine.SR

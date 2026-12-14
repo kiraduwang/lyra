@@ -19,3 +19,10 @@ Start a new song. Preserve JUDICIUM as a diagnostic reference. Read root RESUME.
 - Measure each backing's actual downbeats and bar chords before placing Dies_Vocals or Bloomi_Guitar. Match phrase attacks and internal accents to measured beats, targeting under 20 ms RMS. Never assume a fixed BPM grid or reuse a transposition blindly.
 - Carve 0.5-1 bar before each entry, pass the lead between sections and reserve one climax. Test zero-phase Mid-only dynamic cuts of 1.8 dB at 1.2-2.6 kHz and shared early reflections up to 45 ms. These are production targets awaiting listening tests.
 - Audition both prints at -9.5 LUFS, true peak <= -1 dBTP and stereo correlation >= 0.98 below 140 Hz. Report actual harmonic collisions with denominator, section contrast in dB and onset errors in ms. Leave taste, choir/guitar balance, paid instruments and expansion to the user.
+
+## Lyra's Soul v3.0.0
+- Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
+- Master-intact Best-of-N requests Astra audio-token curation. Existing RMS fallback still applies when Astra is skipped or a pick cannot be obtained. Fractional snapped downbeats survive lead placement. The detector still has a nominal-grid fallback, so confirm real downbeats for the 16-bar trial.
+- The harmonic verifier rejects zero coverage when required and checks sustained notes across strong beats. Overdubs preserve a 160 ms wet tail and preserve the original samples outside active and tail windows.
+- Both Colab submission routes reject mismatched model requests with HTTP 409. Deploy the updated notebook for the controlled L4/A100 trial. Confirm live curation, actual backing harmonic coverage and measured onset alignment before accepting a take.
+- Full offline gate passed. Pytest 53 passed, 0 failed or skipped. Cargo workspace 16 passed, 0 failed, 1 live test ignored. Gitleaks 0 findings in the working tree and history. Colab and audio generation were intentionally excluded from this pass.

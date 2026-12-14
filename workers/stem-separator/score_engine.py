@@ -1368,11 +1368,15 @@ def overdub_lead_on_intact_master(
         l_buf = l_buf + np.column_stack((wet_l, wet_r)) * float(np.clip(early_room_mix, 0.0, 0.25))
 
     if preserve_silence:
-        # Leave global mono management and limiting to the impact master.
-        # Fade the wet difference inside each phrase, preserving dry stereo gaps.
+        # Preserve dry stereo gaps bit-for-bit while letting the 45ms early-reflection room tail
+        # and 140ms Mid-channel duck release breathe naturally without 3ms abrupt chopping.
+        tail_frames = round(sr * 0.160)
+        frames = np.arange(n_frames)
+        last_active = np.maximum.accumulate(np.where(present, frames, -tail_frames - 1))
+        tail_mask = frames - last_active <= tail_frames
         from scipy.ndimage import distance_transform_edt
-        distance = distance_transform_edt(np.pad(present, 1))[1:-1]
-        wet = np.minimum(1.0, distance / max(1, round(sr * 0.003)))
+        distance = distance_transform_edt(np.pad(tail_mask, 1))[1:-1]
+        wet = np.minimum(1.0, distance / max(1, round(sr * 0.012)))
         return (m + wet[:, None] * (m_out - m + l_buf)).astype(np.float32)
 
     # 5. Sum master + lead, enforce <140 Hz mono (cor_lo >= 0.98), and run _declick_and_tame_peaks

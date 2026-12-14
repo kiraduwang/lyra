@@ -1,6 +1,6 @@
 {
-  "version": "2.0.0",
-  "philosophy": "Role-routed synthesis of 22 master composers/producers + real DAW producer-video SOPs. No conflicting averages: every musical layer has explicit owners and verifiable constraints.",
+  "version": "3.0.0",
+  "philosophy": "Unified single source of truth fusing the 22-master musical DNA, applied treatises (Fux, Rameau, Schoenberg, Schenker, Rimsky-Korsakov, Adler, Pattison), Producer-Video DAW SOPs, and Master-Intact audio-token direction. Composer Brain is merged permanently into Lyra's Soul.",
   "role_routing": {
     "macro_form_and_pacing": {
       "owners": [
@@ -105,11 +105,13 @@
     }
   ],
   "verifier_thresholds": {
-    "max_strong_beat_clash_ratio": 0.22,
-    "min_contrary_motion_ratio": 0.3,
+    "max_strong_beat_clash_ratio": 0.15,
+    "min_contrary_motion_ratio": 0.35,
     "min_velocity_std": 4.0,
     "max_identical_consecutive_vel_ratio": 0.8,
-    "require_pre_drop_contrast": true
+    "require_pre_drop_contrast": true,
+    "require_harmonic_coverage": true,
+    "min_intro_to_climax_lift_db": 2.5
   },
   "name": "Lyra's Soul",
   "flow": "Lyra's Soul -> Composes song with soul -> Edits with audio tokens"

@@ -365,7 +365,7 @@ def _run_colab_lego_backend(
     return raw_wav, stem_files, gen_info
 
 
-def _detect_downbeat_snap_secs(wav_path: Path, fallback_bpm: float, target_bar: int) -> float:
+def _detect_downbeat_snap_secs(wav_path: Path, fallback_bpm: float, target_bar: float) -> float:
     """Detect measured downbeat timestamps on `wav_path` and snap `target_bar` to the nearest downbeat."""
     bar_secs = 240.0 / max(40.0, fallback_bpm)
     nominal_sec = max(0.0, float(target_bar) * bar_secs)
@@ -387,6 +387,56 @@ def _detect_downbeat_snap_secs(wav_path: Path, fallback_bpm: float, target_bar: 
     except Exception:
         pass
     return round(nominal_sec, 4)
+
+
+def _curate_best_take_with_astra(
+    take_wavs: list[Path],
+    work_dir: Path,
+    *,
+    title: str,
+    bpm: float,
+    key: str,
+    skip_astra: bool,
+) -> Path:
+    """Let Astra 6.3 listen to all Colab L4 takes via audio tokens and pick the most musical take."""
+    if not take_wavs:
+        raise RuntimeError("No candidate takes to curate.")
+    if len(take_wavs) == 1 or skip_astra:
+        best = max(
+            take_wavs,
+            key=lambda p: float(np.sqrt(np.mean(hit_critic._read_audio_44k(p) ** 2) + 1e-12)),
+        )
+        return best
+
+    pick_json = EXPORTS / "astra_take_pick.json"
+    if pick_json.exists():
+        pick_json.unlink()
+    takes_list = "\n".join(f"  - {p}" for p in take_wavs)
+    prompt = (
+        f"You are Lyra's Soul (Astra 6.3). Directly LISTEN with your audio tokens to ALL {len(take_wavs)} "
+        f"unconstrained Colab L4 takes for '{title}' ({key}, {bpm:.0f} BPM):\n"
+        f"{takes_list}\n\n"
+        "Judge strictly by human musical realism, orchestral-rock grandeur, dynamic contrast (intro vs climax), "
+        "and rhythmic pocket—NOT loudest RMS.\n"
+        "Write ONLY `exports/astra_take_pick.json` with keys: `winning_take` (exact filename, e.g. `raw_take_2.wav`), "
+        "`reason` (1 sentence), and `needs_repaint` (boolean). STOP immediately."
+    )
+    try:
+        _run_astra_turn(prompt, EXPORTS / "logs" / "hybrid_astra_take_pick.log", timeout_secs=300)
+        if pick_json.is_file():
+            choice = json.loads(pick_json.read_text(encoding="utf-8"))
+            wanted = str(choice.get("winning_take", "")).strip()
+            for p in take_wavs:
+                if p.name == wanted or str(p) == wanted:
+                    print(f"  [Lyra's Soul Take Pick] Astra chose {p.name}: {choice.get('reason', '')}", flush=True)
+                    return p
+    except Exception as exc:
+        print(f"  [Lyra's Soul Take Pick fallback] {exc}", flush=True)
+
+    return max(
+        take_wavs,
+        key=lambda p: float(np.sqrt(np.mean(hit_critic._read_audio_44k(p) ** 2) + 1e-12)),
+    )
 
 
 def _run_master_intact_pipeline(
@@ -414,8 +464,8 @@ def _run_master_intact_pipeline(
     except Exception:
         pass
 
-    chorus_bar = int(theory.get("chorus_bar", max(4, round(bars * 0.30))))
-    climax_bar = int(theory.get("climax_bar", max(chorus_bar + 4, round(bars * 0.62))))
+    chorus_bar = float(theory.get("chorus_bar", max(4, round(bars * 0.30))))
+    climax_bar = float(theory.get("climax_bar", max(chorus_bar + 4, round(bars * 0.62))))
     chorus_sec = _detect_downbeat_snap_secs(raw_master_wav, bpm, chorus_bar)
     climax_sec = _detect_downbeat_snap_secs(raw_master_wav, bpm, climax_bar)
     snapped_chorus_bar = round(chorus_sec / bar_secs, 3)
@@ -429,8 +479,8 @@ def _run_master_intact_pipeline(
 
     if fuse_ripped:
         snapped_theory = dict(theory)
-        snapped_theory["chorus_bar"] = max(2, int(round(snapped_chorus_bar)))
-        snapped_theory["climax_bar"] = max(snapped_theory["chorus_bar"] + 4, int(round(snapped_climax_bar)))
+        snapped_theory["chorus_bar"] = max(0.0, float(snapped_chorus_bar))
+        snapped_theory["climax_bar"] = max(0.0, float(snapped_climax_bar))
         lead_layers = _prepare_extra_layers(
             work_dir=out_dir,
             bpm=bpm,
@@ -500,8 +550,8 @@ def _prepare_extra_layers(
     layers: dict[str, tuple[Path, dict[str, Any]]] = {}
     root_pc = int(theory.get("root_pc", 2))
     mode = str(theory.get("mode", "minor"))
-    chorus_bar = int(theory.get("chorus_bar", max(4, round(bars * 0.42))))
-    climax_bar = int(theory.get("climax_bar", max(chorus_bar + 2, round(bars * 0.68))))
+    chorus_bar = float(theory.get("chorus_bar", max(4, round(bars * 0.42))))
+    climax_bar = float(theory.get("climax_bar", max(chorus_bar + 2.0, round(bars * 0.68))))
 
     if add_real_orchestra:
         try:
@@ -510,8 +560,8 @@ def _prepare_extra_layers(
                 mode=mode,
                 bpm=bpm,
                 bars=bars,
-                chorus_bar=chorus_bar,
-                climax_bar=climax_bar,
+                chorus_bar=int(round(chorus_bar)),
+                climax_bar=int(round(climax_bar)),
             )
             vst_dir = work_dir / "vst3_cache"
             if vst_dir.exists():
@@ -1242,7 +1292,9 @@ def main(argv: list[str] | None = None) -> int:
             if r_db > best_rms:
                 best_rms = r_db
                 best_take = t_wav
-        assert best_take is not None
+        best_take = _curate_best_take_with_astra(
+            take_wavs, work_dir, title=title, bpm=bpm, key=key, skip_astra=args.skip_astra
+        )
         raw_wav = work_dir / "raw_master.wav"
         shutil.copy2(best_take, raw_wav)
         gen_info = {
@@ -1384,7 +1436,9 @@ def main(argv: list[str] | None = None) -> int:
                 if r_db > best_rms:
                     best_rms = r_db
                     best_take = t_wav
-            assert best_take is not None
+            best_take = _curate_best_take_with_astra(
+                take_wavs, work_dir, title=title, bpm=bpm, key=key, skip_astra=args.skip_astra
+            )
             raw_wav = work_dir / "raw_master.wav"
             shutil.copy2(best_take, raw_wav)
             gen_info = {
@@ -1539,8 +1593,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"RECORDED_PACK={pack_slug}", flush=True)
             return 0
 
-    # Phase 4: Full-Arsenal Composer Brain + Producer Video + Autonomous DAW v2 Loop
-    print("=== Phase 4: Full-Arsenal Composer Brain + Autonomous DAW v2 Loop ===", flush=True)
+    # Phase 4: Lyra's Soul + Producer Video + Autonomous DAW v2 Loop
+    print("=== Phase 4: Lyra's Soul + Autonomous DAW v2 Loop ===", flush=True)
     if prebuilt_extra_layers is not None:
         extra_layers = dict(prebuilt_extra_layers)
         if args.auto_sfz_sketch and not args.no_real_orchestra:
@@ -1602,7 +1656,7 @@ def main(argv: list[str] | None = None) -> int:
     best_dir, best_stems, best_report, best_meta, best_mix_plan = best_state
     MIX_PLAN_PATH.write_text(json.dumps(best_mix_plan, indent=2), encoding="utf-8")
 
-    # Build full Composer Brain + Producer-Video SOP + Per-Bar Ripped-Stem Lead Sheet Dossier
+    # Build full Lyra's Soul + Producer-Video SOP + Per-Bar Ripped-Stem Lead Sheet Dossier
     dossier_stem_wavs: dict[str, Path] = {}
     for k_name, (p_wav, _) in extra_layers.items():
         if Path(p_wav).is_file():

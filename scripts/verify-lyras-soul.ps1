@@ -13,21 +13,13 @@ foreach ($cand in $candidates) {
 if (-not $py) { $py = 'python' }
 
 Write-Output '--- 1/3: Python Unit & Lyra''s Soul Regression Tests ---'
-$hasPytest = & $py -c "import importlib.util; print('1' if importlib.util.find_spec('pytest') else '0')"
-if ($hasPytest -eq '1') {
-  & $py -m pytest workers/stem-separator/
-} else {
-  & $py -m unittest discover -s workers/stem-separator -p "test_*.py"
-}
-if ($LASTEXITCODE -ne 0) { throw 'Python tests failed!' }
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Cargo is required for verification.' }
+& $py -m pytest workers/stem-separator/
+if ($LASTEXITCODE -ne 0) { throw 'Pytest suite failed!' }
 
 Write-Output '--- 2/3: Rust Workspace Tests ---'
-if (Get-Command cargo -ErrorAction SilentlyContinue) {
-  cargo test --workspace
-  if ($LASTEXITCODE -ne 0) { throw 'Cargo tests failed!' }
-} else {
-  Write-Output 'cargo not found in PATH; skipping Rust tests.'
-}
+cargo test --workspace
+if ($LASTEXITCODE -ne 0) { throw 'Cargo tests failed!' }
 
 Write-Output '--- 3/3: Pre-Push Secret & Hygiene Audit ---'
 & (Join-Path $PSScriptRoot 'pre-push-audit.ps1')

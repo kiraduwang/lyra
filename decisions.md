@@ -10,7 +10,7 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 - **Thin Rust Shell & Repo Hygiene:** Keep Rust/GPUI frozen as transport/viewer until offline audio proves release-grade. Run `pytest`, `cargo test --workspace`, and `scripts/pre-push-audit.ps1` (`0` leaks) before every push.
 
 ## Current Engineering State
-- **Clean "Mog Suno" Master-Intact Pipeline** implemented & verified (`48/48` Python tests, `16/16` Rust tests, `0` `gitleaks` leaks, `0` Astra tokens spent):
+- **Clean "Mog Suno" Master-Intact Pipeline** implemented & verified (`53/53` Python tests, `16 passed` Rust tests, `0` `gitleaks` leaks, `0` Astra tokens spent):
   - `score_engine.py`: `overdub_lead_on_intact_master()` (Mid-only zero-phase `1.2–2.6 kHz` dynamic pocket, active-window `-0.5 dB` staging, 45ms early room on lead only, `<140 Hz` mono lock, `_declick_and_tame_peaks`) + `apply_impact_master_bus()` (`-9.5 LUFS` Impact Master default / `-14.0` Streaming, Side-only `>7 kHz` air, `<= -1.0 dBTP`).
   - `lyra_hybrid_daw.py`: `--master-intact` skips `htdemucs_6s` on our own GPU stereo master, `_parallel_drum_crush` default `blend=0.0`, `--ace-backend colab-text2music`, `--ace-model acestep-v15-xl-sft`, `--num-takes`, downbeat-snapped `Bloomi_Guitar`, and dense 30–40 word tag captions.
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
@@ -18,3 +18,9 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 ## Pending User Choices
 - Preserve JUDICIUM. Run three XL Louis reference takes and one guitar-only 0.28 cover, then compare against an articulated hybrid with lego. No full track or purchases without user review.
 
+## Lyra's Soul v3.0.0
+- Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
+- Master-intact Best-of-N requests Astra audio-token curation. Existing RMS fallback still applies when Astra is skipped or a pick cannot be obtained. Fractional snapped downbeats survive lead placement. The detector still has a nominal-grid fallback, so confirm real downbeats for the 16-bar trial.
+- The harmonic verifier rejects zero coverage when required and checks sustained notes across strong beats. Overdubs preserve a 160 ms wet tail and preserve the original samples outside active and tail windows.
+- Both Colab submission routes reject mismatched model requests with HTTP 409. Deploy the updated notebook for the controlled L4/A100 trial. Confirm live curation, actual backing harmonic coverage and measured onset alignment before accepting a take.
+- Full offline gate passed. Pytest 53 passed, 0 failed or skipped. Cargo workspace 16 passed, 0 failed, 1 live test ignored. Gitleaks 0 findings in the working tree and history. Colab and audio generation were intentionally excluded from this pass.

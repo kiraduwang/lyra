@@ -113,7 +113,7 @@ def health_check(
                     parsed = json.loads(body.decode("utf-8", errors="replace"))
                 except Exception:
                     parsed = {"raw": body.decode("utf-8", errors="replace")[:200]}
-                return {"ok": True, "url": f"{root}{path}", "status": status, "info": parsed}
+                return {"ok": True, "url": f"{root}{path}", "status": status, "info": parsed, "backend": parsed.get("backend") if isinstance(parsed, dict) else None}
         except RuntimeError:
             continue
     return {"ok": False, "url": root, "status": 0, "info": "No health endpoint responded 2xx"}
