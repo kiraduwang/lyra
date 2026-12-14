@@ -26,4 +26,4 @@ Read `RESUME.md` and `decisions.md` at the start of every Lyra session, followed
   - **Stage 3 (Astra Call 2 Audio-Token Final Mix):** Direct audio-token listening & studio mix through `_declick_and_tame_peaks` + `<140 Hz` mono lock + 2-pass EBU R128.
   - **Audio Metrics:** `-13.91 LUFS`, `-1.10 dBTP`, Crest `15.46 dB` (zero needle spikes), Master `<140 Hz` phase `0.992`, Hit-DNA `86.01/100` (~93/100 excluding instrumental `vocals_stem_unavailable`).
 - **Prior References:** `CRIMSON REQUIEM` (`session-1797275506584873400`), `CORONA IRAE V1` (`session-1797268595217816400`), `REX MUNDI` (`session-1797265217376948300`).
-- **Next Step:** User auditions **`IRON SOVEREIGN`** in Lyra, disconnects the Colab L4 runtime immediately, and gives GO to commit & push the new Score-First pipeline + de-clicker + async notebook.
+- Next job approved for four Colab XL SFT takes. Zero submitted. Await live URL and token in the launcher process environment. Confirm guitar-only cover input, save and master every take separately, then audition blind. Disconnect L4 after generation. Preserve CORONA IRAE V1.
