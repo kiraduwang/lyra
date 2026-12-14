@@ -38,6 +38,7 @@ for _p in (str(SCRIPTS_DIR), str(WORKERS_DIR)):
 
 import ace_engine  # noqa: E402
 import hit_critic  # noqa: E402
+import theory_arranger  # noqa: E402
 from astra_daw import find_models_dir, find_py_exe, measure_audio  # noqa: E402
 from living_studio import validate_council_log  # noqa: E402
 from lyra_ace_brief import build_ace_brief  # noqa: E402
@@ -45,6 +46,7 @@ from score_engine import (  # noqa: E402
     SR,
     _polish_mix_stems,
     _render_natural_stem_tracks,
+    _render_reaper_stems,
     _render_transitions,
 )
 
@@ -184,12 +186,118 @@ def _apply_gain_and_pan(arr: np.ndarray, gain_db: float, pan: float) -> np.ndarr
     return out
 
 
+def _prepare_extra_layers(
+    *,
+    work_dir: Path,
+    bpm: float,
+    bars: int,
+    theory: dict[str, Any],
+    add_real_orchestra: bool,
+    fuse_ripped: str | None,
+) -> dict[str, tuple[Path, dict[str, Any]]]:
+    """Render cached real REAPER `sfizz.vst3` Orchestra + key-compatible ripped stem layers once."""
+    layers: dict[str, tuple[Path, dict[str, Any]]] = {}
+    root_pc = int(theory.get("root_pc", 2))
+    mode = str(theory.get("mode", "minor"))
+    chorus_bar = int(theory.get("chorus_bar", max(4, round(bars * 0.42))))
+    climax_bar = int(theory.get("climax_bar", max(chorus_bar + 2, round(bars * 0.68))))
+    bar_secs = 240.0 / max(40.0, bpm)
+
+    if add_real_orchestra:
+        try:
+            midi_tracks = theory_arranger.build_composer_brain_counterline(
+                root_pc=root_pc,
+                mode=mode,
+                bpm=bpm,
+                bars=bars,
+                chorus_bar=chorus_bar,
+                climax_bar=climax_bar,
+            )
+            vst_dir = work_dir / "vst3_cache"
+            if vst_dir.exists():
+                shutil.rmtree(vst_dir)
+            rendered = _render_reaper_stems(midi_tracks, bpm=bpm, bars=bars, workdir=vst_dir)
+            fx_by_name = {t["name"]: dict(t.get("fx") or {}) for t in midi_tracks}
+            for t_name, wav_p in rendered:
+                layers[t_name] = (wav_p, fx_by_name.get(t_name, {}))
+            print(f"  [Real VST3 Orchestra] Rendered {[n for n, _ in rendered]} via sfizz.vst3", flush=True)
+        except Exception as exc:
+            print(f"  [Real VST3 Orchestra skipped] {exc}", flush=True)
+
+    if fuse_ripped:
+        ripped_dir = work_dir / "ripped_cache"
+        if ripped_dir.exists():
+            shutil.rmtree(ripped_dir)
+        ripped_dir.mkdir(parents=True, exist_ok=True)
+        for token in [x.strip() for x in fuse_ripped.split(",") if ":" in x]:
+            slug, stem = [s.strip() for s in token.split(":", 1)]
+            pack_dir = REPO / "exports" / "stems" / slug
+            meta_p = pack_dir / "meta.json"
+            clean_wav = pack_dir / "cleaned" / f"{stem}.wav"
+            raw_stem = pack_dir / f"{stem}.wav"
+            src_wav = clean_wav if clean_wav.is_file() else raw_stem
+            if not src_wav.is_file():
+                print(f"  [Ripped Fusion skipped] {slug}:{stem} not found", flush=True)
+                continue
+            shift_st, src_bpm, ok = theory_arranger.compute_harmonic_shift(meta_p, target_root_pc=root_pc)
+            if not ok:
+                print(
+                    f"  [Ripped Fusion skipped] {slug}:{stem} shift={shift_st:+.2f}st exceeds +/-2.0st rule",
+                    flush=True,
+                )
+                continue
+            src_start = 0.0
+            if meta_p.is_file():
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                wins = meta.get("top_windows_secs", {}).get(stem, [])
+                if wins:
+                    src_start = float(wins[0].get("start_sec", 0.0))
+            span_bars = max(4, min(8, bars - chorus_bar))
+            src_dur = max(2.0, min(12.0, span_bars * (240.0 / max(60.0, src_bpm))))
+            layer_name = f"{slug[:6].title()}_{stem}"
+            rel_wav = src_wav.relative_to(REPO).as_posix()
+            spec = [
+                {
+                    "name": layer_name,
+                    "source_wav": rel_wav,
+                    "gain_db": -5.0,
+                    "pan": 0.16 if stem.lower() == "guitar" else -0.14,
+                    "phrases": [
+                        {
+                            "at_bar": climax_bar if (bars - climax_bar) >= 4 else chorus_bar,
+                            "source_start_secs": src_start,
+                            "duration_secs": src_dur,
+                            "target_bars": span_bars,
+                            "pitch_semitones": shift_st,
+                            "gain_db": 0.0,
+                        }
+                    ],
+                }
+            ]
+            try:
+                out_paths, _ = _render_natural_stem_tracks(spec, bpm=bpm, bars=bars, workdir=ripped_dir)
+                for n, p in out_paths:
+                    layers[n] = (
+                        p,
+                        {"highpass_hz": 160.0, "eq_mid_hz": 1600.0, "eq_mid_db": -1.5, "width": 1.22, "reverb_mix": 0.12},
+                    )
+                print(
+                    f"  [Ripped Fusion locked] {slug}:{stem} -> {n} (shift={shift_st:+.2f}st @ bar {spec[0]['phrases'][0]['at_bar']})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"  [Ripped Fusion error] {slug}:{stem}: {exc}", flush=True)
+
+    return layers
+
+
 def _render_mix_iteration(
     stem_files: dict[str, Path],
     mix_plan: dict[str, Any],
     iter_dir: Path,
     bpm: float,
     overdub_stem: str | None = None,
+    extra_layers: dict[str, tuple[Path, dict[str, Any]]] | None = None,
 ) -> tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any]]:
     iter_dir.mkdir(parents=True, exist_ok=True)
     tracks_cfg: dict[str, dict[str, Any]] = mix_plan.get("tracks", {})
@@ -264,6 +372,20 @@ def _render_mix_iteration(
                 "preset": "",
                 "is_stem": True,
                 "fx": {"highpass_hz": 140.0, "eq_mid_hz": 320.0, "eq_mid_db": -2.0, "width": 1.20, "reverb_mix": 0.09},
+                "automation": [],
+            }
+
+    if extra_layers:
+        for l_name, (l_wav, l_fx) in extra_layers.items():
+            l_arr = hit_critic._read_audio_44k(l_wav)
+            l_buf = np.zeros((max_frames, 2), dtype=np.float32)
+            cn = min(len(l_arr), max_frames)
+            l_buf[:cn] = l_arr[:cn].astype(np.float32)
+            raw_stems.append((l_name, l_buf))
+            track_meta[l_name] = {
+                "preset": "",
+                "is_stem": True,
+                "fx": dict(l_fx),
                 "automation": [],
             }
 
@@ -381,6 +503,8 @@ def _publish_session(
     best_report: dict[str, Any],
     audio_meta: dict[str, Any],
     best_stems: dict[str, Path],
+    theory: dict[str, Any] | None = None,
+    registered_pack: str | None = None,
 ) -> Path:
     sess_id = f"session-{time.time_ns()}"
     out_dir = EXPORTS / sess_id
@@ -393,7 +517,9 @@ def _publish_session(
         if prev.startswith("session-") and (EXPORTS / prev / "session.json").is_file():
             before_id = prev
 
-    ordered_names = [n for n in (*STEM_NAMES, "Overdub", "Transitions") if n in best_stems]
+    priority = list((*STEM_NAMES, "Strings", "Brass", "Overdub", "Transitions"))
+    extra_keys = sorted(k for k in best_stems if k not in priority)
+    ordered_names = [n for n in (*priority, *extra_keys) if n in best_stems]
     out_paths: list[Path] = []
     for n in ordered_names:
         dst = out_dir / f"{n}.wav"
@@ -407,11 +533,14 @@ def _publish_session(
     bar_secs = 240.0 / max(40.0, bpm)
     bars = max(8, int(round(duration / bar_secs)))
 
+    b_intro = int((theory or {}).get("intro_end_bar", max(2, round(bars * 0.16))))
+    b_chorus = int((theory or {}).get("chorus_bar", max(b_intro + 2, round(bars * 0.42))))
+    b_climax = int((theory or {}).get("climax_bar", max(b_chorus + 2, round(bars * 0.68))))
     sec_defs = [
-        ("Intro Swell", 0, max(2, round(bars * 0.16))),
-        ("Verse Groove", max(2, round(bars * 0.16)), max(4, round(bars * 0.42))),
-        ("Chorus Drop", max(4, round(bars * 0.42)), max(6, round(bars * 0.72))),
-        ("Climax Tochka", max(6, round(bars * 0.72)), bars),
+        ("Intro Swell", 0, b_intro),
+        ("Verse Groove", b_intro, b_chorus),
+        ("Chorus Drop", b_chorus, b_climax),
+        ("Climax Tochka", b_climax, bars),
     ]
     regions = [
         {"name": n, "start": round(s * bar_secs, 4), "end": round(e * bar_secs, 4)}
@@ -462,6 +591,8 @@ def _publish_session(
         "cuts": [],
         "spectrum": spectrum,
         "critic_score": best_report["hit_score"],
+        "theory_analysis": theory or {},
+        "registered_pack": registered_pack,
         "score": {
             "title": title,
             "key": key,
@@ -510,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         "--brief",
         default="Radio-ready dark pop rock and Mozart Dies Irae orchestral anthem combining Taylor Swift anthemic chorus hooks, The Weeknd synth groove, and Persona heavy guitar riffs with soaring choir + lead vocals over the full band.",
     )
-    parser.add_argument("--title", default="IRON REQUIEM")
+    parser.add_argument("--title", default="REX MUNDI")
     parser.add_argument("--bpm", type=float, default=136.0)
     parser.add_argument("--key", default="D minor")
     parser.add_argument("--duration", type=float, default=45.0)
@@ -520,6 +651,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-score", type=float, default=90.0)
     parser.add_argument("--max-takes", type=int, default=2)
     parser.add_argument("--overdub-stem", default=None)
+    parser.add_argument("--record-pack", default=None, help="Record & register stems into exports/stems/<slug> then exit.")
+    parser.add_argument("--no-register-pack", action="store_true")
+    parser.add_argument("--no-real-orchestra", action="store_true")
+    parser.add_argument("--fuse-ripped", default=None, help="Comma-separated slug:stem packs (e.g. blooming_villain:Guitar).")
     parser.add_argument("--skip-astra", action="store_true")
     parser.add_argument("--reuse-raw", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -606,15 +741,49 @@ def main(argv: list[str] | None = None) -> int:
         raw_wav = work_dir / "raw_master.wav"
         shutil.copy2(best_raw, raw_wav)
 
-    # Phase 3: 6-Stem Split & Clean
-    print("=== Phase 3: htdemucs_6s + stem_cleaner Studio Split ===", flush=True)
+    # Phase 3: 6-Stem Split & Clean + Music Theory Analysis + Live-Room Registration
+    print("=== Phase 3: htdemucs_6s + stem_cleaner + Theory Analysis ===", flush=True)
     stems_dir = work_dir / "stems"
     split_info = ace_engine.split_and_clean_ace_master(raw_wav, stems_dir)
     stem_files = {k: Path(v) for k, v in split_info["stems"].items()}
 
-    # Phase 4: Autonomous Self-Improving DAW v2 Loop
-    print("=== Phase 4: Autonomous Self-Improving DAW v2 Mix Loop ===", flush=True)
-    mix_plan = _build_default_mix_plan(bpm, dur)
+    theory = theory_arranger.analyze_audio_theory(raw_wav, fallback_bpm=bpm)
+    detected_key = str(theory.get("key") or key)
+    print(
+        f"  [Theory] detected_key={detected_key} (conf={theory['key_confidence']}) | "
+        f"bpm={theory['detected_bpm']} | chorus_bar={theory['chorus_bar']} | climax_bar={theory['climax_bar']}",
+        flush=True,
+    )
+
+    pack_slug = args.record_pack or f"{slug}_session"
+    registered_pack: str | None = None
+    if args.record_pack or not args.no_register_pack:
+        pack_dir = ace_engine.register_session_pack(
+            stems_dir,
+            pack_slug=pack_slug,
+            title=title,
+            key=detected_key,
+            bpm=bpm,
+            theory=theory,
+        )
+        registered_pack = str(pack_dir)
+        print(f"  [Live-Room Palette] Registered 6 cleaned stems -> {pack_dir} (+ catalog.json)", flush=True)
+
+    if args.record_pack:
+        print(f"RECORDED_PACK={pack_slug}", flush=True)
+        return 0
+
+    # Phase 4: Full-Arsenal Composer Brain + Producer Video + Autonomous DAW v2 Loop
+    print("=== Phase 4: Full-Arsenal Composer Brain + Autonomous DAW v2 Loop ===", flush=True)
+    extra_layers = _prepare_extra_layers(
+        work_dir=work_dir,
+        bpm=bpm,
+        bars=int(theory["bars"]),
+        theory=theory,
+        add_real_orchestra=not args.no_real_orchestra,
+        fuse_ripped=args.fuse_ripped,
+    )
+    mix_plan = theory_arranger.apply_producer_video_arrangement(_build_default_mix_plan(bpm, dur), theory)
     loop_logs: list[dict[str, Any]] = []
     best_score = -1.0
     best_state: tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any], dict[str, Any]] | None = None
@@ -622,7 +791,12 @@ def main(argv: list[str] | None = None) -> int:
     for loop_i in range(1, max(1, args.auto_loops) + 1):
         iter_dir = work_dir / f"loop_{loop_i}"
         master_wav, out_stems, report, audio_meta = _render_mix_iteration(
-            stem_files, mix_plan, iter_dir, bpm=bpm, overdub_stem=args.overdub_stem
+            stem_files,
+            mix_plan,
+            iter_dir,
+            bpm=bpm,
+            overdub_stem=args.overdub_stem,
+            extra_layers=extra_layers,
         )
         score_val = float(report["hit_score"])
         print(
@@ -668,7 +842,12 @@ def main(argv: list[str] | None = None) -> int:
             astra_plan = json.loads(MIX_PLAN_PATH.read_text(encoding="utf-8"))
             a_dir = work_dir / "loop_astra"
             a_master, a_stems, a_rep, a_meta = _render_mix_iteration(
-                stem_files, astra_plan, a_dir, bpm=bpm, overdub_stem=args.overdub_stem
+                stem_files,
+                astra_plan,
+                a_dir,
+                bpm=bpm,
+                overdub_stem=args.overdub_stem,
+                extra_layers=extra_layers,
             )
             if float(a_rep["hit_score"]) >= best_score - 1.0:
                 best_dir, best_stems, best_report, best_meta, best_mix_plan = (
@@ -684,24 +863,29 @@ def main(argv: list[str] | None = None) -> int:
     pub_dir = _publish_session(
         title=title,
         bpm=bpm,
-        key=key,
+        key=detected_key,
         plan=plan,
         mix_plan=best_mix_plan,
         best_dir=best_dir,
         best_report=best_report,
         audio_meta=best_meta,
         best_stems=best_stems,
+        theory=theory,
+        registered_pack=registered_pack,
     )
     summary = {
         "session_id": pub_dir.name,
         "session_dir": str(pub_dir),
         "title": title,
         "bpm": bpm,
-        "key": key,
+        "key": detected_key,
         "used_astra": not args.skip_astra,
         "hit_score": best_report["hit_score"],
         "loop_scores": [x["hit_score"] for x in loop_logs],
         "meter": best_meta,
+        "theory_analysis": theory,
+        "registered_pack": registered_pack,
+        "extra_layers": list(extra_layers.keys()),
         "gen_info": gen_info,
     }
     SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")

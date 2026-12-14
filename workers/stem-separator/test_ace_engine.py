@@ -1,10 +1,15 @@
 """Offline unit tests for ACE-Music-V1-Flash native engine wrapper."""
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
-from ace_engine import build_ace_command
+import numpy as np
+import soundfile as sf
+
+from ace_engine import build_ace_command, register_session_pack
 
 
 class TestAceEngine(unittest.TestCase):
@@ -51,6 +56,37 @@ class TestAceEngine(unittest.TestCase):
         self.assertIn("--repaint-end", cmd)
         self.assertIn("--repaint-strength", cmd)
         self.assertIn("--style-ref", cmd)
+
+    def test_register_session_pack_writes_meta_and_upserts_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            stems_src = d / "src_stems"
+            (stems_src / "cleaned").mkdir(parents=True)
+            t = np.arange(44100 * 8, dtype=np.float32) / 44100.0
+            tone = np.column_stack((np.sin(2.0 * np.pi * 220.0 * t), np.sin(2.0 * np.pi * 220.0 * t))) * 0.25
+            for n in ("Vocals", "Guitar", "Bass", "Drums", "Piano", "Other"):
+                sf.write(stems_src / f"{n}.wav", tone, 44100, subtype="FLOAT")
+                sf.write(stems_src / "cleaned" / f"{n}.wav", tone, 44100, subtype="FLOAT")
+
+            root_stems = d / "exports_stems"
+            root_stems.mkdir()
+            (root_stems / "catalog.json").write_text(json.dumps([{"slug": "existing_pack"}]), encoding="utf-8")
+
+            pack_dir = register_session_pack(
+                stems_src,
+                pack_slug="rex_mundi_session",
+                title="REX MUNDI",
+                key="D minor",
+                bpm=136.0,
+                theory={"key": "D minor", "detected_bpm": 136.0},
+                stems_root=root_stems,
+            )
+            self.assertTrue((pack_dir / "meta.json").is_file())
+            self.assertTrue((pack_dir / "cleaned" / "Vocals.wav").is_file())
+            cat = json.loads((root_stems / "catalog.json").read_text(encoding="utf-8"))
+            slugs = [c["slug"] for c in cat]
+            self.assertIn("existing_pack", slugs)
+            self.assertIn("rex_mundi_session", slugs)
 
 
 if __name__ == "__main__":

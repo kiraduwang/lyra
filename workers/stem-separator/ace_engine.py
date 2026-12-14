@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess as sp
 import sys
 import time
@@ -238,3 +239,92 @@ def split_and_clean_ace_master(master_wav: Path, stems_dir: Path) -> dict[str, A
     }
     (stems_dir / "stems_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     return info
+
+
+def _top_windows(wav_path: Path, win_secs: float = 6.0, top_k: int = 3) -> tuple[float, float, list[dict[str, Any]]]:
+    data, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+    dur = len(data) / float(max(1, sr))
+    total_rms = round(20.0 * math.log10(float(np.sqrt(np.mean(data * data) + 1e-12))), 2)
+    win_n = max(1024, round(win_secs * sr))
+    hop = max(512, round(2.0 * sr))
+    windows: list[dict[str, Any]] = []
+    for s0 in range(0, max(1, len(data) - win_n + 1), hop):
+        seg = data[s0 : s0 + win_n]
+        rms_db = round(20.0 * math.log10(float(np.sqrt(np.mean(seg * seg) + 1e-12))), 2)
+        windows.append({"start_sec": round(s0 / float(sr), 2), "duration_sec": win_secs, "rms_db": rms_db})
+    windows.sort(key=lambda w: w["rms_db"], reverse=True)
+    chosen: list[dict[str, Any]] = []
+    for w in windows:
+        if all(abs(w["start_sec"] - c["start_sec"]) >= win_secs * 0.75 for c in chosen):
+            chosen.append(w)
+        if len(chosen) >= top_k:
+            break
+    return dur, total_rms, chosen
+
+
+def register_session_pack(
+    stems_dir: Path,
+    pack_slug: str,
+    title: str,
+    key: str,
+    bpm: float,
+    theory: dict[str, Any] | None = None,
+    stems_root: Path | None = None,
+) -> Path:
+    """Copy raw + cleaned stems into exports/stems/<pack_slug>/ and upsert exports/stems/catalog.json."""
+    root_stems = stems_root or (REPO / "exports" / "stems")
+    pack_dir = root_stems / pack_slug
+    cleaned_dst = pack_dir / "cleaned"
+    cleaned_dst.mkdir(parents=True, exist_ok=True)
+
+    stem_rms: dict[str, float] = {}
+    top_windows: dict[str, list[dict[str, Any]]] = {}
+    active_cats: list[str] = []
+    duration_secs = 0.0
+
+    for n in STEM_NAMES:
+        raw_src = stems_dir / f"{n}.wav"
+        cln_src = stems_dir / "cleaned" / f"{n}.wav"
+        chosen_src = cln_src if cln_src.is_file() else raw_src
+        if not chosen_src.is_file():
+            continue
+        if raw_src.is_file():
+            shutil.copy2(raw_src, pack_dir / f"{n}.wav")
+        else:
+            shutil.copy2(chosen_src, pack_dir / f"{n}.wav")
+        if cln_src.is_file():
+            shutil.copy2(cln_src, cleaned_dst / f"{n}.wav")
+        dur, rms_db, wins = _top_windows(chosen_src)
+        duration_secs = max(duration_secs, dur)
+        stem_rms[n] = rms_db
+        top_windows[n] = wins
+        if rms_db > -45.0:
+            active_cats.append(n)
+
+    meta = {
+        "slug": pack_slug,
+        "original_file": f"{title} (ACE-Music Live Session)",
+        "source_engine": "ace_music_live_session",
+        "duration_secs": round(duration_secs, 2),
+        "estimated_key": str((theory or {}).get("key") or key),
+        "estimated_bpm": round(float((theory or {}).get("detected_bpm") or bpm), 2),
+        "tuning_cents": 0.0,
+        "stem_rms_db": stem_rms,
+        "active_categories": active_cats,
+        "top_windows_secs": top_windows,
+    }
+    (pack_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    catalog_path = root_stems / "catalog.json"
+    entries: list[dict[str, Any]] = []
+    if catalog_path.is_file():
+        try:
+            loaded = json.loads(catalog_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                entries = [e for e in loaded if isinstance(e, dict) and e.get("slug") != pack_slug]
+        except Exception:
+            entries = []
+    entries.append(meta)
+    catalog_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    return pack_dir
+
