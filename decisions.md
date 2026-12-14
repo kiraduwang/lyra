@@ -16,7 +16,7 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- OBSIDIAN II awaits user approval before expansion. Local exports/obsidian16/revision contains the WAV and reports. 150 BPM, 16 bars plus decay. Estimated guitar pitches 0/31 clashes, five entry offsets 5.57 ms RMS, -9.50 LUFS, -1.64 dBTP. Local revision CLI is uncommitted.
+- OBSIDIAN III awaits final listening approval. exports/obsidian16/review contains the 16-bar WAV and reports. Softer opening and reverse guitar pickup into the drop. -9.55 LUFS, -1.34 dBTP. The 0/31 clash estimate covers five leads only. Local revision CLI is uncommitted.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
