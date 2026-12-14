@@ -117,14 +117,66 @@ class TestMusicLinter(unittest.TestCase):
         errors = lint_score(_valid_hook_score(), self.repo, stage="pocket", check_chroma=False)
         self.assertTrue(any("Stage 'pocket'" in e for e in errors), errors)
 
-    def test_anti_mud_rejects_five_simultaneous_pitched_tracks(self) -> None:
+    def test_anti_mud_allows_stacked_chorus_and_blocks_eight(self) -> None:
         sc = _valid_hook_score()
-        # Add 5th pitched track active at bar 0..7 -> violates > 4 max!
+        # 5 pitched tracks in a stacked chorus passes cleanly under <= 7 cap
         sc["midi_tracks"].append(copy.deepcopy(sc["midi_tracks"][2]))
-        sc["midi_tracks"][-1]["name"] = "Extra Strings Mud"
+        sc["midi_tracks"][-1]["name"] = "Chorus Strings"
         sc["midi_tracks"][-1]["preset"] = "sfz_strings"
+        self.assertEqual(lint_score(sc, self.repo, stage="hook", check_chroma=False), [])
+
+        # Adding 3 more -> 8 simultaneous pitched tracks triggers Anti-Mud (> 7 max)
+        for idx in range(3):
+            extra = copy.deepcopy(sc["midi_tracks"][2])
+            extra["name"] = f"Extra Layer {idx}"
+            extra["preset"] = "sfz_brass"
+            sc["midi_tracks"].append(extra)
         errors = lint_score(sc, self.repo, stage="hook", check_chroma=False)
-        self.assertTrue(any("Anti-Mud / Rule-of-3" in e for e in errors), errors)
+        self.assertTrue(any("Anti-Mud Law" in e for e in errors), errors)
+
+    def test_true_fusion_blocks_separated_stems_and_popins(self) -> None:
+        sc = _valid_hook_score()
+        # Add Choir alongside Guitar: non-overlapping short pop-in fails both Anti-Pop-In and Fusion!
+        choir_trk = {
+            "name": "Choir",
+            "source_wav": "exports/stems/vino_tinto/Vocals.wav",
+            "gain_db": -1.0,
+            "pan": 0.0,
+            "placements": [
+                {
+                    "at_bar": 6.5,
+                    "source_start_secs": 1.0,
+                    "duration_secs": 1.6,
+                    "pitch_semitones": 0.0,
+                    "gain_db": 0.0,
+                    "fade_in_secs": 0.12,
+                    "fade_out_secs": 0.25,
+                }
+            ],
+        }
+        sc["stem_tracks"].append(choir_trk)
+        # Guitar currently spans bars 0..~3.97 -> zero overlap with bar 6.5 and Choir is 1.6s (< 4.0s)
+        errors = lint_score(sc, self.repo, stage="hook", check_chroma=False)
+        joined = "\n".join(errors)
+        self.assertIn("Anti-Pop-In Law", joined)
+        self.assertIn("True Multi-Stem Fusion Law", joined)
+
+        # Now stack Choir >= 4.0s starting at bar 0 alongside Guitar + 7 instrumental pitched tracks ->
+        # Choir overlay does NOT eat instrumental slots and passes!
+        choir_trk["placements"][0]["at_bar"] = 0.0
+        choir_trk["placements"][0]["duration_secs"] = 6.8
+        for idx in range(3):
+            extra = copy.deepcopy(sc["midi_tracks"][2])
+            extra["name"] = f"Extra Inst {idx}"
+            extra["preset"] = "sfz_strings"
+            sc["midi_tracks"].append(extra)
+        self.assertEqual(lint_score(sc, self.repo, stage="hook", check_chroma=True), [])
+
+        # Dropping Guitar + all melodic tracks under Choir leaving only Drums+Bass (<3 inst tracks) fails Vocals-Over-Full-Band!
+        sc["midi_tracks"] = sc["midi_tracks"][:2]
+        sc["stem_tracks"] = [choir_trk]
+        errors_sparse = lint_score(sc, self.repo, stage="hook", check_chroma=False)
+        self.assertTrue(any("Vocals-Over-Full-Band Law" in e for e in errors_sparse), errors_sparse)
 
     def test_all_presets_and_vocals_allowed_with_require_stem(self) -> None:
         sc = _valid_hook_score()

@@ -1094,7 +1094,7 @@ def _polish_mix_stems(
                 duck_curve = (1.0 - (1.0 - duck_min) * sc_depth)[:, None]
                 work[i] = (name, buf * duck_curve)
 
-    # 3. Gentle midrange unmasking (400 Hz - 3 kHz) when focal Choir/Vocals/Requinto/Lead is active
+    # 3. Focused vocal/lead presence pocket (1.0 - 3.2 kHz) so Choir/Vocals sit OVER Guitar (150-900 Hz crunch + 3.5k+ bite)
     focal_sum = np.zeros((n_frames, 2), dtype=np.float64)
     has_focal = False
     for i, (_, buf) in enumerate(work):
@@ -1106,9 +1106,9 @@ def _polish_mix_stems(
         focal_env = _envelope_smooth(focal_mono, attack_ms=20.0, release_ms=80.0)
         vocal_ref = max(float(np.percentile(focal_env, 95)) if n_frames > 64 else float(np.max(focal_env)), 0.05)
         unmask_depth = np.clip((focal_env - 0.01) / vocal_ref, 0.0, 1.0)
-        mid_min = 10.0 ** (-2.0 / 20.0)
+        mid_min = 10.0 ** (-2.5 / 20.0)
         mid_atten = (1.0 - mid_min) * unmask_depth
-        sos_mid = signal.butter(2, [400.0, 3000.0], btype="bandpass", fs=SR, output="sos")
+        sos_mid = signal.butter(2, [1000.0, 3200.0], btype="bandpass", fs=SR, output="sos")
         for i, (name, buf) in enumerate(work):
             r = roles[i]
             if not r["low"] and not r["drum"] and not r["focal"] and np.max(np.abs(buf)) > 1e-7:

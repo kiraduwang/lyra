@@ -40,8 +40,8 @@ STUDIO_CHAIRS: dict[str, StudioChair] = {
         chair_id="hook_chair",
         title="Hook & Subtraction Chair",
         masters="Max Martin + Finneas + Prince + Charlie Puth",
-        mandate="One unforgettable singable hook, an addictive repeating 'Under-Lick', deliberate rests, Rule-of-3 clarity (<=4 pitched tracks), and Radical Subtraction.",
-        audition_question="Name ONE cluttering phrase, sustained overlap, or dense moment you muted/carved so the hook hits twice as hard.",
+        mandate="Vocals ALWAYS soar OVER the locked Beat + Heavy Guitar + Hook (never drop guitar/beat when vocals enter; <=7 pitched backing tracks max), Mandatory Simultaneous Multi-Stem Fusion (>=4.0s phrases), and Radical Subtraction only for Verse-2 drops or stray clashes.",
+        audition_question="Do the vocals/choir ride right OVER the full beat, heavy guitar, and hook without turn-taking, and what stray 1k-3kHz clutter or Verse-2 layer did you subtract?",
     ),
     "mix_chair": StudioChair(
         chair_id="mix_chair",

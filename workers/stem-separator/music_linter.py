@@ -230,8 +230,14 @@ def _lint_pocket_and_syncopation(score: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _is_vocal_stem(trk: dict[str, Any]) -> bool:
+    stem_n = Path(str(trk.get("source_wav", ""))).stem.lower()
+    name_n = str(trk.get("name", "")).lower()
+    return ("vocal" in stem_n) or ("vocal" in name_n) or ("choir" in name_n)
+
+
 def _lint_anti_mud(score: dict[str, Any]) -> list[str]:
-    """Rule-of-3 Anti-Mud Law: never exceed 4 simultaneous non-drum pitched tracks in one bar."""
+    """Anti-Mud Law: keep instrumental backing <= 7 tracks per bar; vocals overlay freely without eating slots."""
     errors: list[str] = []
     try:
         bars = int(score.get("bars", 0))
@@ -248,6 +254,7 @@ def _lint_anti_mud(score: dict[str, Any]) -> list[str]:
         trk
         for trk in (score.get("stem_tracks") or [])
         if Path(str(trk.get("source_wav", ""))).stem.lower() != "drums"
+        and not _is_vocal_stem(trk)
     ]
 
     for b in range(max(0, bars)):
@@ -267,11 +274,80 @@ def _lint_anti_mud(score: dict[str, Any]) -> list[str]:
                 if pe > b0 and ps < b1:
                     active.append(str(trk.get("name", "?")))
                     break
-        if len(active) > 4:
+        if len(active) > 7:
             errors.append(
-                f"Anti-Mud / Rule-of-3 violated at bar {b}: {len(active)} simultaneous pitched tracks active "
-                f"({active}) (> 4 max)."
+                f"Anti-Mud Law violated at bar {b}: {len(active)} simultaneous pitched tracks active "
+                f"({active}) (> 7 max)."
             )
+    return errors
+
+
+def _lint_true_fusion(score: dict[str, Any], stage: str) -> list[str]:
+    """Ensure multi-vocal/instrument stems play continuously together rather than turn-taking 1-bar pop-ins."""
+    if stage not in ("hook", "full"):
+        return []
+    stem_tracks = list(score.get("stem_tracks") or [])
+    if not stem_tracks:
+        return []
+
+    errors: list[str] = []
+    bpm = max(40.0, float(score.get("bpm", 120.0)))
+    bars = max(0, int(score.get("bars", 0)))
+    bar_secs = 240.0 / bpm
+
+    for trk in stem_tracks:
+        name = str(trk.get("name", "<unnamed>"))
+        pls = list(trk.get("placements") or [])
+        max_dur = max((float(pl.get("duration_secs", 0.0)) for pl in pls), default=0.0)
+        if max_dur < 4.0:
+            errors.append(
+                f"Anti-Pop-In Law violated on stem '{name}': longest placement is {max_dur:.2f}s (< 4.0s). "
+                "Let stems sustain and groove inside the band instead of isolated 1-bar pop-ins."
+            )
+
+    if len(stem_tracks) >= 2 and bars > 0:
+        overlap_bars = 0
+        for b in range(bars):
+            b0, b1 = float(b), float(b + 1)
+            active_stems = 0
+            for trk in stem_tracks:
+                for pl in trk.get("placements") or []:
+                    ps = float(pl.get("at_bar", 0.0))
+                    pe = ps + float(pl.get("duration_secs", 0.0)) / bar_secs
+                    if min(b1, pe) - max(b0, ps) >= 0.25:
+                        active_stems += 1
+                        break
+            if active_stems >= 2:
+                overlap_bars += 1
+        if overlap_bars < 4:
+            errors.append(
+                f"True Multi-Stem Fusion Law violated: {len(stem_tracks)} stem tracks overlap simultaneously in only "
+                f"{overlap_bars} bar(s) (< 4 minimum). Fuse vocals & instruments together across the Choruses!"
+            )
+
+    # Vocals-Over-Full-Band Law: vocals/choir must sit over >= 3 simultaneous instrumental tracks (beat+bass+guitar/hook)
+    midi_tracks = list(score.get("midi_tracks") or [])
+    inst_stems = [trk for trk in stem_tracks if not _is_vocal_stem(trk)]
+    for trk in stem_tracks:
+        if not _is_vocal_stem(trk):
+            continue
+        tname = str(trk.get("name", "Vocals"))
+        for idx, pl in enumerate(trk.get("placements") or []):
+            ps = float(pl.get("at_bar", 0.0))
+            pe = ps + float(pl.get("duration_secs", 0.0)) / bar_secs
+            active_inst = _active_midi_track_count(midi_tracks, ps, pe)
+            for itrk in inst_stems:
+                for ipl in itrk.get("placements") or []:
+                    ips = float(ipl.get("at_bar", 0.0))
+                    ipe = ips + float(ipl.get("duration_secs", 0.0)) / bar_secs
+                    if ipe > ps and ips < pe:
+                        active_inst += 1
+                        break
+            if active_inst < 3:
+                errors.append(
+                    f"Vocals-Over-Full-Band Law violated on {tname}[{idx}] (bars {ps:.2f}..{pe:.2f}): "
+                    f"only {active_inst} instrumental track(s) active underneath (need >= 3: beat + bass + guitar/hook)."
+                )
     return errors
 
 
@@ -516,6 +592,7 @@ def lint_score(
     errors.extend(_lint_mono_bass(score))
     errors.extend(_lint_pocket_and_syncopation(score))
     errors.extend(_lint_anti_mud(score))
+    errors.extend(_lint_true_fusion(score, stage=resolved_stage))
     layer_errors, valid_placements = _lint_stacked_layering(
         score, repo_root=repo_root, require_stem=require_stem
     )

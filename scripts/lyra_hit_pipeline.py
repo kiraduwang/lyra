@@ -241,10 +241,13 @@ def _shared_daw_rules() -> str:
         "`width` (0..1.6, keep bass width=0.0!), `sidechain_db` (0..8 kick pocket ducking on bass/pads), `delay_mix` (0..0.35), `delay_div`, `reverb_mix` (0..0.45).\n"
         "- MONO BASS & TURNAROUND: Zero polyphonic overlap (>0.35 steps) on bass tracks + real pitch turnaround.\n"
         "- HUMAN POCKET: Drums velocity stdev >= 5.0 & >= 15% off-beats; melodic tracks velocity stdev >= 4.0 & >= 20% off-beats.\n"
-        "- RULE-OF-3 ANTI-MUD: Never exceed 4 simultaneous pitched (non-drum) tracks in any bar. Rests & Radical Subtraction create hit impact!\n"
+        "- VOCALS-OVER-FULL-BAND & TRUE FUSION LAW: Vocals/Choir ALWAYS go OVER the locked Beat + Bass + Heavy Guitar + Hook "
+        "(up to 7 non-vocal backing tracks; vocals NEVER eat backing slots!). Every stem track needs >= 4.0s sustained phrases, "
+        "every vocal bar needs >= 3 simultaneous instrumental tracks underneath, and multi-stem scores MUST overlap >= 4 bars "
+        "simultaneously in the Choruses—ZERO Piano -> Guitar -> Choir turn-taking or 1-bar pop-ins! Carve 1-3.2 kHz EQ & pan wide instead.\n"
         "- SPEED DISCIPLINE: Do at most 1-2 self-preview renders per turn (never 8-9 renders in one turn) so the full session finishes in ~2-4 minutes without burning quota.\n"
         "- NOTE SCHEMA: MIDI notes use `{step, pitch, duration_steps, velocity}` (16 steps = 1 bar). Stem placements use "
-        "`{at_bar, source_start_secs, duration_secs, pitch_semitones, gain_db, fade_in_secs, fade_out_secs}` (`dur >= 1.5s`, `|shift| <= 2.0`, `fade >= 0.08/0.12`, >= 2 MIDI tracks active).\n"
+        "`{at_bar, source_start_secs, duration_secs, pitch_semitones, gain_db, fade_in_secs, fade_out_secs}` (`dur >= 1.5s`, max stem phrase `>= 4.0s`, `|shift| <= 2.0`, `fade >= 0.08/0.12`, >= 2 MIDI tracks active).\n"
     )
 
 
@@ -340,7 +343,7 @@ def run_live_hit(require_stem: str | None, fresh_dna: bool = False) -> int:
         "2. Add `'p1_pocket'` to `exports/astra_listen_log.json` with >= 2 `mm:ss` observations, and update `exports/studio_council_log.json` with `pocket_chair`'s honest grade of `p1_pocket`.\n"
         "3. Refine Drums + Bass if needed, AND layer:\n"
         f"   - **Studio-Cleaned Heavy Guitar (`exports/stems/{stem_target}/Guitar.wav`)**: score_engine auto-loads `cleaned/Guitar.wav`! Stack it continuously inside your band (`duration_secs >= 1.5`, `|pitch_semitones| <= 2.0`, smooth fades >= 0.08/0.12s, custom `fx` like `highpass_hz: 115`, `eq_mid_db: -2.0 @ 320Hz`, `eq_high_db: 2.0`, `drive: 0.30`, `width: 1.25`, `reverb_mix: 0.07`). You may also pair `Other.wav` / `Vocals.wav` / `sfz_piano` / `keys_rhodes` if helpful.\n"
-        "   - **ONE memorable, space-filled Catchy Hook / Lead** (strictly `<= 4` simultaneous pitched non-drum tracks per Rule-of-3 Anti-Mud!).\n"
+        "   - **ONE memorable, space-filled Catchy Hook / Lead** stacked cleanly (up to 7 non-vocal pitched tracks; multi-stems MUST sustain >= 4.0s & overlap >= 4 bars!).\n"
         "4. SPEED DISCIPLINE: Do at most 1-2 self-preview renders per turn (the pipeline renders `p2_hook` right after you finish Turn 1).\n"
         + _shared_daw_rules()
         + f'\nVerify Stage Hook with: `"{py_exe}" workers/stem-separator/music_linter.py exports/astra_score.json --stage hook --require-stem {stem_target}`\nReply HOOK_PREVIEW_READY.'
@@ -466,9 +469,9 @@ def run_full_hit(require_stem: str | None, brief: str = "") -> int:
         "Note any tuning offset (e.g. `dies_irae` `-38 cents` -> compensate via subtle `pitch_semitones` within `+/- 2.0` if needed so it locks cleanly in-key!).\n"
         f"2. Update `exports/astra_listen_log.json` keeping existing entries and adding `{stem_target}` with >= 2 `mm:ss` observations.\n"
         "3. Compose a COMPLETE **48–56 bar (`bars` in `48..56`, `sketch_mode: false`, `bars * 240 / bpm < 120.0` seconds)** song in `exports/astra_score.json`:\n"
-        "   - Section Arc: Intro Pocket -> Verse 1 -> Chorus 1 (Main Vocal/Chant Drop + Ride Cymbal) -> "
-        "Verse 2 (Radical Subtraction tension drop) -> Chorus 2 (*Tochka* Climax + 2nd-cycle counter-layer) -> Tight Outro.\n"
-        "   - Keep `<= 4` simultaneous non-drum pitched tracks per bar (Rule-of-3 Anti-Mud), mono bass + bar-4/8 turnaround, humanized drums, and sculpted per-track `fx`.\n"
+        "   - Section Arc (Synthesized Like `Short Fuse`!): Intro Pocket -> Verse 1 -> Chorus 1 (Full Band + Heavy Guitar >=6s + *Dies Irae* Vocals ALL PLAYING TOGETHER OVER THE BEAT!) -> "
+        "Verse 2 (Radical Subtraction half-time drop) -> Chorus 2 (*Tochka* Climax: Drums Ride + Mono Bass + Piano/Strings + Heavy Guitar + *Dies Irae* Choir ALL FUSED TOGETHER >= 6s, `>= 4` overlapping Choir+Guitar bars) -> Tight Outro.\n"
+        "   - Keep `<= 7` non-vocal pitched tracks per bar, vocals NEVER count against instrument slots, NEVER banish Heavy Guitar to 1-bar pop-ins, carve `1-3.2 kHz` pocket via stereo panning + `fx` EQ.\n"
         "   - SPEED DISCIPLINE: Do at most 1-2 self-preview renders so Turn 1 finishes fast.\n\n"
         + council_full
         + "\n\n"
