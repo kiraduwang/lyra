@@ -298,7 +298,7 @@ def build_composer_brain_counterline(
                 "name": "Strings",
                 "bus": "Strings",
                 "preset": "sfz_strings",
-                "gain_db": -5.5,
+                "gain_db": -3.5,
                 "pan": -0.22,
                 "notes": string_notes,
                 "fx": {
@@ -317,7 +317,7 @@ def build_composer_brain_counterline(
                 "name": "Cello_Spic",
                 "bus": "Cello_Spic",
                 "preset": "sfz_cello_spic",
-                "gain_db": -5.0,
+                "gain_db": -3.2,
                 "pan": 0.14,
                 "notes": cello_notes,
                 "fx": {
@@ -336,7 +336,7 @@ def build_composer_brain_counterline(
                 "name": "Brass",
                 "bus": "Brass",
                 "preset": "sfz_brass",
-                "gain_db": -6.5,
+                "gain_db": -4.5,
                 "pan": 0.20,
                 "notes": brass_notes,
                 "fx": {
@@ -362,19 +362,26 @@ def apply_producer_video_arrangement(mix_plan: dict[str, Any], theory: dict[str,
     chorus_bar = float(theory.get("chorus_bar", max(3.0, pre_drop + 0.5)))
     climax_bar = float(theory.get("climax_bar", max(chorus_bar + 2.0, round(bars * 0.68))))
 
-    # Prince / Max Martin / Billie Eilish 'Guess' Radical Subtraction right before Chorus drop
-    for inst in ("Bass", "Guitar", "Other"):
+    # Prince / Max Martin / Billie Eilish 'Guess' Radical Subtraction right before Chorus drop + clean Intro swell
+    for inst in ("Bass", "Guitar", "Other", "Drums", "Vocals"):
         t = tracks.setdefault(inst, {"gain_db": 0.0, "pan": 0.0, "fx": {}, "automation": []})
-        autos = [
-            {"param": "gain_db", "from_bar": 0.0, "to_bar": intro_end, "from_val": -2.4, "to_val": 0.0},
-            {"param": "gain_db", "from_bar": pre_drop, "to_bar": chorus_bar, "from_val": -0.2, "to_val": -4.6},
-            {"param": "gain_db", "from_bar": chorus_bar, "to_bar": climax_bar, "from_val": 0.6, "to_val": 1.2},
-            {"param": "gain_db", "from_bar": climax_bar, "to_bar": float(bars), "from_val": 1.2, "to_val": 1.9},
-        ]
+        if inst in ("Drums", "Vocals"):
+            autos = [
+                {"param": "gain_db", "from_bar": 0.0, "to_bar": intro_end, "from_val": -3.8, "to_val": 0.0},
+                {"param": "gain_db", "from_bar": chorus_bar, "to_bar": climax_bar, "from_val": 0.4, "to_val": 1.2},
+                {"param": "gain_db", "from_bar": climax_bar, "to_bar": float(bars), "from_val": 1.2, "to_val": 1.8},
+            ]
+        else:
+            autos = [
+                {"param": "gain_db", "from_bar": 0.0, "to_bar": intro_end, "from_val": -4.2, "to_val": 0.0},
+                {"param": "gain_db", "from_bar": pre_drop, "to_bar": chorus_bar, "from_val": -0.2, "to_val": -4.6},
+                {"param": "gain_db", "from_bar": chorus_bar, "to_bar": climax_bar, "from_val": 0.8, "to_val": 1.5},
+                {"param": "gain_db", "from_bar": climax_bar, "to_bar": float(bars), "from_val": 1.5, "to_val": 2.2},
+            ]
         if inst == "Guitar":
             autos.insert(
                 0,
-                {"param": "lowpass_hz", "from_bar": 0.0, "to_bar": intro_end, "from_val": 1500.0, "to_val": 16500.0},
+                {"param": "lowpass_hz", "from_bar": 0.0, "to_bar": intro_end, "from_val": 1400.0, "to_val": 16500.0},
             )
         t["automation"] = autos
 

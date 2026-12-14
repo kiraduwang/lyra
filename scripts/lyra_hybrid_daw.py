@@ -262,7 +262,7 @@ def _prepare_extra_layers(
                     "source_wav": rel_wav,
                     "gain_db": -5.0,
                     "pan": 0.16 if stem.lower() == "guitar" else -0.14,
-                    "phrases": [
+                    "placements": [
                         {
                             "at_bar": climax_bar if (bars - climax_bar) >= 4 else chorus_bar,
                             "source_start_secs": src_start,
@@ -349,7 +349,7 @@ def _render_mix_iteration(
                 "source_wav": overdub_stem,
                 "gain_db": -2.5,
                 "pan": 0.18,
-                "phrases": [
+                "placements": [
                     {
                         "at_bar": chorus_start,
                         "source_start_secs": 25.55,
