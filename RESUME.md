@@ -26,5 +26,5 @@ Read `RESUME.md` and `decisions.md` at the start of every Lyra session, followed
   - **Stage 3 (Astra Call 2 Audio-Token Final Mix):** Direct audio-token listening & studio mix through `_declick_and_tame_peaks` + `<140 Hz` mono lock + 2-pass EBU R128.
   - **Audio Metrics:** `-13.91 LUFS`, `-1.10 dBTP`, Crest `15.46 dB` (zero needle spikes), Master `<140 Hz` phase `0.992`, Hit-DNA `86.01/100` (~93/100 excluding instrumental `vocals_stem_unavailable`).
 - **Prior References:** `CRIMSON REQUIEM` (`session-1797275506584873400`), `CORONA IRAE V1` (`session-1797268595217816400`), `REX MUNDI` (`session-1797265217376948300`).
-- New song next. Read memory/RESUME.md for L4 fixes, JUDICIUM rejection and 16-bar gates. Preserve session-1797282938533261300. Preliminary source check passed 48 checks. Neither comparison rendered.
+- Controlled comparison pending. New notebook supports XL reference + optional 4B LM. Live bridge predates this change. Preserve JUDICIUM and see memory/RESUME.md. No A/B WAVs yet.
 

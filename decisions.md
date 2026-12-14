@@ -16,5 +16,5 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- Preserve JUDICIUM for diagnosis. No full-song generation before the user reviews a measured 16-bar comparison. See memory/RESUME.md. No winner or library purchase decided.
+- Preserve JUDICIUM. Run three XL Louis reference takes and one guitar-only 0.28 cover, then compare against an articulated hybrid with lego. No full track or purchases without user review.
 

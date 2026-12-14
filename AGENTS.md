@@ -39,3 +39,7 @@ Read and follow these rules on every session (Antigravity, Gemini, Codex/Astra, 
 - Measure each backing's actual downbeats and bar chords before placing Dies_Vocals or Bloomi_Guitar. Match phrase attacks and internal accents to measured beats, targeting under 20 ms RMS. Never assume a fixed BPM grid or reuse a transposition blindly.
 - Carve 0.5-1 bar before each entry, pass the lead between sections and reserve one climax. Test zero-phase Mid-only dynamic cuts of 1.8 dB at 1.2-2.6 kHz and shared early reflections up to 45 ms. These are production targets awaiting listening tests.
 - Audition both prints at -9.5 LUFS, true peak <= -1 dBTP and stereo correlation >= 0.98 below 140 Hz. Report actual harmonic collisions with denominator, section contrast in dB and onset errors in ms. Leave taste, choir/guitar balance, paid instruments and expansion to the user.
+
+### Controlled comparison requirements
+- Before generation demand zero strong-beat clashes with real coverage, contrary motion >=35%, velocity SD >=4 per pitched track. Validate again against each measured backing. Require >=2.5 dB intro-to-climax stereo RMS lift and wider Side/Mid at the peak.
+- XL-SFT or XL-Turbo plus 4B LM for reference generation. Base only for lego/extract. Compare 3-4 Louis reference takes and 1-2 guitar-only covers at 0.28. Never silently ignore reference inputs or downgrade models. Keep drum crush off by default. Stage active lead between -1 and 0 dB relative to the bed. Use +1.2 dB Side air above 7 kHz at mastering.

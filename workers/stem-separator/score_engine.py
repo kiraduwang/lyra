@@ -1281,14 +1281,15 @@ def overdub_lead_on_intact_master(
     pocket_hi_hz: float = 2600.0,
     guitar_hpf_hz: float = 140.0,
     early_room_mix: float = 0.07,
+    preserve_silence: bool = True,
 ) -> np.ndarray:
     """Overdub a dry lead stem (e.g. Blooming Villain Guitar) onto an intact stereo master.
 
-    - Leaves `master` bit-for-bit untouched during silent `lead` windows (except <140 Hz mono lock).
+    - Leaves `master` bit-for-bit untouched during silent `lead` windows when preserve_silence=True.
     - Stages `lead` active windows (> -38 dBFS) to `target_rel_db` relative to `master`.
     - Carves a zero-phase Mid-only dynamic pocket (`pocket_lo_hz..pocket_hi_hz`, `duck_db`)
       driven by `lead`'s 10ms/140ms envelope so stereo sides stay wide.
-    - Adds subtle 45ms early-reflection room glue to `lead` only, enforces <140 Hz mono
+    - Adds subtle 45ms early-reflection room glue to `lead` only. Legacy mode enforces <140 Hz mono
       (`cor_lo >= 0.98`), and finishes with `_declick_and_tame_peaks()`.
     """
     m = _as_stereo_f64(master)
@@ -1302,13 +1303,17 @@ def overdub_lead_on_intact_master(
     if copy_n > 0:
         l_buf[:copy_n] = l_raw[:copy_n]
 
+    present = np.any(l_buf != 0, axis=1)
+    if preserve_silence and not present.any():
+        return m.astype(np.float32)
+
     # 1. 2nd-order HPF (140 Hz) on lead ONLY
     if 20.0 < guitar_hpf_hz < (sr * 0.45) and n_frames >= 32 and float(np.max(np.abs(l_buf))) > 1e-9:
         sos_hp = signal.butter(2, guitar_hpf_hz, btype="highpass", fs=sr, output="sos")
         l_buf = signal.sosfiltfilt(sos_hp, l_buf, axis=0)
 
     # 2. Active-window RMS staging (> -38 dBFS) so lead sits at target_rel_db over master
-    win = max(64, round(0.050 * sr))
+    win = min(n_frames, max(64, round(0.050 * sr)))
     ker = np.ones(win, dtype=np.float64) / float(win)
     lead_sq = 0.5 * (l_buf[:, 0] ** 2 + l_buf[:, 1] ** 2)
     lead_win_rms = np.sqrt(np.convolve(lead_sq, ker, mode="same") + 1e-18)
@@ -1361,6 +1366,14 @@ def overdub_lead_on_intact_master(
         wet_l = signal.fftconvolve(l_buf[:, 0], er_ir[:, 0], mode="full")[:n_frames]
         wet_r = signal.fftconvolve(l_buf[:, 1], er_ir[:, 1], mode="full")[:n_frames]
         l_buf = l_buf + np.column_stack((wet_l, wet_r)) * float(np.clip(early_room_mix, 0.0, 0.25))
+
+    if preserve_silence:
+        # Leave global mono management and limiting to the impact master.
+        # Fade the wet difference inside each phrase, preserving dry stereo gaps.
+        from scipy.ndimage import distance_transform_edt
+        distance = distance_transform_edt(np.pad(present, 1))[1:-1]
+        wet = np.minimum(1.0, distance / max(1, round(sr * 0.003)))
+        return (m + wet[:, None] * (m_out - m + l_buf)).astype(np.float32)
 
     # 5. Sum master + lead, enforce <140 Hz mono (cor_lo >= 0.98), and run _declick_and_tame_peaks
     combined = m_out + l_buf

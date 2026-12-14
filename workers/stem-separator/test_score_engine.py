@@ -222,6 +222,17 @@ class TestScoreEngine(unittest.TestCase):
         clean_rms = float(np.sqrt(np.mean(clean[sr // 4 : sr // 2] ** 2)))
         self.assertGreater(body_rms, clean_rms * 0.75)
 
+    def test_preserve_stereo_gaps_around_active_overdub(self):
+        rng = np.random.default_rng(16)
+        master = rng.normal(0, .14, (48000, 2)).astype(np.float32)
+        lead = np.zeros_like(master)
+        lead[8000:18000] = master[8000:18000]
+        lead[27000:35000] = master[27000:35000]
+        out = score_engine.overdub_lead_on_intact_master(master, lead, sr=48000)
+        gaps = ~lead.any(axis=1)
+        np.testing.assert_array_equal(out[gaps], master[gaps])
+        self.assertGreater(np.max(np.abs(out[~gaps]-master[~gaps])), .01)
+
     def test_overdub_lead_on_intact_master_silent_window_and_low_phase(self):
         sr = score_engine.SR
         t = np.arange(sr * 3, dtype=np.float64) / sr
