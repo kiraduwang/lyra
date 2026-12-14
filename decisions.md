@@ -10,6 +10,4 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 - **Repo Hygiene & Security:** Keep all generated audio and local GGUF/Demucs weights under ignored `exports/` and `models/`; zero hardcoded private machine paths or secrets; pass `scripts/pre-push-audit.ps1` (`0` leaks) before every push.
 
 ## Pending User Choices
-- Audition **`REX MUNDI`** (`session-1797265217376948300`) live in Lyra (`Before / After` enabled) and decide whether to spend Astra's final song budget on:
-  - Adding Astra audio-token Mozart counterpoint directly over `REX MUNDI` (`--reuse-raw`, 1 Astra call), OR
-  - Generating a fresh 2-call Latin-titled song (`--title "<LATIN_TITLE>"`, locally or via Colab L4 `Q8_0`).
+- Review CORONA IRAE V1 against REX MUNDI. Confirm the transition is intentional and only Dies Irae chanting is audible before approval. No further generation requested in the status check.
