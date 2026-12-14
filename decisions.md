@@ -10,4 +10,4 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 - **Repo Hygiene & Security:** Keep all generated audio and local GGUF/Demucs weights under ignored `exports/` and `models/`; zero hardcoded private machine paths or secrets; pass `scripts/pre-push-audit.ps1` (`0` leaks) before every push.
 
 ## Pending User Choices
-- Review CORONA IRAE V1 against REX MUNDI. Confirm the transition is intentional and only Dies Irae chanting is audible before approval. No further generation requested in the status check.
+- Review CORONA IRAE V1 against REX MUNDI. Confirm the transition is intentional and only Dies Irae chanting is audible before approval. V1 opened for user listening. Wait for feedback before a revision.
