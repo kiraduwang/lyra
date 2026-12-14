@@ -46,7 +46,27 @@ def get_ace_url(base_url: str | None = None) -> str:
             "LYRA_ACE_URL is not set. Start the Colab L4 ACE-Step 1.5 server and set "
             "$env:LYRA_ACE_URL = 'https://<your-tunnel-url>' (or pass base_url)."
         )
+    low = url.lower()
+    is_https = low.startswith("https://")
+    is_local_http = low.startswith("http://127.0.0.1") or low.startswith("http://localhost")
+    if not (is_https or is_local_http):
+        raise ValueError(
+            f"Refusing insecure remote HTTP URL {url!r}. Use https:// (or localhost http:// for local testing)."
+        )
     return url
+
+
+def get_ace_token(api_token: str | None = None) -> str | None:
+    tok = (api_token if api_token is not None else os.environ.get("LYRA_ACE_TOKEN") or "").strip()
+    return tok or None
+
+
+def _auth_headers(api_token: str | None = None) -> dict[str, str]:
+    headers = {"User-Agent": "Lyra-SetupB/1.0"}
+    tok = get_ace_token(api_token)
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
 
 
 def _http_json(
@@ -75,12 +95,19 @@ def _http_json(
         raise RuntimeError(f"Cannot reach ACE-Step 1.5 API at {url}: {exc.reason}") from exc
 
 
-def health_check(base_url: str | None = None, timeout_secs: int = 15) -> dict[str, Any]:
+def health_check(
+    base_url: str | None = None,
+    timeout_secs: int = 15,
+    api_token: str | None = None,
+) -> dict[str, Any]:
     """Verify the remote Colab L4 ACE-Step 1.5 API server is reachable."""
     root = get_ace_url(base_url)
+    hdrs = _auth_headers(api_token)
     for path in ("/health", "/v1/health", "/"):
         try:
-            status, body, _ = _http_json(f"{root}{path}", payload=None, timeout_secs=timeout_secs)
+            status, body, _ = _http_json(
+                f"{root}{path}", payload=None, timeout_secs=timeout_secs, headers=hdrs
+            )
             if 200 <= status < 300:
                 try:
                     parsed = json.loads(body.decode("utf-8", errors="replace"))
@@ -175,11 +202,13 @@ def run_ace_task(
     base_url: str | None = None,
     endpoint: str = "/release_task",
     timeout_secs: int = 360,
+    api_token: str | None = None,
 ) -> dict[str, Any]:
     """Submit a task to the remote ACE-Step 1.5 API and write returned audio to `out_wav`."""
     root = get_ace_url(base_url)
     url = f"{root}{endpoint if endpoint.startswith('/') else '/' + endpoint}"
-    status, body, headers = _http_json(url, payload=payload, timeout_secs=timeout_secs)
+    hdrs = _auth_headers(api_token)
+    status, body, headers = _http_json(url, payload=payload, timeout_secs=timeout_secs, headers=hdrs)
     out_wav.parent.mkdir(parents=True, exist_ok=True)
 
     ctype = (headers.get("Content-Type") or headers.get("content-type") or "").lower()
@@ -197,7 +226,7 @@ def run_ace_task(
     audio_url = parsed.get("audio_url") or (parsed.get("data") or {}).get("audio_url")
     if audio_url:
         dl_url = audio_url if str(audio_url).startswith("http") else f"{root}/{str(audio_url).lstrip('/')}"
-        _, raw_audio, _ = _http_json(dl_url, payload=None, timeout_secs=timeout_secs)
+        _, raw_audio, _ = _http_json(dl_url, payload=None, timeout_secs=timeout_secs, headers=hdrs)
         out_wav.write_bytes(raw_audio)
         return {"wav": str(out_wav), "status": status, "task_type": payload.get("task_type"), "bytes": len(raw_audio), "meta": parsed}
 
@@ -215,6 +244,7 @@ def generate_lego_stem(
     seed: int = 42,
     base_url: str | None = None,
     endpoint: str = "/lyra_generate",
+    api_token: str | None = None,
 ) -> dict[str, Any]:
     """Generate a single audio-conditioned instrument stem locked to `src_skeleton_wav`."""
     payload = build_task_payload(
@@ -227,4 +257,10 @@ def generate_lego_stem(
         src_audio=src_skeleton_wav,
         lego_track=lego_track,
     )
-    return run_ace_task(out_wav=out_wav, payload=payload, base_url=base_url, endpoint=endpoint)
+    return run_ace_task(
+        out_wav=out_wav,
+        payload=payload,
+        base_url=base_url,
+        endpoint=endpoint,
+        api_token=api_token,
+    )

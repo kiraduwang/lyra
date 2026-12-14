@@ -96,6 +96,27 @@ class TestColabAceClient(unittest.TestCase):
             self.assertEqual(set(stem_files.keys()), {"Drums", "Bass"})
             self.assertEqual(info["backend"], "colab-lego")
 
+    def test_security_bearer_token_and_https_enforcement(self) -> None:
+        with self.assertRaises(ValueError):
+            cac.get_ace_url("http://example.trycloudflare.com")
+        self.assertEqual(cac.get_ace_url("https://demo.trycloudflare.com/"), "https://demo.trycloudflare.com")
+        self.assertEqual(cac.get_ace_url("http://127.0.0.1:8001/"), "http://127.0.0.1:8001")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_wav = Path(td) / "auth.wav"
+            fake_wav = b"RIFFsecure"
+            with mock.patch.object(
+                cac, "_http_json", return_value=(200, fake_wav, {"Content-Type": "audio/wav"})
+            ) as m_http:
+                cac.run_ace_task(
+                    out_wav=out_wav,
+                    payload={"task_type": "text2music", "caption": "test"},
+                    base_url="https://demo.trycloudflare.com",
+                    api_token="test-secret-token",
+                )
+            sent_headers = m_http.call_args.kwargs.get("headers") or {}
+            self.assertEqual(sent_headers.get("Authorization"), "Bearer test-secret-token")
+
 
 if __name__ == "__main__":
     unittest.main()
