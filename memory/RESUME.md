@@ -1,0 +1,21 @@
+# Lyra production handoff
+
+Start a new song. Preserve JUDICIUM as a diagnostic reference. Read root RESUME.md, decisions.md and AGENTS.md. Keep this file current in place. Never commit recordings, generated sessions, private endpoints or credentials.
+
+## Verified fixes and limits
+- Both 91.58 s XL-SFT cover attempts exhausted L4 VRAM (352 MiB allocation with only 77 or 97 MiB free). HTTP 200 on query_result only indicated successful polling. Cloudflare masked the bridge's 502. Check task status and the ACE process log before resubmitting.
+- Notebook commit c3d5f89 sets ACESTEP_INIT_LLM=false, ACESTEP_OFFLOAD_TO_CPU=true and PYTORCH_ALLOC_CONF=expandable_segments:True before server startup. Batch size one. Failed tasks and missing files now return distinct 422 messages. Restart the server with this notebook for changes to apply. One full cover subsequently completed. Keep credentials process-only and disconnect the L4 after verifying download.
+- JUDICIUM session-1797282938533261300, 152 BPM D minor, 91.56 s, -9.55 LUFS and -1.36 dBTP, LRA 3.2 LU. Full stereo XL cover plus real Mozart and cleaned Blooming Villain guitar. Guitar source 25.55 s, +0.95 st, was a choice for this key only. No solo vocalist. The bass velocity revision was saved separately and never rendered. The original guide bypassed Soul and the revision checked zero harmonic beats.
+- Listener rejected retro timbres and disconnected phrasing. At 0:25 and 0:55 wet choir and dry rock backing compete around 1-4 kHz. At 0:38 guitar lacks pocket. Density leaves too little contrast before the climax. Loudness compliance alone was insufficient.
+- Local exports/pocket16 contains the experimental plan, source maps, dossier and prior report. The original dossier lacked Dies_Vocals. Rebuilt draft maps from raw WAVs, raised an out-of-range cello note an octave, then ran verify_soul_composition with instrument ranges. Local exports/lyras_soul_verification.json passed 48 checks with zero clashes and contrary motion 0.714. These checks used estimated fixed windows and pitch classes selected from those windows. They do not verify actual backing chords, pocket, sounding harmony or a new composition. Regenerate for every plan.
+- No A/B backing, finished comparison or winner exists. No paid library decision. No new GPU job authorized by this handoff alone.
+
+## Next listening experiment
+
+## New-song production gates after JUDICIUM
+- Read memory/RESUME.md for the latest findings. Start with one original motif, a contrasting answer and one peak. Write space into the score. Audition real raw phrases. Never use a low-detail SFZ mockup as the default full orchestra or send a rigid MIDI guide through a full cover by default.
+- Before rendering, rebuild both source lead sheets and run lyras_soul.verify_soul_composition with real ranges and the current plan. Require exports/lyras_soul_verification.json passed=true and meaningful strong-beat coverage. Reject stale reports, missing maps and zero checks. Review sustained notes and chords by ear. Recheck after backing analysis and after edits.
+- Limit the first experiment to 16 bars, eight choir then eight guitar. A uses intact XL-SFT or XL-Turbo instrumental stereo with 30-40 acoustic prompt words and structural cues. B tests individually phrased sfizz CC1/CC11 plus L4 lego support. Use identical real phrases in both. No Demucs pass on the generated master. Keep VSCO-2-CE out of the main backbone.
+- Measure each backing's actual downbeats and bar chords before placing Dies_Vocals or Bloomi_Guitar. Match phrase attacks and internal accents to measured beats, targeting under 20 ms RMS. Never assume a fixed BPM grid or reuse a transposition blindly.
+- Carve 0.5-1 bar before each entry, pass the lead between sections and reserve one climax. Test zero-phase Mid-only dynamic cuts of 1.8 dB at 1.2-2.6 kHz and shared early reflections up to 45 ms. These are production targets awaiting listening tests.
+- Audition both prints at -9.5 LUFS, true peak <= -1 dBTP and stereo correlation >= 0.98 below 140 Hz. Report actual harmonic collisions with denominator, section contrast in dB and onset errors in ms. Leave taste, choir/guitar balance, paid instruments and expansion to the user.

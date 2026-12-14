@@ -16,5 +16,5 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- Keep the JUDICIUM L4 take. Bass velocity fix in exports/judicium/score_revision.json is for next render only. Soul MIDI revision passes but chord checks had zero coverage. No automatic reroll.
+- Preserve JUDICIUM for diagnosis. No full-song generation before the user reviews a measured 16-bar comparison. See memory/RESUME.md. No winner or library purchase decided.
 
