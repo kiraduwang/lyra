@@ -16,7 +16,7 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- OBSIDIAN IV awaits approval. exports/obsidian16/fusion contains WAV and reports. Recurring Dopamina pickup into Blooming Villain. 0/32 estimated dominant pitch clashes, 2.38 ms entry RMS. Local revision CLI uncommitted.
+- Cera Negra V1 awaits approval. Local exports/cera-negra contains 16 bars of Dopamina and Dies Irae, -9.57 LUFS and -1.25 dBTP. Three shared guitar/choir beats checked in both directions. Local revision CLI uncommitted.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
