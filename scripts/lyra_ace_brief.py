@@ -1,14 +1,13 @@
-"""ACE-Step 1.5 Native Audio Director Bridge for Lyra.
+"""Radio-Grade ACE-Music & ACE-Step Director Bridge for Lyra.
 
-Builds a cohesive studio production brief (`exports/ace_brief.json`) + ready-to-paste
-Colab L4 ACE-Step 1.5 style prompt, structural section/lyric sheet, and Repaint advice
-from any creative concept + verified Hit DNA (`exports/references/hits/hit_dna_report.json`).
+Builds a cohesive studio production brief (`exports/ace_brief.json`) combining Max Martin
+syllable symmetry, The Weeknd dark synth groove, Taylor Swift anthemic chorus lift, Persona 5
+rock guitar energy, Mozart Requiem *Dies Irae* harmonic drama, and verified Hit DNA.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +18,10 @@ DEFAULT_OUT = REPO / "exports" / "ace_brief.json"
 
 def build_ace_brief(
     concept: str,
-    bpm: float = 148.0,
+    bpm: float = 136.0,
     key: str = "D minor",
-    duration_secs: float = 95.0,
-    vocal_style: str = "aggressive liturgical choir chants + raw commanding lead vocals",
+    duration_secs: float = 45.0,
+    vocal_style: str = "commanding anthemic pop lead vocals doubled with epic liturgical Dies Irae choir",
 ) -> dict[str, Any]:
     dna = {}
     if DNA_PATH.is_file():
@@ -36,36 +35,52 @@ def build_ace_brief(
     villain_cue = dna.get("blooming_villain", {}).get("groove", "aggressive tight picked riff alternating clipped starts & sustained pulls")
 
     caption = (
-        f"Epic dark rock and orchestral boss battle hit, {int(round(bpm))} BPM, {key}, "
-        f"heavy distorted electric guitar riff, tight punchy kick and cracking snare, mono driving bass, "
-        f"{vocal_style}, dramatic orchestral strings and brass swells, "
-        f"modern studio production ({mj_cue}; {guess_cue}), cohesive room glue, clean chorus build transitions"
+        f"Radio-ready modern dark pop rock and orchestral anthem, {int(round(bpm))} BPM, {key}, "
+        f"crystal clear Max Martin hook, pulsing analog synthwave arps inspired by The Weeknd, "
+        f"heavy distorted Persona electric guitar riff, tight punchy kick and cracking dry snare, "
+        f"mono sub-bass pocket, soaring {vocal_style} singing directly OVER the full band, "
+        f"Mozart Requiem dramatic orchestral strings and brass swells, "
+        f"massive explosive wide chorus lift ({mj_cue}; {guess_cue}), glossy radio master polish."
     )
 
+    # Pure crisp singable syllable-locked lyrics + section tags ONLY (no spoken parenthetical stage notes).
     lyrics_scaffold = "\n".join(
         [
-            "[Intro - 8 bars | Sparse Beat + Filtered Guitar Swell]",
-            "(Instrumental build: tight kick, crisp hats, low-pass guitar rising cleanly into Bar 8)",
+            "[Intro]",
+            "Dies irae, dies illa!",
             "",
-            "[Verse 1 - 8 bars | Tight Pocket + Heavy Guitar Riff]",
-            "(Rhythmic vocal motif / call-and-response locked with syncopated mono bass and picked guitar)",
+            "[Verse 1]",
+            "Neon shadows on the marble floor",
+            "Heartbeat knocking like a closing door",
+            "Gold on the altar, fire in my veins",
+            "Break every chain tonight, call out my name!",
             "",
-            "[Pre-Chorus Build - 2 bars | Reverse Vocal Swell + Rising Snare]",
-            "(Rising choir breath & filter open directly into the drop)",
+            "[Pre-Chorus]",
+            "Feel the thunder rising higher now",
+            "Every silence turning into sound",
+            "Three, two, one — let the heavens fall!",
             "",
-            "[Chorus 1 - 8 bars | Full Band + Chant Hook Over Heavy Guitar]",
-            "Dies irae, dies illa — strike the iron, claim the crown!",
-            "(Full drums on Ride Cymbal, distorted guitar wall, brass stab, soaring choir + lead vocals together)",
+            "[Chorus]",
+            "Dies irae! Crown of iron and light!",
+            "We own the night, we set the sky alight!",
+            "Strike the chord, let the tempest roar!",
+            "Dies irae! Forevermore!",
             "",
-            "[Verse 2 - 8 bars | Half-Time Subtraction Drop]",
-            "(Strip back dense guitar for 4 bars: drums + bass + tension keys, then tom fill rebuilds)",
+            "[Verse 2]",
+            "Silver lightning in a midnight haze",
+            "Guitars are screaming through the golden blaze",
+            "No turning back when the empires shake",
+            "Watch every shadow bow and awake!",
             "",
-            "[Chorus 2 - 12 bars | Maximum Climax / Tochka]",
-            "Dies irae, dies illa — ash to thunder, burn it down!",
-            "(2nd-cycle high counter-melody strings + full heavy guitar + doubled choir & lead vocals)",
+            "[Chorus]",
+            "Dies irae! Crown of iron and light!",
+            "We own the night, we set the sky alight!",
+            "Strike the chord, let the tempest roar!",
+            "Dies irae! Forevermore!",
             "",
-            "[Outro - 4 bars | Clean Decay]",
-            "(Final power chord + sustained choir tail fading cleanly)",
+            "[Outro]",
+            "Dies irae, dies illa!",
+            "Forevermore!",
         ]
     )
 
@@ -86,15 +101,15 @@ def build_ace_brief(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate an ACE-Step 1.5 Colab L4 studio brief.")
+    parser = argparse.ArgumentParser(description="Generate a radio-grade ACE-Music/ACE-Step director brief.")
     parser.add_argument(
         "--concept",
-        default="Dark Persona-style boss battle anthem with heavy guitar and Dies Irae chanting vocals",
+        default="Radio-grade dark pop rock & orchestral Mozart Dies Irae anthem",
         help="High-level creative song direction.",
     )
-    parser.add_argument("--bpm", type=float, default=148.0)
+    parser.add_argument("--bpm", type=float, default=136.0)
     parser.add_argument("--key", default="D minor")
-    parser.add_argument("--duration", type=float, default=95.0)
+    parser.add_argument("--duration", type=float, default=45.0)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args(argv)
 
@@ -106,10 +121,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(brief, indent=2), encoding="utf-8")
-    print(f"Saved ACE-Step 1.5 director brief -> {args.out}")
-    print("\n--- STYLE PROMPT (paste into ACE-Step 1.5 Caption) ---")
+    print(f"Saved ACE-Music radio director brief -> {args.out}")
+    print("\n--- STYLE PROMPT ---")
     print(brief["caption"])
-    print("\n--- STRUCTURED LYRICS / ARRANGEMENT TAGS ---")
+    print("\n--- SINGABLE LYRICS / STRUCTURE ---")
     print(brief["lyrics"])
     return 0
 

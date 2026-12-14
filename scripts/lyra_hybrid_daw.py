@@ -1,0 +1,714 @@
+"""Lyra Hybrid AI DAW Orchestrator — Path A (ACE-Music-V1-Flash) + Path B (DAW v2) + Autonomous Hit Critic.
+
+Architecture:
+  Phase 1: Creative Brief -> `exports/hybrid_plan.json` (local `lyra_ace_brief.py` when `--skip-astra`,
+           or ultra-lean Astra Call 1 text brief).
+  Phase 2: Native full-band + vocal audio generation via `ACE-Music-V1-Flash` (`ace_engine.py`).
+  Phase 3: Studio 6-stem deconstruction (`htdemucs_6s`) & bleed restoration (`stem_cleaner.py`).
+  Phase 4: Autonomous Self-Improving DAW v2 Mix Loop (`hit_critic.py` -> `score_engine._polish_mix_stems`
+           + `_render_transitions` -> EBU R128 mastering -> monotonic Hit-DNA ratchet, 0 Astra tokens).
+           When Astra is enabled, runs ultra-lean Call 2 audio-token council critique (+ optional 1-shot repaint).
+  Phase 5: Publishes complete Lyra DAW multitrack session (`exports/session-<ns>/`) with `Lyra.rpp`,
+           `session.json`, live spectrogram, A/B `before` link, `meter.json`, and `exports/current.txt`.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO = SCRIPTS_DIR.parent
+WORKERS_DIR = REPO / "workers" / "stem-separator"
+for _p in (str(SCRIPTS_DIR), str(WORKERS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import ace_engine  # noqa: E402
+import hit_critic  # noqa: E402
+from astra_daw import find_models_dir, find_py_exe, measure_audio  # noqa: E402
+from living_studio import validate_council_log  # noqa: E402
+from lyra_ace_brief import build_ace_brief  # noqa: E402
+from score_engine import (  # noqa: E402
+    SR,
+    _polish_mix_stems,
+    _render_natural_stem_tracks,
+    _render_transitions,
+)
+
+STEM_NAMES = ("Vocals", "Guitar", "Bass", "Drums", "Piano", "Other")
+EXPORTS = REPO / "exports"
+HYBRID_PLAN_PATH = EXPORTS / "hybrid_plan.json"
+MIX_PLAN_PATH = EXPORTS / "hybrid_mix_plan.json"
+AUTO_LOG_PATH = EXPORTS / "autonomous_loop_log.json"
+COUNCIL_LOG_PATH = EXPORTS / "studio_council_log.json"
+SUMMARY_PATH = EXPORTS / "hybrid_summary.json"
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    return slug or "hybrid_song"
+
+
+def _find_codex_exe() -> Path:
+    env_codex = os.environ.get("LYRA_CODEX_EXE")
+    if env_codex and Path(env_codex).is_file():
+        return Path(env_codex)
+    local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    candidate = local_app / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe"
+    if candidate.is_file():
+        return candidate
+    return Path("codex.exe")
+
+
+def _run_astra_turn(prompt: str, log_path: Path, timeout_secs: int = 360) -> None:
+    codex_exe = _find_codex_exe()
+    cmd = [
+        str(codex_exe),
+        "exec",
+        "-C",
+        str(REPO),
+        "--dangerously-bypass-approvals-and-sandbox",
+        prompt,
+    ]
+    res = sp.run(cmd, capture_output=True, text=True, cwd=str(REPO), timeout=timeout_secs)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text((res.stdout or "") + "\n" + (res.stderr or ""), encoding="utf-8")
+    if res.returncode != 0:
+        raise RuntimeError(f"Astra exec failed ({res.returncode}); inspect {log_path}")
+
+
+def _build_default_mix_plan(bpm: float, duration_secs: float) -> dict[str, Any]:
+    bar_secs = 240.0 / max(40.0, bpm)
+    bars = max(8, int(round(duration_secs / bar_secs)))
+    intro_end = round(bars * 0.16, 2)
+    drop_bar = round(bars * 0.42, 2)
+    return {
+        "bpm": bpm,
+        "bars": bars,
+        "tracks": {
+            "Drums": {
+                "gain_db": 0.4,
+                "pan": 0.0,
+                "fx": {"drive": 0.24, "comp_amount": 0.40, "eq_low_db": 1.6, "eq_high_db": 1.5, "reverb_mix": 0.04},
+                "automation": [
+                    {"param": "gain_db", "from_bar": 0.0, "to_bar": intro_end, "from_val": -2.0, "to_val": 0.0},
+                    {"param": "gain_db", "from_bar": drop_bar, "to_bar": float(bars), "from_val": 0.5, "to_val": 1.2},
+                ],
+            },
+            "Bass": {
+                "gain_db": 0.6,
+                "pan": 0.0,
+                "fx": {"drive": 0.22, "comp_amount": 0.38, "eq_low_db": 1.4, "sidechain_db": 3.8, "width": 0.0, "reverb_mix": 0.0},
+                "automation": [
+                    {"param": "gain_db", "from_bar": 0.0, "to_bar": intro_end, "from_val": -1.8, "to_val": 0.0},
+                ],
+            },
+            "Guitar": {
+                "gain_db": 0.2,
+                "pan": 0.08,
+                "fx": {"highpass_hz": 120.0, "eq_mid_hz": 310.0, "eq_mid_db": -1.6, "eq_high_db": 1.2, "drive": 0.18, "width": 1.22, "reverb_mix": 0.07},
+                "automation": [
+                    {"param": "lowpass_hz", "from_bar": 0.0, "to_bar": intro_end, "from_val": 1800.0, "to_val": 16500.0},
+                    {"param": "gain_db", "from_bar": 0.0, "to_bar": intro_end, "from_val": -2.4, "to_val": -0.2},
+                    {"param": "gain_db", "from_bar": drop_bar, "to_bar": float(bars), "from_val": 0.6, "to_val": 1.5},
+                ],
+            },
+            "Vocals": {
+                "gain_db": 1.4,
+                "pan": 0.0,
+                "fx": {"highpass_hz": 100.0, "eq_high_db": 2.0, "comp_amount": 0.40, "delay_mix": 0.08, "delay_div": 0.5, "width": 1.0, "reverb_mix": 0.11},
+                "automation": [
+                    {"param": "gain_db", "from_bar": drop_bar, "to_bar": float(bars), "from_val": 0.5, "to_val": 1.6},
+                ],
+            },
+            "Piano": {
+                "gain_db": -0.6,
+                "pan": -0.14,
+                "fx": {"highpass_hz": 135.0, "eq_mid_hz": 320.0, "eq_mid_db": -1.8, "width": 1.15, "reverb_mix": 0.10},
+                "automation": [],
+            },
+            "Other": {
+                "gain_db": -0.4,
+                "pan": 0.12,
+                "fx": {"highpass_hz": 135.0, "eq_mid_hz": 320.0, "eq_mid_db": -1.8, "width": 1.18, "reverb_mix": 0.11},
+                "automation": [
+                    {"param": "gain_db", "from_bar": drop_bar, "to_bar": float(bars), "from_val": 0.2, "to_val": 1.1},
+                ],
+            },
+        },
+        "transitions": [
+            {"kind": "reverse_swell", "at_bar": drop_bar, "bars_len": 1.0, "gain_db": -2.5},
+            {"kind": "riser", "at_bar": drop_bar, "bars_len": 2.0, "gain_db": -5.5},
+            {"kind": "impact", "at_bar": drop_bar, "gain_db": -2.5},
+        ],
+    }
+
+
+def _parallel_drum_crush(arr: np.ndarray, blend: float = 0.28) -> np.ndarray:
+    """Blend a heavily compressed NY parallel drum crush layer underneath dry punchy drums."""
+    if len(arr) < 64 or float(np.max(np.abs(arr))) <= 1e-6:
+        return arr
+    from score_engine import _apply_track_fx
+
+    crushed = _apply_track_fx(
+        arr,
+        {"highpass_hz": 45.0, "drive": 0.45, "comp_amount": 0.90, "eq_low_db": 2.0, "eq_high_db": 2.0},
+        bpm=136.0,
+        is_low_role=True,
+    )
+    return arr + crushed * float(np.clip(blend, 0.0, 0.5))
+
+
+def _apply_gain_and_pan(arr: np.ndarray, gain_db: float, pan: float) -> np.ndarray:
+    gain = 10.0 ** (float(gain_db) / 20.0)
+    pan_c = float(np.clip(pan, -0.75, 0.75))
+    ang = (pan_c + 1.0) * (math.pi / 4.0)
+    l_g = math.cos(ang) * math.sqrt(2.0) * gain
+    r_g = math.sin(ang) * math.sqrt(2.0) * gain
+    out = arr.astype(np.float64, copy=True)
+    out[:, 0] *= l_g
+    out[:, 1] *= r_g
+    return out
+
+
+def _render_mix_iteration(
+    stem_files: dict[str, Path],
+    mix_plan: dict[str, Any],
+    iter_dir: Path,
+    bpm: float,
+    overdub_stem: str | None = None,
+) -> tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any]]:
+    iter_dir.mkdir(parents=True, exist_ok=True)
+    tracks_cfg: dict[str, dict[str, Any]] = mix_plan.get("tracks", {})
+
+    loaded: dict[str, np.ndarray] = {}
+    max_frames = 0
+    for name in STEM_NAMES:
+        p = stem_files.get(name)
+        if p and p.is_file():
+            arr = hit_critic._read_audio_44k(p)
+            loaded[name] = arr
+            max_frames = max(max_frames, len(arr))
+    if max_frames == 0:
+        raise RuntimeError("No readable stems found for DAW v2 mix iteration.")
+
+    duration_secs = max_frames / float(SR)
+    bar_secs = 240.0 / max(40.0, bpm)
+    bars = max(4, int(round(duration_secs / bar_secs)))
+    mix_plan["bars"] = bars
+
+    raw_stems: list[tuple[str, np.ndarray]] = []
+    track_meta: dict[str, dict[str, Any]] = {}
+    stem_specs_for_trans: list[dict[str, Any]] = []
+
+    for name in STEM_NAMES:
+        arr = loaded.get(name)
+        if arr is None:
+            continue
+        buf = np.zeros((max_frames, 2), dtype=np.float64)
+        buf[: len(arr)] = arr
+        cfg = tracks_cfg.get(name, {})
+        if name == "Drums":
+            buf = _parallel_drum_crush(buf, blend=float(cfg.get("parallel_crush", 0.28)))
+        buf = _apply_gain_and_pan(buf, float(cfg.get("gain_db", 0.0)), float(cfg.get("pan", 0.0)))
+        raw_stems.append((name, buf.astype(np.float32)))
+        track_meta[name] = {
+            "preset": f"sfz_{name.lower()}" if name in ("Bass", "Drums") else "",
+            "is_stem": True,
+            "fx": dict(cfg.get("fx") or {}),
+            "automation": list(cfg.get("automation") or []),
+        }
+        stem_specs_for_trans.append({"name": name, "source_wav": str(stem_files[name])})
+
+    if overdub_stem:
+        chorus_start = round(bars * 0.42)
+        over_spec = [
+            {
+                "name": "Overdub",
+                "source_wav": overdub_stem,
+                "gain_db": -2.5,
+                "pan": 0.18,
+                "phrases": [
+                    {
+                        "at_bar": chorus_start,
+                        "source_start_secs": 25.55,
+                        "duration_secs": min(12.8, max(4.0, (bars - chorus_start) * bar_secs)),
+                        "target_bars": max(4, bars - chorus_start),
+                        "pitch_semitones": 0.0,
+                        "gain_db": 0.0,
+                    }
+                ],
+            }
+        ]
+        ov_paths, _ = _render_natural_stem_tracks(over_spec, bpm, bars, iter_dir)
+        for ov_name, ov_wav in ov_paths:
+            ov_arr = hit_critic._read_audio_44k(ov_wav)
+            ov_buf = np.zeros((max_frames, 2), dtype=np.float32)
+            cn = min(len(ov_arr), max_frames)
+            ov_buf[:cn] = ov_arr[:cn].astype(np.float32)
+            raw_stems.append((ov_name, ov_buf))
+            track_meta[ov_name] = {
+                "preset": "",
+                "is_stem": True,
+                "fx": {"highpass_hz": 140.0, "eq_mid_hz": 320.0, "eq_mid_db": -2.0, "width": 1.20, "reverb_mix": 0.09},
+                "automation": [],
+            }
+
+    trans_res = _render_transitions(
+        list(mix_plan.get("transitions") or []),
+        stem_specs_for_trans,
+        bpm,
+        bars,
+        iter_dir,
+    )
+    if trans_res is not None:
+        t_name, t_wav = trans_res
+        t_arr = hit_critic._read_audio_44k(t_wav)
+        t_buf = np.zeros((max_frames, 2), dtype=np.float32)
+        cn = min(len(t_arr), max_frames)
+        t_buf[:cn] = t_arr[:cn].astype(np.float32)
+        raw_stems.append((t_name, t_buf))
+        track_meta[t_name] = {
+            "preset": "",
+            "is_stem": True,
+            "fx": {"highpass_hz": 26.0, "eq_mid_hz": 320.0, "eq_mid_db": -1.0, "width": 1.15, "reverb_mix": 0.12},
+            "automation": [],
+        }
+
+    polished = _polish_mix_stems(raw_stems, bpm=bpm, track_meta=track_meta)
+    out_stems: dict[str, Path] = {}
+    inputs: list[str] = []
+    graph = ""
+    for idx, (name, buf) in enumerate(polished):
+        wav_p = iter_dir / f"{name}.wav"
+        sf.write(wav_p, buf, SR, subtype="FLOAT")
+        out_stems[name] = wav_p
+        inputs += ["-protocol_whitelist", "file", "-f", "wav", "-i", str(wav_p)]
+        graph += f"[{idx}:a]aformat=sample_fmts=dbl:channel_layouts=stereo[s{idx}];"
+
+    graph += "".join(f"[s{i}]" for i in range(len(polished))) + f"amix=inputs={len(polished)}:normalize=0:duration=longest"
+    mix_wav = iter_dir / "mix.wav"
+    sp.run(
+        ["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", graph, "-c:a", "pcm_f32le", str(mix_wav)],
+        check=True,
+    )
+
+    # SSL-style radio master bus glue before 2-pass exact EBU R128 loudnorm
+    glued_wav = iter_dir / "mix_glued.wav"
+    glue_af = (
+        "highpass=f=28,"
+        "equalizer=f=290:t=q:w=1.2:g=-1.0,"
+        "equalizer=f=10500:t=q:w=0.8:g=1.2,"
+        "acompressor=threshold=-14dB:ratio=2.0:attack=20:release=90:makeup=1.18"
+    )
+    sp.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(mix_wav), "-af", glue_af, "-c:a", "pcm_f32le", str(glued_wav)],
+        check=True,
+    )
+    mix_j, _, _, _ = measure_audio(glued_wav)
+    params = "".join(f":measured_{k}={mix_j['input_' + k]}" for k in ("i", "tp", "lra", "thresh"))
+    master_wav = iter_dir / "Lyra Master.wav"
+    m_j, m_lo, m_all, crest_db = mix_j, 1.0, 1.0, 12.0
+    lufs, tp = -14.0, -1.2
+    for i_target in (-13.6, -13.4, -13.8, -14.0, -13.2):
+        chain = (
+            f"loudnorm=I={i_target}:LRA=11:TP=-1.2{params}:offset={mix_j['target_offset']}:linear=true,"
+            "alimiter=limit=-1.1dB:level=false,"
+            "aresample=48000:filter_size=64:osf=s32:output_sample_bits=24:dither_method=triangular"
+        )
+        sp.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(glued_wav), "-af", chain, "-c:a", "pcm_s24le", str(master_wav)],
+            check=True,
+        )
+        m_j, m_lo, m_all, crest_db = measure_audio(master_wav)
+        lufs = float(m_j["input_i"])
+        tp = float(m_j["input_tp"])
+        if abs(lufs - (-14.0)) <= 0.5 and tp <= -1.0:
+            break
+
+    report = hit_critic.evaluate_hybrid_mix(master_wav, out_stems, bpm=bpm, loudnorm_info=m_j)
+    audio_meta = {
+        "lufs": round(lufs, 2),
+        "tp_dbtp": round(tp, 2),
+        "lra": float(m_j["input_lra"]),
+        "crest_db": round(crest_db, 2),
+        "cor_lo": round(m_lo, 3),
+        "cor_all": round(m_all, 3),
+    }
+    return master_wav, out_stems, report, audio_meta
+
+
+def _compute_spectrum(paths: list[Path], duration: float) -> list[list[list[int]]]:
+    bins = np.geomspace(55, 7040, 22)
+    spectrum: list[list[list[int]]] = []
+    for path in paths:
+        with sf.SoundFile(path) as audio:
+            idx = np.searchsorted(np.fft.rfftfreq(4096, 1.0 / audio.samplerate), bins)
+            rows: list[list[int]] = []
+            for t in np.linspace(0.0, max(0.1, duration), 192, endpoint=False):
+                audio.seek(min(max(0, len(audio) - 1), round(t * audio.samplerate)))
+                x = audio.read(4096, always_2d=True, fill_value=0)
+                if x.shape[1] == 1:
+                    x = np.column_stack((x[:, 0], x[:, 0]))
+                fft = np.abs(np.fft.rfft(x * np.hanning(4096)[:, None], axis=0)).max(axis=1) / 1024.0
+                peak = np.maximum.reduceat(fft, idx)[:-1]
+                rows.append(np.clip((20.0 * np.log10(peak + 1e-9) + 75.0) * 3.4, 0, 255).astype(int).tolist())
+            spectrum.append(rows)
+    return spectrum
+
+
+def _publish_session(
+    *,
+    title: str,
+    bpm: float,
+    key: str,
+    plan: dict[str, Any],
+    mix_plan: dict[str, Any],
+    best_dir: Path,
+    best_report: dict[str, Any],
+    audio_meta: dict[str, Any],
+    best_stems: dict[str, Path],
+) -> Path:
+    sess_id = f"session-{time.time_ns()}"
+    out_dir = EXPORTS / sess_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    current_txt = EXPORTS / "current.txt"
+    before_id = None
+    if current_txt.is_file():
+        prev = current_txt.read_text(encoding="utf-8").strip()
+        if prev.startswith("session-") and (EXPORTS / prev / "session.json").is_file():
+            before_id = prev
+
+    ordered_names = [n for n in (*STEM_NAMES, "Overdub", "Transitions") if n in best_stems]
+    out_paths: list[Path] = []
+    for n in ordered_names:
+        dst = out_dir / f"{n}.wav"
+        shutil.copy2(best_stems[n], dst)
+        out_paths.append(dst)
+
+    shutil.copy2(best_dir / "mix.wav", out_dir / "mix.wav")
+    shutil.copy2(best_dir / "Lyra Master.wav", out_dir / "Lyra Master.wav")
+
+    duration = max(sf.info(str(p)).duration for p in out_paths)
+    bar_secs = 240.0 / max(40.0, bpm)
+    bars = max(8, int(round(duration / bar_secs)))
+
+    sec_defs = [
+        ("Intro Swell", 0, max(2, round(bars * 0.16))),
+        ("Verse Groove", max(2, round(bars * 0.16)), max(4, round(bars * 0.42))),
+        ("Chorus Drop", max(4, round(bars * 0.42)), max(6, round(bars * 0.72))),
+        ("Climax Tochka", max(6, round(bars * 0.72)), bars),
+    ]
+    regions = [
+        {"name": n, "start": round(s * bar_secs, 4), "end": round(e * bar_secs, 4)}
+        for n, s, e in sec_defs
+        if e > s
+    ]
+
+    rpp_lines = [
+        '<REAPER_PROJECT 0.1 "7.86/win64" 0',
+        f"  TEMPO {bpm:.4f} 4 4",
+        "  SAMPLERATE 48000 1 0",
+        '  RENDER_FILE "Reaper render"',
+        f"  RENDER_RANGE 0 0 {duration:.4f} 18 1000",
+    ]
+    for idx, reg in enumerate(regions, start=1):
+        rpp_lines.append(f'  MARKER {idx} {reg["start"]:.4f} "{reg["name"]}" 0 0 1 B')
+    for n in ordered_names:
+        rpp_lines.extend(
+            [
+                "  <TRACK",
+                f'    NAME "{n}"',
+                "    VOLPAN 1 0 -1 -1 1",
+                "    <ITEM",
+                "      POSITION 0",
+                f"      LENGTH {duration:.4f}",
+                "      <SOURCE WAVE",
+                f'        FILE "{n}.wav"',
+                "      >",
+                "    >",
+                "  >",
+            ]
+        )
+    rpp_lines.append(">\n")
+    (out_dir / "Lyra.rpp").write_text("\n".join(rpp_lines), encoding="utf-8")
+
+    spectrum = _compute_spectrum(out_paths, duration)
+    session_obj: dict[str, Any] = {
+        "id": sess_id,
+        "version": 2,
+        "title": title,
+        "bpm": bpm,
+        "bars": bars,
+        "duration": round(duration, 4),
+        "paths": [str(p) for p in out_paths],
+        "names": ordered_names,
+        "master": str(out_dir / "Lyra Master.wav"),
+        "regions": regions,
+        "cuts": [],
+        "spectrum": spectrum,
+        "critic_score": best_report["hit_score"],
+        "score": {
+            "title": title,
+            "key": key,
+            "bpm": bpm,
+            "bars": bars,
+            "blueprint": plan.get("caption", ""),
+            "summary": f"Hybrid AI DAW ({best_report['hit_score']}/100 Hit-DNA score)",
+            "sections": [
+                {"name": n, "start_bar": s, "end_bar": e} for n, s, e in sec_defs if e > s
+            ],
+            "hybrid_mix_plan": mix_plan,
+        },
+    }
+    if before_id:
+        session_obj["before"] = before_id
+
+    (out_dir / "session.json").write_text(json.dumps(session_obj), encoding="utf-8")
+    (out_dir / "meter.json").write_text(
+        json.dumps(
+            {
+                "lufs": audio_meta["lufs"],
+                "peak": audio_meta["tp_dbtp"],
+                "tp_dbtp": audio_meta["tp_dbtp"],
+                "lra": audio_meta["lra"],
+                "crest_db": audio_meta["crest_db"],
+                "cor_lo": audio_meta["cor_lo"],
+                "cor_all": audio_meta["cor_all"],
+                "hit_score": best_report["hit_score"],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "hit_critic_report.json").write_text(json.dumps(best_report, indent=2), encoding="utf-8")
+    (out_dir / "forensics.json").write_text(
+        json.dumps({"session_id": sess_id, **audio_meta, "hit_report": best_report}, indent=2),
+        encoding="utf-8",
+    )
+    current_txt.write_text(sess_id, encoding="utf-8")
+    return out_dir
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lyra Next-Gen Hybrid AI DAW Orchestrator.")
+    parser.add_argument(
+        "--brief",
+        default="Radio-ready dark pop rock and Mozart Dies Irae orchestral anthem combining Taylor Swift anthemic chorus hooks, The Weeknd synth groove, and Persona heavy guitar riffs with soaring choir + lead vocals over the full band.",
+    )
+    parser.add_argument("--title", default="IRON REQUIEM")
+    parser.add_argument("--bpm", type=float, default=136.0)
+    parser.add_argument("--key", default="D minor")
+    parser.add_argument("--duration", type=float, default=45.0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--threads", type=int, default=10)
+    parser.add_argument("--auto-loops", type=int, default=3)
+    parser.add_argument("--target-score", type=float, default=90.0)
+    parser.add_argument("--max-takes", type=int, default=2)
+    parser.add_argument("--overdub-stem", default=None)
+    parser.add_argument("--skip-astra", action="store_true")
+    parser.add_argument("--reuse-raw", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    if "LYRA_MODELS" not in os.environ:
+        os.environ["LYRA_MODELS"] = find_models_dir()
+
+    slug = _slugify(args.title)
+    work_dir = EXPORTS / "hybrid_work" / slug
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Phase 1: Song Brief
+    print("=== Phase 1: Hybrid Song Plan ===", flush=True)
+    if args.skip_astra:
+        brief_data = build_ace_brief(args.brief, bpm=args.bpm, key=args.key, duration_secs=args.duration)
+        plan = {
+            "title": args.title,
+            "bpm": args.bpm,
+            "key": args.key,
+            "duration_secs": args.duration,
+            "seed": args.seed,
+            "caption": brief_data["caption"],
+            "lyrics": brief_data["lyrics"],
+        }
+        HYBRID_PLAN_PATH.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    else:
+        call1_prompt = (
+            f"Design a single cohesive ACE-Music-V1-Flash production plan for Lyra.\n"
+            f"Brief: {args.brief}\n"
+            f"Target Title: {args.title} | BPM: {args.bpm} | Key: {args.key} | Duration: {args.duration:.0f}s.\n"
+            "Write ONLY exports/hybrid_plan.json with keys: title, bpm, key, duration_secs, seed, caption, lyrics.\n"
+            "Ensure lyrics use clear [Intro], [Verse 1], [Pre-Chorus Build], [Chorus] tags with vocals singing OVER the full band."
+        )
+        _run_astra_turn(call1_prompt, EXPORTS / "logs" / "hybrid_astra_call1.log", timeout_secs=300)
+        plan = json.loads(HYBRID_PLAN_PATH.read_text(encoding="utf-8"))
+
+    bpm = float(plan.get("bpm", args.bpm))
+    dur = float(plan.get("duration_secs", args.duration))
+    title = str(plan.get("title", args.title))
+    key = str(plan.get("key", args.key))
+    base_seed = int(plan.get("seed", args.seed))
+
+    # Phase 2: Native Audio Generation (or reuse)
+    print("=== Phase 2: ACE-Music-V1-Flash Native Audio ===", flush=True)
+    if args.reuse_raw and args.reuse_raw.is_file():
+        raw_wav = work_dir / "raw_master.wav"
+        shutil.copy2(args.reuse_raw, raw_wav)
+        gen_info = {"wav": str(raw_wav), "reused": True}
+    else:
+        best_raw: Path | None = None
+        best_rank = -1.0
+        gen_info = {}
+        for take_i in range(max(1, args.max_takes)):
+            take_wav = work_dir / f"raw_take_{take_i + 1}.wav"
+            try:
+                info = ace_engine.generate_ace_track(
+                    caption=str(plan["caption"]),
+                    out_wav=take_wav,
+                    duration_secs=dur,
+                    lyrics=str(plan.get("lyrics", "")),
+                    seed=base_seed + take_i * 17,
+                    threads=args.threads,
+                    timeout_secs=1200,
+                )
+                arr_chk, _ = sf.read(str(take_wav), dtype="float32", always_2d=True)
+                mono_chk = 0.5 * (arr_chk[:, 0] + arr_chk[:, 1])
+                mid_score = hit_critic._band_rms(mono_chk, 900.0, 3400.0) / max(
+                    float(np.sqrt(np.mean(mono_chk**2) + 1e-12)), 1e-12
+                )
+                info["vocal_presence_ratio"] = round(mid_score, 3)
+                rank = float(info.get("rms_db", -99.0)) + mid_score * 50.0
+                if rank > best_rank:
+                    best_rank = rank
+                    best_raw = take_wav
+                    gen_info = info
+                if float(info.get("rms_db", -99.0)) > -28.0 and mid_score >= 0.14:
+                    break
+            except Exception as exc:
+                print(f"[Take {take_i + 1} warning] {exc}", flush=True)
+                if take_i + 1 >= max(1, args.max_takes) and best_raw is None:
+                    raise
+        assert best_raw is not None
+        raw_wav = work_dir / "raw_master.wav"
+        shutil.copy2(best_raw, raw_wav)
+
+    # Phase 3: 6-Stem Split & Clean
+    print("=== Phase 3: htdemucs_6s + stem_cleaner Studio Split ===", flush=True)
+    stems_dir = work_dir / "stems"
+    split_info = ace_engine.split_and_clean_ace_master(raw_wav, stems_dir)
+    stem_files = {k: Path(v) for k, v in split_info["stems"].items()}
+
+    # Phase 4: Autonomous Self-Improving DAW v2 Loop
+    print("=== Phase 4: Autonomous Self-Improving DAW v2 Mix Loop ===", flush=True)
+    mix_plan = _build_default_mix_plan(bpm, dur)
+    loop_logs: list[dict[str, Any]] = []
+    best_score = -1.0
+    best_state: tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any], dict[str, Any]] | None = None
+
+    for loop_i in range(1, max(1, args.auto_loops) + 1):
+        iter_dir = work_dir / f"loop_{loop_i}"
+        master_wav, out_stems, report, audio_meta = _render_mix_iteration(
+            stem_files, mix_plan, iter_dir, bpm=bpm, overdub_stem=args.overdub_stem
+        )
+        score_val = float(report["hit_score"])
+        print(
+            f"  [Auto Loop {loop_i}/{args.auto_loops}] hit_score={score_val:.2f} | "
+            f"LUFS={audio_meta['lufs']} TP={audio_meta['tp_dbtp']} | issues={len(report['issues'])}",
+            flush=True,
+        )
+        if score_val > best_score:
+            best_score = score_val
+            best_state = (iter_dir, out_stems, report, audio_meta, copy.deepcopy(mix_plan))
+
+        if score_val >= args.target_score:
+            loop_logs.append({"loop": loop_i, "hit_score": score_val, "report": report, "fixes": ["Target score reached"]})
+            break
+
+        next_plan, fixes = hit_critic.propose_mix_upgrades(report, mix_plan, iteration=loop_i)
+        loop_logs.append({"loop": loop_i, "hit_score": score_val, "report": report, "fixes": fixes})
+        mix_plan = next_plan
+
+    AUTO_LOG_PATH.write_text(json.dumps(loop_logs, indent=2), encoding="utf-8")
+    assert best_state is not None
+    best_dir, best_stems, best_report, best_meta, best_mix_plan = best_state
+    MIX_PLAN_PATH.write_text(json.dumps(best_mix_plan, indent=2), encoding="utf-8")
+
+    # Optional Astra Call 2 (Director Critique & Polish, ONLY when --skip-astra is NOT set)
+    if not args.skip_astra:
+        print("=== Phase 4b: Astra 6.3 Multimodal Audio Council Critique (Call 2/2) ===", flush=True)
+        call2_prompt = (
+            f"Audition the finished Hybrid AI DAW master ({best_dir / 'Lyra Master.wav'}) and all 6 stems in {stems_dir}.\n"
+            "Grade pocket_chair, architect_chair, hook_chair, and mix_chair (>=8/10) in exports/studio_council_log.json, "
+            "and refine exports/hybrid_mix_plan.json (track gains, fx, automation, transitions) if any musical fix raises quality."
+        )
+        _run_astra_turn(call2_prompt, EXPORTS / "logs" / "hybrid_astra_call2.log", timeout_secs=420)
+        if COUNCIL_LOG_PATH.is_file():
+            fmt_errs, vetoed = validate_council_log(
+                COUNCIL_LOG_PATH,
+                required_chairs=("pocket_chair", "architect_chair", "hook_chair", "mix_chair"),
+                min_score=8,
+            )
+            if fmt_errs or vetoed:
+                print(f"[Council notes] errs={fmt_errs} vetoed={vetoed}", flush=True)
+        if MIX_PLAN_PATH.is_file():
+            astra_plan = json.loads(MIX_PLAN_PATH.read_text(encoding="utf-8"))
+            a_dir = work_dir / "loop_astra"
+            a_master, a_stems, a_rep, a_meta = _render_mix_iteration(
+                stem_files, astra_plan, a_dir, bpm=bpm, overdub_stem=args.overdub_stem
+            )
+            if float(a_rep["hit_score"]) >= best_score - 1.0:
+                best_dir, best_stems, best_report, best_meta, best_mix_plan = (
+                    a_dir,
+                    a_stems,
+                    a_rep,
+                    a_meta,
+                    astra_plan,
+                )
+
+    # Phase 5: Publish Native Lyra Session
+    print("=== Phase 5: Publishing Lyra Multitrack Session ===", flush=True)
+    pub_dir = _publish_session(
+        title=title,
+        bpm=bpm,
+        key=key,
+        plan=plan,
+        mix_plan=best_mix_plan,
+        best_dir=best_dir,
+        best_report=best_report,
+        audio_meta=best_meta,
+        best_stems=best_stems,
+    )
+    summary = {
+        "session_id": pub_dir.name,
+        "session_dir": str(pub_dir),
+        "title": title,
+        "bpm": bpm,
+        "key": key,
+        "used_astra": not args.skip_astra,
+        "hit_score": best_report["hit_score"],
+        "loop_scores": [x["hit_score"] for x in loop_logs],
+        "meter": best_meta,
+        "gen_info": gen_info,
+    }
+    SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"PUBLISHED_HYBRID_SESSION={pub_dir}", flush=True)
+    print(json.dumps(summary, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
