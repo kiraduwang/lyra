@@ -282,7 +282,7 @@ def _prepare_extra_layers(
                         {"highpass_hz": 160.0, "eq_mid_hz": 1600.0, "eq_mid_db": -1.5, "width": 1.22, "reverb_mix": 0.12},
                     )
                 print(
-                    f"  [Ripped Fusion locked] {slug}:{stem} -> {n} (shift={shift_st:+.2f}st @ bar {spec[0]['phrases'][0]['at_bar']})",
+                    f"  [Ripped Fusion locked] {slug}:{stem} -> {n} (shift={shift_st:+.2f}st @ bar {spec[0]['placements'][0]['at_bar']})",
                     flush=True,
                 )
             except Exception as exc:
