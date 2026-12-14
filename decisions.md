@@ -3,14 +3,14 @@
 Maintain this root file alongside `RESUME.md` every session. Keep current choices and unresolved decisions separate. Replace stale entries instead of appending a work log.
 
 ## Standing Decisions
-- **Clear Role Split:** Astra owns musical direction, audio-token listening, custom Mozart/Rachmaninoff counterpoint composition, and Council grading; Antigravity owns DAW/DSP infrastructure, local verification (`--skip-astra`), and GitHub/security hygiene.
-- **Real Studio Instruments Only (No Suno Slop / No Synths):** Treat `ACE-Music-V1-Flash` as a **Live-Room Session Recorder** feeding `exports/stems/catalog.json`, paired strictly with real REAPER `sfizz.vst3` acoustic instruments (`REAL_STUDIO_SFZ_PRESETS`), cleaned ripped stems (`stem_cleaner.py`), Composer Brain (`crates/lyra-composer/src/producer.md` + `composer_treatise.md`), and Producer Video arrangement cues.
-- **Vocals Over Full Band & True Fusion:** Never isolate vocals dry or run abrupt turn-taking pop-ins; layer vocals over full-band backing with `1.0–3.2 kHz` unmasking pocket, strict `<140 Hz` mono bass, beat-locked `target_bars` phrases (`<= +/-2.0st`), and 2-pass EBU R128 mastering (`-14.0 +/- 0.5 LUFS`, `<= -1.0 dBTP`).
-- **Astra Token Discipline:** Develop, test, and run autonomous mix loops (`hit_critic.py`) locally with `--skip-astra` (`0` Astra tokens); spend Astra's remaining song budget only on explicit user **GO** in 2-call ultra-lean mode.
-- **Repo Hygiene & Security:** Keep all generated audio and local GGUF/Demucs weights under ignored `exports/` and `models/`; zero hardcoded private machine paths or secrets; pass `scripts/pre-push-audit.ps1` (`0` leaks) before every push.
+- **Lyra's Soul — Executable Engine, Never Prompt Theater:** Core flow is `Lyra's Soul -> Composes song with soul -> Edits with audio tokens`. All Composer Brain laws and Producer-Video DAW SOPs live in `workers/stem-separator/lyras_soul.json` + local treatises, are injected verbatim into Astra Call 1 & Call 2, and are enforced by `lyras_soul.verify_soul_composition()` BEFORE rendering.
+- **Bar-by-Bar Sight Over Global Averages:** Every ripped stem and reference track must be indexed bar-by-bar (chords, active pitch classes, register) before Astra writes counterpoint. Global key tags alone cause chord-progression clashes.
+- **Role-Routed Mastery (No Contradictory Blender):** Assign distinct owners per musical layer (Reference/Rachmaninoff -> Form; Meguro/Chopin -> Harmony; Bach/Mozart/Morricone -> Counterpoint; Kanye/Dre/Quincy/Max Martin -> Sample Flip & Radical Subtraction; Bruce Swedien -> 3D Mix).
+- **Hard Code Gates Over Prompt Wishes:** Vocal constraints (`--ripped-vocals-only`), non-stacking automation, dry-first stems, and preserving Astra's mix against heuristic overwrites are enforced in Python code.
+- **Thin Rust Shell & Repo Hygiene:** Keep Rust/GPUI frozen as transport/viewer until offline audio proves release-grade. Run `pytest`, `cargo test --workspace`, and `scripts/pre-push-audit.ps1` (`0` leaks) before every push.
 
-## Current engineering handoff
-Gemini may review and test the three in-flight Python changes offline. Keep the current master, stems, plans, session pointer and project untouched. Treat the automated score as technical evidence only. Leave listening and any musical revision to Astra and the user. Preserve the working tree. Do not reapply a patch to files that already contain the changes.
+## Current Engineering Handoff
+The all-in-one **Lyra's Soul** package is ready for local verification (`pytest`, `cargo test`, `pre-push-audit.ps1`) without altering `session-1797268595217816400` or spending Astra tokens. Pause for user GO before pushing to GitHub or running CORONA IRAE V2.
 
 ## Pending User Choices
-- Review CORONA IRAE V1 against REX MUNDI. Confirm the transition is intentional and only Dies Irae chanting is audible before approval. V1 opened for user listening. Wait for feedback before a revision.
+- Choose post-push MIR & VST3 upgrades after Antigravity's 8-bar prototype benchmark: (a) keep lightweight FFT bar-chord mapper vs. add `sheetsage-infer` / `basic-pitch`, (b) keep REAPER `.rpp` vs. `pedalboard` VST3 host, and (c) pick which studio VST3 instrument libraries replace `VSCO-2-CE`.

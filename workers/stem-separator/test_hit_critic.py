@@ -108,6 +108,108 @@ class TestHitCritic(unittest.TestCase):
 
             self.assertGreater(scores[-1], scores[0])
 
+    def test_selects_active_choir_or_dies_vocals_when_main_vocals_muted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            secs = 8.0
+            bass = _sine_stereo(65.0, secs, amp=0.20)
+            drums = _sine_stereo(90.0, secs, amp=0.22)
+            guitar = _sine_stereo(310.0, secs, amp=0.18)
+            muted_vox = _sine_stereo(1400.0, secs, amp=0.0001)
+            dies_vox = _sine_stereo(1800.0, secs, amp=0.22)
+            master = np.clip(bass + drums + guitar + dies_vox, -0.95, 0.95).astype(np.float32)
+
+            stems = {}
+            for name, arr in (
+                ("Bass", bass),
+                ("Drums", drums),
+                ("Guitar", guitar),
+                ("Vocals", muted_vox),
+                ("Dies_Vocals", dies_vox),
+            ):
+                p = d / f"{name}.wav"
+                sf.write(p, arr, SR, subtype="FLOAT")
+                stems[name] = p
+            m_path = d / "Master.wav"
+            sf.write(m_path, master, SR, subtype="FLOAT")
+
+            rep = evaluate_hybrid_mix(
+                m_path,
+                stems,
+                bpm=152.0,
+                loudnorm_info={"input_i": -14.0, "input_tp": -1.2},
+            )
+            issue_str = " ".join(rep["issues"])
+            self.assertNotIn("vocals_missing", issue_str)
+            self.assertGreater(rep["metrics"]["vocal_active_ratio"], 0.9)
+            self.assertGreater(rep["metrics"]["backing_overlap_ratio"], 0.9)
+
+
+
+    def test_propose_mix_upgrades_preserves_muted_tracks_and_custom_automation(self) -> None:
+        rep = {
+            "issues": ["flat_energy_arc: climax lift over intro is only +0.20 dB", "vocals_buried: -8.0 dB"],
+            "metrics": {"climax_lift_db": 0.2},
+        }
+        plan = {
+            "bpm": 152.0,
+            "bars": 48,
+            "tracks": {
+                "Vocals": {
+                    "gain_db": -60.0,
+                    "fx": {},
+                    "automation": [{"param": "gain_db", "from_bar": 0, "to_bar": 48, "from_val": -90, "to_val": -90}],
+                },
+                "Drums": {
+                    "gain_db": -2.0,
+                    "fx": {},
+                    "automation": [
+                        {"param": "gain_db", "from_bar": 0, "to_bar": 8, "from_val": -6, "to_val": 0},
+                        {"param": "gain_db", "from_bar": 8, "to_bar": 16, "from_val": 0, "to_val": 1},
+                        {"param": "gain_db", "from_bar": 16, "to_bar": 32, "from_val": 1, "to_val": 0},
+                        {"param": "gain_db", "from_bar": 32, "to_bar": 48, "from_val": 0, "to_val": -2},
+                    ],
+                },
+            },
+            "transitions": [{"kind": "reverse_swell", "at_bar": 7, "source_wav": "custom.wav"}],
+        }
+        nxt, _ = propose_mix_upgrades(rep, plan, iteration=1)
+        self.assertEqual(nxt["tracks"]["Vocals"]["gain_db"], -60.0)
+        self.assertEqual(nxt["tracks"]["Vocals"]["automation"][0]["from_val"], -90)
+        self.assertEqual(len(nxt["tracks"]["Drums"]["automation"]), 4)
+        self.assertEqual(nxt["transitions"][0]["source_wav"], "custom.wav")
+
+    def test_abrupt_jump_reports_timestamp_and_bar(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            secs = 6.0
+            n = round(secs * SR)
+            arr = _sine_stereo(220.0, secs, amp=0.05)
+            jump_idx = round(2.0 * SR)
+            arr[jump_idx:] *= 6.0  # >15 dB jump at 2.0s
+            m_path = d / "Master.wav"
+            sf.write(m_path, arr, SR, subtype="FLOAT")
+            rep = evaluate_hybrid_mix(
+                m_path, {"Bass": m_path}, bpm=120.0, loudnorm_info={"input_i": -14.0, "input_tp": -1.2}
+            )
+            self.assertGreater(rep["metrics"]["max_abrupt_jump_db"], 10.0)
+            self.assertAlmostEqual(rep["metrics"]["max_abrupt_jump_sec"], 2.0, delta=0.35)
+            self.assertAlmostEqual(rep["metrics"]["max_abrupt_jump_bar"], 1.0, delta=0.2)
+            self.assertTrue(any("at " in issue and "bar " in issue for issue in rep["issues"]))
+
+    def test_automation_does_not_stack_overlapping_gain_segments(self) -> None:
+        from score_engine import _apply_automation
+
+        buf = np.ones((round(4.0 * SR), 2), dtype=np.float64) * 0.5
+        autos = [
+            {"param": "gain_db", "from_bar": 0.0, "to_bar": 2.0, "from_val": -6.0, "to_val": -6.0},
+            {"param": "gain_db", "from_bar": 0.0, "to_bar": 2.0, "from_val": -6.0, "to_val": -6.0},
+        ]
+        out = _apply_automation(buf, autos, bpm=120.0)
+        mid_amp = float(np.mean(np.abs(out[round(1.0 * SR) : round(1.5 * SR)])))
+        expected = 0.5 * (10.0 ** (-6.0 / 20.0))
+        self.assertAlmostEqual(mid_amp, expected, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

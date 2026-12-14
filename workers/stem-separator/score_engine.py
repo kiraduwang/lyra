@@ -520,6 +520,10 @@ def _midi_item_rpp(
             is_anchor_hit = pitch in (35, 36, 38, 40) and (step % 4.0) < 0.01
             if not is_anchor_hit and (pitch >= 42 or vel < 85):
                 jitter = _micro_ticks(idx, pitch, 5.0, ticks_per_ms)
+        elif preset in SFZ_PRESETS:
+            # Subtle orchestral bow/breath micro-timing humanization (stronger on off-beats)
+            max_ms = 3.5 if (step % 4.0) < 0.01 else 7.5
+            jitter = _micro_ticks(idx, pitch, max_ms, ticks_per_ms)
 
         start_tick = max(0, base_start + jitter)
         dur_ticks = max(20, round(dur_steps * 240.0))
@@ -916,9 +920,9 @@ def _default_fx_for_preset(preset: str, is_stem: bool = False) -> dict[str, floa
             "highpass_hz": 120.0,
             "eq_mid_db": -1.5,
             "eq_mid_hz": 320.0,
-            "drive": 0.14,
+            "drive": 0.0,
             "width": 1.15,
-            "reverb_mix": 0.08,
+            "reverb_mix": 0.0,
         }
     return {
         "highpass_hz": 120.0,
@@ -1061,12 +1065,15 @@ def _render_transitions(
 
 
 def _apply_automation(buf: np.ndarray, automation: list[dict[str, Any]], bpm: float) -> np.ndarray:
-    """Apply time-varying gain_db and lowpass_hz filter sweeps cleanly across bar spans."""
+    """Apply time-varying gain_db (non-stacking, click-smoothed) and lowpass_hz filter sweeps."""
     if not automation or len(buf) == 0:
         return buf
     out = buf.astype(np.float64, copy=True)
     bar_secs = 240.0 / max(40.0, bpm)
     n_frames = len(out)
+
+    gain_db_curve = np.zeros(n_frames, dtype=np.float64)
+    has_gain = False
 
     for auto in automation:
         param = str(auto.get("param", "")).strip().lower()
@@ -1080,8 +1087,8 @@ def _apply_automation(buf: np.ndarray, automation: list[dict[str, Any]], bpm: fl
             continue
 
         if param == "gain_db":
-            ramp = np.linspace(from_val, to_val, s1 - s0)
-            out[s0:s1] *= (10.0 ** (ramp / 20.0))[:, None]
+            gain_db_curve[s0:s1] = np.linspace(from_val, to_val, s1 - s0)
+            has_gain = True
         elif param == "lowpass_hz":
             seg = out[s0:s1]
             seg_len = len(seg)
@@ -1102,6 +1109,14 @@ def _apply_automation(buf: np.ndarray, automation: list[dict[str, Any]], bpm: fl
                 pos += hop
             mask = norm_w > 1e-4
             out[s0:s1] = np.where(mask, swept / np.maximum(norm_w, 1e-4), seg)
+
+    if has_gain:
+        smooth_n = max(1, round(0.015 * SR))
+        if smooth_n > 1 and n_frames > smooth_n:
+            kernel = np.ones(smooth_n, dtype=np.float64) / float(smooth_n)
+            gain_db_curve = np.convolve(gain_db_curve, kernel, mode="same")
+        out *= (10.0 ** (gain_db_curve / 20.0))[:, None]
+
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -1301,16 +1316,12 @@ def _polish_mix_stems(
     polished: list[tuple[str, np.ndarray]] = []
     for i, (name, buf) in enumerate(work):
         r = roles[i]
-        default_wet = 0.03 if r["drum"] else (0.0 if r["low"] else 0.08)
-        wet_mix = float(np.clip(float(r["fx"].get("reverb_mix", default_wet) or 0.0), 0.0, 0.45))
+        # Apply hall convolution only when explicitly requested in fx["reverb_mix"] (avoid double-reverbing wet stems)
+        wet_mix = float(np.clip(float(r["fx"].get("reverb_mix", 0.0) or 0.0), 0.0, 0.45))
         if ir is not None and np.max(np.abs(buf)) > 1e-7 and wet_mix > 0.005:
             wet_l = signal.fftconvolve(buf[:, 0], ir[:, 0], mode="full")[:n_frames]
             wet_r = signal.fftconvolve(buf[:, 1], ir[:, 1], mode="full")[:n_frames]
             buf = buf + np.column_stack((wet_l, wet_r)) * wet_mix
-
-        # Subtle bus soft-knee tape cohesion so disparate REAPER SFZs & stems bond acoustically
-        if float(np.max(np.abs(buf))) > 1e-6:
-            buf = np.tanh(buf * 1.15) / 1.15
 
         buf = np.nan_to_num(buf, nan=0.0, posinf=0.0, neginf=0.0)
         peak = float(np.max(np.abs(buf)))

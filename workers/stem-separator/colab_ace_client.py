@@ -1,0 +1,230 @@
+"""Remote GPU REST Client for Official ACE-Step 1.5 (`acestep-api`) on Google Colab L4.
+
+Supports all Setup B audio-conditioned workflows:
+  - `lego` (Base / XL-Base): Generate a single instrument stem (drums, bass, strings, brass,
+    guitar, etc.) conditioned directly on an existing ripped-stem skeleton (`src_audio`).
+  - `cover`: Transform/re-skin an existing rough stem mix while preserving structure.
+  - `repaint`: Seamlessly regenerate a specific time window (`repainting_start`..`repainting_end`).
+  - `extract`: Isolate a specific instrument stem from mixed audio.
+  - `text2music`: Standard text-to-music generation (fast GPU fallback).
+
+Configure endpoint via `LYRA_ACE_URL` (e.g. `https://<tunnel>.trycloudflare.com` or `http://127.0.0.1:8001`).
+Zero hardcoded URLs or credentials.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+LEGO_TRACKS: frozenset[str] = frozenset(
+    {
+        "vocals",
+        "backing_vocals",
+        "drums",
+        "bass",
+        "guitar",
+        "keyboard",
+        "percussion",
+        "strings",
+        "synth",
+        "fx",
+        "brass",
+        "woodwinds",
+    }
+)
+
+
+def get_ace_url(base_url: str | None = None) -> str:
+    url = (base_url or os.environ.get("LYRA_ACE_URL") or "").strip().rstrip("/")
+    if not url:
+        raise ValueError(
+            "LYRA_ACE_URL is not set. Start the Colab L4 ACE-Step 1.5 server and set "
+            "$env:LYRA_ACE_URL = 'https://<your-tunnel-url>' (or pass base_url)."
+        )
+    return url
+
+
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout_secs: int = 300,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes, dict[str, str]]:
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+        method = "POST"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+            return (resp.status, resp.read(), dict(resp.headers.items()))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"ACE-Step 1.5 API HTTP {exc.code} at {url}: {body[:400]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Cannot reach ACE-Step 1.5 API at {url}: {exc.reason}") from exc
+
+
+def health_check(base_url: str | None = None, timeout_secs: int = 15) -> dict[str, Any]:
+    """Verify the remote Colab L4 ACE-Step 1.5 API server is reachable."""
+    root = get_ace_url(base_url)
+    for path in ("/health", "/v1/health", "/"):
+        try:
+            status, body, _ = _http_json(f"{root}{path}", payload=None, timeout_secs=timeout_secs)
+            if 200 <= status < 300:
+                try:
+                    parsed = json.loads(body.decode("utf-8", errors="replace"))
+                except Exception:
+                    parsed = {"raw": body.decode("utf-8", errors="replace")[:200]}
+                return {"ok": True, "url": f"{root}{path}", "status": status, "info": parsed}
+        except RuntimeError:
+            continue
+    return {"ok": False, "url": root, "status": 0, "info": "No health endpoint responded 2xx"}
+
+
+def _encode_audio_b64(wav_path: Path) -> str:
+    p = Path(wav_path).resolve(strict=True)
+    return base64.b64encode(p.read_bytes()).decode("ascii")
+
+
+def build_task_payload(
+    task_type: str,
+    caption: str,
+    *,
+    lyrics: str = "[Instrumental]",
+    bpm: float | None = None,
+    keyscale: str | None = None,
+    duration: float | None = None,
+    seed: int = 42,
+    src_audio: Path | None = None,
+    audio_cover_strength: float = 0.75,
+    repainting_start: float = 0.0,
+    repainting_end: float = -1.0,
+    lego_track: str | None = None,
+    instruction: str | None = None,
+) -> dict[str, Any]:
+    """Build a normalized ACE-Step 1.5 generation payload for any supported task_type."""
+    task = task_type.strip().lower()
+    if task not in ("text2music", "cover", "repaint", "lego", "extract"):
+        raise ValueError(f"Unsupported ACE-Step 1.5 task_type: {task_type!r}")
+
+    payload: dict[str, Any] = {
+        "task_type": task,
+        "caption": caption,
+        "lyrics": lyrics,
+        "seed": int(seed),
+    }
+    if bpm is not None:
+        payload["bpm"] = round(float(bpm), 2)
+    if keyscale:
+        payload["keyscale"] = str(keyscale)
+    if duration is not None:
+        payload["duration"] = round(float(duration), 2)
+
+    if task in ("cover", "repaint", "lego", "extract"):
+        if src_audio is None:
+            raise ValueError(f"task_type={task!r} requires src_audio (your chopped stem skeleton).")
+        payload["src_audio_b64"] = _encode_audio_b64(src_audio)
+        payload["src_audio_name"] = Path(src_audio).name
+
+    if task == "cover":
+        payload["audio_cover_strength"] = float(max(0.0, min(1.0, audio_cover_strength)))
+    elif task == "repaint":
+        payload["repainting_start"] = float(repainting_start)
+        payload["repainting_end"] = float(repainting_end)
+        payload["chunk_mask_mode"] = "explicit"
+    elif task == "lego":
+        if lego_track:
+            tr = lego_track.strip().lower()
+            if tr not in LEGO_TRACKS:
+                raise ValueError(f"Unknown lego_track {lego_track!r}; expected one of {sorted(LEGO_TRACKS)}")
+            payload["instruction"] = instruction or f"Generate the {tr} track based on the audio context:"
+            payload["track_name"] = tr
+        elif instruction:
+            payload["instruction"] = instruction
+        else:
+            raise ValueError("task_type='lego' requires lego_track (e.g. 'drums', 'bass', 'strings') or instruction.")
+        payload["repainting_start"] = float(repainting_start)
+        payload["repainting_end"] = float(repainting_end)
+    elif task == "extract":
+        if lego_track:
+            tr = lego_track.strip().lower()
+            payload["instruction"] = instruction or f"Extract the {tr} track from the audio:"
+            payload["track_name"] = tr
+        elif instruction:
+            payload["instruction"] = instruction
+        else:
+            raise ValueError("task_type='extract' requires lego_track or instruction.")
+
+    return payload
+
+
+def run_ace_task(
+    out_wav: Path,
+    payload: dict[str, Any],
+    base_url: str | None = None,
+    endpoint: str = "/release_task",
+    timeout_secs: int = 360,
+) -> dict[str, Any]:
+    """Submit a task to the remote ACE-Step 1.5 API and write returned audio to `out_wav`."""
+    root = get_ace_url(base_url)
+    url = f"{root}{endpoint if endpoint.startswith('/') else '/' + endpoint}"
+    status, body, headers = _http_json(url, payload=payload, timeout_secs=timeout_secs)
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+
+    ctype = (headers.get("Content-Type") or headers.get("content-type") or "").lower()
+    if "audio/" in ctype or body[:4] == b"RIFF":
+        out_wav.write_bytes(body)
+        return {"wav": str(out_wav), "status": status, "task_type": payload.get("task_type"), "bytes": len(body)}
+
+    parsed = json.loads(body.decode("utf-8", errors="replace"))
+    audio_b64 = parsed.get("audio_b64") or (parsed.get("data") or {}).get("audio_b64")
+    if audio_b64:
+        raw = base64.b64decode(audio_b64)
+        out_wav.write_bytes(raw)
+        return {"wav": str(out_wav), "status": status, "task_type": payload.get("task_type"), "bytes": len(raw), "meta": parsed}
+
+    audio_url = parsed.get("audio_url") or (parsed.get("data") or {}).get("audio_url")
+    if audio_url:
+        dl_url = audio_url if str(audio_url).startswith("http") else f"{root}/{str(audio_url).lstrip('/')}"
+        _, raw_audio, _ = _http_json(dl_url, payload=None, timeout_secs=timeout_secs)
+        out_wav.write_bytes(raw_audio)
+        return {"wav": str(out_wav), "status": status, "task_type": payload.get("task_type"), "bytes": len(raw_audio), "meta": parsed}
+
+    raise RuntimeError(f"ACE-Step 1.5 API response did not include audio payload or audio_url: {str(parsed)[:400]}")
+
+
+def generate_lego_stem(
+    src_skeleton_wav: Path,
+    lego_track: str,
+    caption: str,
+    out_wav: Path,
+    *,
+    bpm: float,
+    keyscale: str,
+    seed: int = 42,
+    base_url: str | None = None,
+    endpoint: str = "/lyra_generate",
+) -> dict[str, Any]:
+    """Generate a single audio-conditioned instrument stem locked to `src_skeleton_wav`."""
+    payload = build_task_payload(
+        "lego",
+        caption=caption,
+        lyrics="[Instrumental]",
+        bpm=bpm,
+        keyscale=keyscale,
+        seed=seed,
+        src_audio=src_skeleton_wav,
+        lego_track=lego_track,
+    )
+    return run_ace_task(out_wav=out_wav, payload=payload, base_url=base_url, endpoint=endpoint)

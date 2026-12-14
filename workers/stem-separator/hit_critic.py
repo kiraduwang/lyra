@@ -83,9 +83,25 @@ def evaluate_hybrid_mix(
             stems_audio[name] = buf
 
     # 1. Fusion & Vocals Over Band (25 pts)
-    vox_key = next((k for k in stems_audio if k.lower() in ("vocals", "choir", "vocal")), None)
+    vox_candidates = [
+        k
+        for k in stems_audio
+        if ("vocal" in k.lower() or "choir" in k.lower()) and not k.lower().startswith("transition")
+    ]
+    vox_key = (
+        max(
+            vox_candidates,
+            key=lambda k: float(np.sqrt(np.mean(stems_audio[k] * stems_audio[k]) + 1e-12)),
+        )
+        if vox_candidates
+        else None
+    )
     backing_keys = [
-        k for k in stems_audio if k != vox_key and not k.lower().startswith("transition")
+        k
+        for k in stems_audio
+        if k != vox_key
+        and not k.lower().startswith("transition")
+        and _db(float(np.sqrt(np.mean(stems_audio[k] * stems_audio[k]) + 1e-12))) > -55.0
     ]
     vocal_rel_db = 0.0
     vocal_active_ratio = 0.0
@@ -149,8 +165,18 @@ def evaluate_hybrid_mix(
         _db(float(np.sqrt(np.mean(mono[w * win_n : (w + 1) * win_n] ** 2) + 1e-12)))
         for w in range(n_wins)
     ]
-    win_deltas = [win_dbs[i] - win_dbs[i - 1] for i in range(1, len(win_dbs)) if win_dbs[i - 1] > -50.0]
-    max_abrupt_jump_db = max((abs(d) for d in win_deltas), default=0.0)
+    # Exclude final 1.5s (6 windows) so intentional outro fadeouts are not flagged as abrupt jumps
+    scan_end = max(2, len(win_dbs) - 6) if len(win_dbs) > 8 else len(win_dbs)
+    max_abrupt_jump_db = 0.0
+    max_jump_sec = 0.0
+    for i in range(1, scan_end):
+        if win_dbs[i - 1] > -50.0:
+            delta = abs(win_dbs[i] - win_dbs[i - 1])
+            if delta > max_abrupt_jump_db:
+                max_abrupt_jump_db = delta
+                max_jump_sec = i * (win_n / float(SR))
+    bar_secs = 240.0 / max(40.0, float(bpm))
+    max_jump_bar = max_jump_sec / bar_secs
 
     arc_score = 20.0
     if climax_lift_db < 1.2:
@@ -158,7 +184,9 @@ def evaluate_hybrid_mix(
         issues.append(f"flat_energy_arc: climax lift over intro is only {climax_lift_db:+.2f} dB")
     if max_abrupt_jump_db > 7.5:
         arc_score -= min(8.0, (max_abrupt_jump_db - 7.5) * 2.0)
-        issues.append(f"abrupt_transition: {max_abrupt_jump_db:.1f} dB step between adjacent 250ms windows")
+        issues.append(
+            f"abrupt_transition: {max_abrupt_jump_db:.1f} dB step at {max_jump_sec:.2f}s (bar {max_jump_bar:.1f})"
+        )
 
     # 3. Low-End Pocket & Phase Coherence (15 pts)
     total_rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
@@ -248,6 +276,8 @@ def evaluate_hybrid_mix(
             "backing_overlap_ratio": round(backing_overlap_ratio, 3),
             "climax_lift_db": round(climax_lift_db, 2),
             "max_abrupt_jump_db": round(max_abrupt_jump_db, 2),
+            "max_abrupt_jump_sec": round(max_jump_sec, 2),
+            "max_abrupt_jump_bar": round(max_jump_bar, 2),
             "sub_ratio_lt120hz": round(sub_ratio, 3),
             "mud_ratio_200_450hz": round(mud_ratio, 3),
             "presence_ratio_1_3k": round(pres_ratio, 3),
@@ -282,7 +312,8 @@ def propose_mix_upgrades(
 
     if any(i.startswith("vocals_buried") for i in issues):
         v = _trk("Vocals")
-        v["gain_db"] = round(min(4.5, float(v.get("gain_db", 0.0)) + step_gain), 2)
+        if float(v.get("gain_db", 0.0)) > -40.0:
+            v["gain_db"] = round(min(4.5, float(v.get("gain_db", 0.0)) + step_gain), 2)
         v["fx"]["eq_high_db"] = round(min(4.0, float(v["fx"].get("eq_high_db", 1.0)) + 1.0), 2)
         v["fx"]["comp_amount"] = round(min(0.65, float(v["fx"].get("comp_amount", 0.35)) + 0.08), 2)
         for inst in ("Guitar", "Other", "Piano"):
@@ -293,12 +324,13 @@ def propose_mix_upgrades(
 
     if any(i.startswith("vocals_too_loud") for i in issues):
         v = _trk("Vocals")
-        v["gain_db"] = round(max(-4.5, float(v.get("gain_db", 0.0)) - 1.5), 2)
-        v["fx"]["reverb_mix"] = max(0.12, float(v["fx"].get("reverb_mix", 0.08)))
+        if float(v.get("gain_db", 0.0)) > -40.0:
+            v["gain_db"] = round(max(-4.5, float(v.get("gain_db", 0.0)) - 1.5), 2)
         for inst in ("Guitar", "Drums"):
             it = _trk(inst)
-            it["gain_db"] = round(min(3.5, float(it.get("gain_db", 0.0)) + 0.9), 2)
-        fixes.append("Pulled Vocals -1.5 dB into hall glue and lifted Guitar/Drums +0.9 dB")
+            if float(it.get("gain_db", 0.0)) > -40.0:
+                it["gain_db"] = round(min(3.5, float(it.get("gain_db", 0.0)) + 0.9), 2)
+        fixes.append("Pulled Vocals -1.5 dB and lifted Guitar/Drums +0.9 dB")
 
     if any(i.startswith("low_mid_mud") for i in issues):
         for inst in ("Guitar", "Piano", "Other"):
@@ -339,21 +371,27 @@ def propose_mix_upgrades(
         drop_bar = round(total_bars * 0.50, 2)
         for inst in ("Guitar", "Vocals", "Drums", "Other"):
             it = _trk(inst)
+            if float(it.get("gain_db", 0.0)) <= -40.0:
+                continue
+            if len(it.get("automation") or []) >= 4:
+                continue
             it["automation"] = [
                 {"param": "gain_db", "from_bar": 0.0, "to_bar": intro_end, "from_val": -2.6, "to_val": -0.4},
                 {"param": "gain_db", "from_bar": intro_end, "to_bar": drop_bar, "from_val": -0.4, "to_val": 1.6},
                 {"param": "gain_db", "from_bar": drop_bar, "to_bar": total_bars, "from_val": 1.6, "to_val": 2.2},
             ]
         g = _trk("Guitar")
-        g["automation"].append(
-            {"param": "lowpass_hz", "from_bar": 0.0, "to_bar": intro_end, "from_val": 1600.0, "to_val": 16500.0}
-        )
-        nxt["transitions"] = [
-            {"kind": "reverse_swell", "at_bar": drop_bar, "bars_len": 1.0, "gain_db": -2.5},
-            {"kind": "riser", "at_bar": drop_bar, "bars_len": 2.0, "gain_db": -5.5},
-            {"kind": "impact", "at_bar": drop_bar, "gain_db": -2.5},
-        ]
-        fixes.append(f"Injected intro->drop->climax automation sweep + reverse_swell/riser/impact at bar {drop_bar:.1f}")
+        if float(g.get("gain_db", 0.0)) > -40.0 and len(g.get("automation") or []) <= 3:
+            g["automation"].append(
+                {"param": "lowpass_hz", "from_bar": 0.0, "to_bar": intro_end, "from_val": 1600.0, "to_val": 16500.0}
+            )
+        if not nxt.get("transitions"):
+            nxt["transitions"] = [
+                {"kind": "reverse_swell", "at_bar": drop_bar, "bars_len": 1.0, "gain_db": -2.5},
+                {"kind": "riser", "at_bar": drop_bar, "bars_len": 2.0, "gain_db": -5.5},
+                {"kind": "impact", "at_bar": drop_bar, "gain_db": -2.5},
+            ]
+        fixes.append(f"Injected intro->drop->climax automation sweep at bar {drop_bar:.1f} (preserving muted/custom tracks)")
 
     if any(i.startswith("overcompressed") for i in issues):
         for inst in ("Drums", "Bass", "Guitar"):

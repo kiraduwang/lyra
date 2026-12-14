@@ -1,0 +1,116 @@
+{
+  "version": "2.0.0",
+  "philosophy": "Role-routed synthesis of 22 master composers/producers + real DAW producer-video SOPs. No conflicting averages: every musical layer has explicit owners and verifiable constraints.",
+  "role_routing": {
+    "macro_form_and_pacing": {
+      "owners": [
+        "Reference Track Blueprint",
+        "Rachmaninoff",
+        "Beethoven",
+        "Hans Zimmer",
+        "John Williams"
+      ],
+      "laws": [
+        "Follow the reference track's section boundaries and energy arc instead of uniform looping.",
+        "Rachmaninoff Single Tochka Law: reserve the absolute dynamic, register, and orchestration peak for ONE culmination bar (climax_bar); hold back top octaves and full tutti until that moment.",
+        "Beethoven / John Williams Motivic Economy: derive verse, chorus, and counter-melody from ONE 3-to-5 note core motif via inversion, rhythmic augmentation, or sequence.",
+        "2-Second Head-Nod Rule: establish unmistakable rhythmic or melodic gravity within bars 0-2."
+      ]
+    },
+    "harmony_and_modulation": {
+      "owners": [
+        "Shoji Meguro",
+        "Nobuo Uematsu",
+        "Chopin",
+        "Debussy",
+        "Ravel",
+        "Stevie Wonder"
+      ],
+      "laws": [
+        "Lock every composed bar strictly to the active chord/pitch-class map of the ripped stems (zero accidental minor-2nd clashes on strong beats).",
+        "Shoji Meguro 2nd-Cycle Tension: on the second pass of a chorus/climax, elevate tension via bVI-bVII-i, chromatic mediant, or V7b9 turnaround rather than repeating bar-for-bar.",
+        "Chopin / Debussy Color Restraint: use modal color (Phrygian b2, harmonic minor #7, suspended 9ths) at cadential pivots only where ripped stems leave harmonic space."
+      ]
+    },
+    "counterpoint_and_orchestration": {
+      "owners": [
+        "J.S. Bach",
+        "W.A. Mozart",
+        "Stravinsky",
+        "Shostakovich",
+        "Ennio Morricone"
+      ],
+      "laws": [
+        "Bach / Mozart Contrary Motion: upper melodic strings/brass must move in contrary or oblique motion against bass/cello on >= 35% of melodic transitions (never flat parallel block copy-paste).",
+        "Register Separation Law: carve distinct pitch registers per role\u2014Bass/Timpani (< MIDI 52), Cello/Low Brass (MIDI 43-64), Guitar/Choir core (MIDI 55-76), High Violin/Cantus counterline (MIDI 72-88).",
+        "Morricone / Stravinsky Rhythmic Bite: punctuate vocal rests with sharp spiccato/timpani/brass answers (call-and-response), never smear sustained pads continuously over choir lyrics.",
+        "Real Acoustic Instruments Only: write strictly for acoustic sfizz.vst3 presets with varied velocities (std >= 4.0) and phrasing rests\u2014never robotic flat-velocity step grids."
+      ]
+    },
+    "sample_flip_and_pocket": {
+      "owners": [
+        "Kanye West",
+        "Dr. Dre",
+        "Quincy Jones",
+        "Prince",
+        "Michael Jackson",
+        "Max Martin",
+        "George Martin"
+      ],
+      "laws": [
+        "Kanye / Dr. Dre Sample-Flip Law: treat ripped stems as sacred focal instruments; build the bassline and drum pocket around the sample's groove instead of drowning it in extra layers.",
+        "Prince / Max Martin Radical Subtraction: strip or duck non-focal layers 0.5-1.0 bar right before chorus_bar so the drop hits with maximum perceived contrast.",
+        "Quincy Jones 4-to-8 Bar Progressive Lift: introduce or mutate at least one timbral/rhythmic element every 4-8 bars so energy never flatlines.",
+        "Michael Jackson / Stevie Wonder Pocket Law: keep kick and sub-bass strictly centered (<140 Hz mono) with clean kick-to-bass sidechain breathing."
+      ]
+    },
+    "mix_and_3d_space": {
+      "owners": [
+        "Bruce Swedien / Quincy Jones",
+        "Dr. Dre",
+        "George Martin"
+      ],
+      "laws": [
+        "Bruce Swedien 3D Stereo Box: anchor kick, snare, bass, and lead choir/vocal dead center; pan opposing acoustic instruments asymmetrically (e.g., guitar left, counter-strings/brass right).",
+        "Dry-First Space Discipline: never stack heavy synthetic hall reverb onto already-wet ripped choir/orchestral stems; carve 1.0-3.2 kHz on backing instruments to keep lead vocal/choir forward.",
+        "Hard Vocal Law: when --ripped-vocals-only is enabled, ACE Vocals are banned completely; ONLY the ripped vocal/choir stem may carry voices."
+      ]
+    }
+  },
+  "producer_video_daw_sops": [
+    {
+      "id": "sop_01_anchor_before_decorate",
+      "source_tradition": "Kanye West / Dr. Dre / Quincy Jones DAW Sessions",
+      "procedure": "Lock the 2-bar rhythmic & harmonic spine (ripped focal stem + tight kick/bass pocket) before adding ANY orchestral ornament."
+    },
+    {
+      "id": "sop_02_pre_drop_subtraction",
+      "source_tradition": "Max Martin / Prince / Modern Hit DAW Breakdowns",
+      "procedure": "Carve a 0.5-1.0 bar pre-drop dip (gain_db automation drop or instrument mute) immediately before chorus_bar and climax_bar so the impact lands without clipping."
+    },
+    {
+      "id": "sop_03_filter_reveal_intro",
+      "source_tradition": "Shoji Meguro / Film-Score DAW Automation",
+      "procedure": "Automate a controlled lowpass_hz reveal or sparse instrumentation in Intro (bars 0..intro_end_bar) rather than blasting full-spectrum density from bar 0."
+    },
+    {
+      "id": "sop_04_call_and_response_gaps",
+      "source_tradition": "Mozart Requiem / Ennio Morricone / Quincy Jones Arrangement",
+      "procedure": "Place orchestral counter-phrases and brass stabs in the breathing pockets of the vocal/choir and lead guitar instead of saturating every 16th note."
+    },
+    {
+      "id": "sop_05_single_tochka_octave_lift",
+      "source_tradition": "Rachmaninoff / John Williams / Meguro Climax Architecture",
+      "procedure": "Save the highest violin octave, fullest brass harmony, and peak drum/timpani energy exclusively for climax_bar."
+    }
+  ],
+  "verifier_thresholds": {
+    "max_strong_beat_clash_ratio": 0.22,
+    "min_contrary_motion_ratio": 0.3,
+    "min_velocity_std": 4.0,
+    "max_identical_consecutive_vel_ratio": 0.8,
+    "require_pre_drop_contrast": true
+  },
+  "name": "Lyra's Soul",
+  "flow": "Lyra's Soul -> Composes song with soul -> Edits with audio tokens"
+}
