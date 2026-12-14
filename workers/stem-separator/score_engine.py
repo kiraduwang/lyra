@@ -809,7 +809,10 @@ def _render_natural_stem_tracks(
             if p.get("reverse", False):
                 clip = clip[::-1].copy()
 
-            target_dur = float(p.get("target_secs", dur))
+            if "target_bars" in p and p["target_bars"] is not None:
+                target_dur = max(MIN_STEM_PHRASE_SECS, float(p["target_bars"]) * bar_secs)
+            else:
+                target_dur = float(p.get("target_secs", dur))
             clip = _stretch_rubberband(clip, target_dur, shift)
 
             hp_hz = float(p.get("highpass_hz", trk.get("highpass_hz", 110.0)))
@@ -925,6 +928,181 @@ def _default_fx_for_preset(preset: str, is_stem: bool = False) -> dict[str, floa
         "width": 1.15,
         "reverb_mix": 0.08,
     }
+
+
+def _render_transitions(
+    transitions: list[dict[str, Any]],
+    stem_tracks: list[dict[str, Any]],
+    bpm: float,
+    bars: int,
+    workdir: Path,
+) -> tuple[str, Path] | None:
+    """Render studio transition cues: reverse_swell (vocal/guitar tail), riser, and sub impact."""
+    if not transitions:
+        return None
+    bar_secs = 240.0 / bpm
+    total_frames = round((bars * bar_secs + 1.5) * SR)
+    bus = np.zeros((total_frames, 2), dtype=np.float64)
+    repo_root = Path(__file__).resolve().parents[2]
+    ir = _concert_hall_ir()
+    rng = np.random.default_rng(77)
+
+    default_vox_src = next(
+        (
+            str(t.get("source_wav", ""))
+            for t in stem_tracks
+            if "vocal" in str(t.get("source_wav", "")).lower() or "choir" in str(t.get("name", "")).lower()
+        ),
+        str(stem_tracks[0].get("source_wav", "")) if stem_tracks else "",
+    )
+
+    for tr in transitions:
+        kind = str(tr.get("kind", "")).strip().lower()
+        at_bar = float(tr.get("at_bar", 0.0))
+        gain_db = float(tr.get("gain_db", -2.0))
+        tr_gain = 10.0 ** (gain_db / 20.0)
+        at_frame = round(at_bar * bar_secs * SR)
+
+        if kind == "reverse_swell":
+            src_str = str(tr.get("source_wav") or default_vox_src).strip()
+            if not src_str:
+                continue
+            raw_src = Path(src_str)
+            if not raw_src.is_absolute():
+                raw_src = repo_root / raw_src
+            if not raw_src.is_file():
+                continue
+            cleaned_c = raw_src.parent / "cleaned" / raw_src.name
+            read_p = cleaned_c if cleaned_c.is_file() else raw_src
+            src_start = float(tr.get("source_start_secs", 0.0))
+            bars_len = max(0.5, float(tr.get("bars_len", 1.0)))
+            swell_frames = max(round(0.5 * SR), round(bars_len * bar_secs * SR))
+            snip_frames = min(round(1.5 * SR), swell_frames)
+            info = sf.info(str(read_p))
+            s_frame = min(max(0, round(src_start * info.samplerate)), max(0, info.frames - snip_frames))
+            audio, sr_f = sf.read(
+                str(read_p), start=s_frame, frames=min(snip_frames, info.frames - s_frame), dtype="float32", always_2d=True
+            )
+            if len(audio) < 64:
+                continue
+            if sr_f != SR:
+                new_n = max(64, round(len(audio) * SR / sr_f))
+                audio = signal.resample(audio, new_n, axis=0).astype("float32")
+            rev = audio[::-1].astype(np.float64)
+            pad_tail = np.zeros((max(0, swell_frames - len(rev)), 2), dtype=np.float64)
+            padded = np.vstack((rev, pad_tail))[:swell_frames]
+            wet_l = signal.fftconvolve(padded[:, 0], ir[:, 0], mode="full")[:swell_frames]
+            wet_r = signal.fftconvolve(padded[:, 1], ir[:, 1], mode="full")[:swell_frames]
+            washed = (padded * 0.35 + np.column_stack((wet_l, wet_r)) * 1.8)[::-1]
+            t_env = np.linspace(0.0, 1.0, swell_frames)
+            env = np.power(t_env, 2.2)
+            tail_cut = min(swell_frames // 4, round(0.025 * SR))
+            env[-tail_cut:] *= np.linspace(1.0, 0.0, tail_cut)
+            washed *= env[:, None]
+            pk = float(np.max(np.abs(washed)))
+            if pk > 1e-6:
+                washed *= 0.65 / pk
+            start_pos = max(0, at_frame - swell_frames)
+            n = min(swell_frames, total_frames - start_pos)
+            if n > 0:
+                bus[start_pos : start_pos + n] += washed[-n:] * tr_gain
+
+        elif kind == "riser":
+            bars_len = max(0.5, float(tr.get("bars_len", 2.0)))
+            riser_frames = max(round(0.5 * SR), round(bars_len * bar_secs * SR))
+            noise = rng.standard_normal((riser_frames, 2))
+            t_arr = np.arange(riser_frames, dtype=np.float64) / SR
+            f_inst = 120.0 * (8.0 ** (t_arr / max(t_arr[-1], 0.1)))
+            phase = 2.0 * np.pi * np.cumsum(f_inst) / SR
+            tone = np.column_stack((np.sin(phase), np.sin(phase + 0.4))) * 0.25
+            raw_r = noise * 0.35 + tone
+            # Smooth swept bandpass open via chunk overlap-add
+            chunk_w = 2048
+            hop = 1024
+            hann = np.hanning(chunk_w)[:, None]
+            swept = np.zeros_like(raw_r)
+            for c0 in range(0, max(1, riser_frames - chunk_w + 1), hop):
+                frac = (c0 + chunk_w * 0.5) / riser_frames
+                hi_hz = min(14000.0, 350.0 * (32.0 ** frac))
+                seg = signal.sosfilt(signal.butter(2, [220.0, hi_hz], btype="bandpass", fs=SR, output="sos"), raw_r[c0 : c0 + chunk_w], axis=0)
+                swept[c0 : c0 + chunk_w] += seg * hann
+            env = np.power(np.linspace(0.0, 1.0, riser_frames), 2.0)
+            tail_cut = min(riser_frames // 4, round(0.02 * SR))
+            env[-tail_cut:] *= np.linspace(1.0, 0.0, tail_cut)
+            swept *= env[:, None]
+            pk = float(np.max(np.abs(swept)))
+            if pk > 1e-6:
+                swept *= 0.55 / pk
+            start_pos = max(0, at_frame - riser_frames)
+            n = min(riser_frames, total_frames - start_pos)
+            if n > 0:
+                bus[start_pos : start_pos + n] += swept[-n:] * tr_gain
+
+        elif kind == "impact":
+            imp_frames = round(1.5 * SR)
+            t_arr = np.arange(imp_frames, dtype=np.float64) / SR
+            sub_f = 30.0 + 70.0 * np.exp(-t_arr / 0.18)
+            sub_phase = 2.0 * np.pi * np.cumsum(sub_f) / SR
+            sub_hit = np.sin(sub_phase) * np.exp(-t_arr / 0.45) * 0.85
+            burst = rng.standard_normal((imp_frames, 2)) * np.exp(-t_arr / 0.09)[:, None] * 0.45
+            burst = signal.sosfilt(signal.butter(2, [350.0, 7500.0], btype="bandpass", fs=SR, output="sos"), burst, axis=0)
+            hit = np.column_stack((sub_hit, sub_hit)) + burst
+            fi = min(len(hit), round(0.004 * SR))
+            hit[:fi] *= np.linspace(0.0, 1.0, fi)[:, None]
+            n = min(imp_frames, total_frames - at_frame)
+            if at_frame >= 0 and n > 0:
+                bus[at_frame : at_frame + n] += hit[:n] * tr_gain
+
+    if float(np.max(np.abs(bus))) <= 1e-7:
+        return None
+    out_wav = workdir / "Transitions.wav"
+    sf.write(out_wav, bus.astype("float32"), SR, subtype="FLOAT")
+    return ("Transitions", out_wav)
+
+
+def _apply_automation(buf: np.ndarray, automation: list[dict[str, Any]], bpm: float) -> np.ndarray:
+    """Apply time-varying gain_db and lowpass_hz filter sweeps cleanly across bar spans."""
+    if not automation or len(buf) == 0:
+        return buf
+    out = buf.astype(np.float64, copy=True)
+    bar_secs = 240.0 / max(40.0, bpm)
+    n_frames = len(out)
+
+    for auto in automation:
+        param = str(auto.get("param", "")).strip().lower()
+        from_bar = float(auto.get("from_bar", 0.0))
+        to_bar = max(from_bar + 0.05, float(auto.get("to_bar", from_bar + 1.0)))
+        from_val = float(auto.get("from_val", 0.0))
+        to_val = float(auto.get("to_val", 0.0))
+        s0 = max(0, min(n_frames, round(from_bar * bar_secs * SR)))
+        s1 = max(s0, min(n_frames, round(to_bar * bar_secs * SR)))
+        if s1 <= s0:
+            continue
+
+        if param == "gain_db":
+            ramp = np.linspace(from_val, to_val, s1 - s0)
+            out[s0:s1] *= (10.0 ** (ramp / 20.0))[:, None]
+        elif param == "lowpass_hz":
+            seg = out[s0:s1]
+            seg_len = len(seg)
+            if seg_len < 512:
+                continue
+            chunk_w = min(2048, seg_len - (seg_len % 2))
+            hop = max(256, chunk_w // 2)
+            hann = np.hanning(chunk_w)[:, None]
+            swept = np.zeros_like(seg)
+            norm_w = np.zeros((seg_len, 1), dtype=np.float64)
+            pos = 0
+            while pos + chunk_w <= seg_len:
+                frac = (pos + 0.5 * chunk_w) / seg_len
+                hz = float(np.clip(from_val * ((max(to_val, 40.0) / max(from_val, 40.0)) ** frac), 60.0, 19500.0))
+                sos_lp = signal.butter(2, hz, btype="lowpass", fs=SR, output="sos")
+                swept[pos : pos + chunk_w] += signal.sosfilt(sos_lp, seg[pos : pos + chunk_w], axis=0) * hann
+                norm_w[pos : pos + chunk_w] += hann
+                pos += hop
+            mask = norm_w > 1e-4
+            out[s0:s1] = np.where(mask, swept / np.maximum(norm_w, 1e-4), seg)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _apply_track_fx(
@@ -1066,6 +1244,9 @@ def _polish_mix_stems(
             merged_fx = {"highpass_hz": 120.0} if not is_low else {}
 
         buf = _apply_track_fx(buf, merged_fx, bpm=bpm, is_low_role=is_low)
+        auto_list = list(t_meta.get("automation") or [])
+        if auto_list:
+            buf = _apply_automation(buf, auto_list, bpm=bpm)
         roles.append(
             {"low": is_low, "drum": is_drum, "bass": is_bass, "focal": is_focal, "fx": merged_fx}
         )
@@ -1115,17 +1296,21 @@ def _polish_mix_stems(
                 mid_band = signal.sosfilt(sos_mid, buf.astype(np.float32), axis=0).astype(np.float64)
                 work[i] = (name, buf - mid_band * mid_atten[:, None])
 
-    # 4. Shared early-reflection concert-hall convolution glue
+    # 4. Shared early-reflection concert-hall convolution + subtle acoustic room glue
     ir = _concert_hall_ir() if n_frames > 64 else None
     polished: list[tuple[str, np.ndarray]] = []
     for i, (name, buf) in enumerate(work):
         r = roles[i]
-        default_wet = 0.03 if r["drum"] else (0.0 if r["low"] else 0.07)
+        default_wet = 0.03 if r["drum"] else (0.0 if r["low"] else 0.08)
         wet_mix = float(np.clip(float(r["fx"].get("reverb_mix", default_wet) or 0.0), 0.0, 0.45))
         if ir is not None and np.max(np.abs(buf)) > 1e-7 and wet_mix > 0.005:
             wet_l = signal.fftconvolve(buf[:, 0], ir[:, 0], mode="full")[:n_frames]
             wet_r = signal.fftconvolve(buf[:, 1], ir[:, 1], mode="full")[:n_frames]
             buf = buf + np.column_stack((wet_l, wet_r)) * wet_mix
+
+        # Subtle bus soft-knee tape cohesion so disparate REAPER SFZs & stems bond acoustically
+        if float(np.max(np.abs(buf))) > 1e-6:
+            buf = np.tanh(buf * 1.15) / 1.15
 
         buf = np.nan_to_num(buf, nan=0.0, posinf=0.0, neginf=0.0)
         peak = float(np.max(np.abs(buf)))
@@ -1163,13 +1348,18 @@ def render_score_session(job: dict, folder: Path) -> list[Path]:
         score.get("stem_tracks", []), bpm, bars, folder
     )
 
+    # 2b. Render optional studio transition swells, risers, and impacts
+    trans_stem = _render_transitions(
+        score.get("transitions", []), score.get("stem_tracks", []), bpm, bars, folder
+    )
+
     # Offset cut track indices so they align with the combined track list
     for c in cuts:
         c["track"] += len(vst3_stems)
     job["cuts"] = sorted(cuts, key=lambda c: c["start"])
 
     # 3. Pad/trim all stems identically and apply post-REAPER Studio Mix Bus Polish
-    all_tracks = vst3_stems + natural_stems
+    all_tracks = vst3_stems + natural_stems + ([trans_stem] if trans_stem else [])
     target_n = round(total_secs * SR)
     raw_stems: list[tuple[str, np.ndarray]] = []
     for name, src_wav in all_tracks:
@@ -1186,12 +1376,21 @@ def render_score_session(job: dict, folder: Path) -> list[Path]:
             "preset": trk.get("preset", ""),
             "is_stem": False,
             "fx": trk.get("fx") or {},
+            "automation": trk.get("automation") or [],
         }
     for trk in score.get("stem_tracks", []):
         track_meta[trk["name"]] = {
             "preset": "",
             "is_stem": True,
             "fx": trk.get("fx") or {},
+            "automation": trk.get("automation") or [],
+        }
+    if trans_stem:
+        track_meta["Transitions"] = {
+            "preset": "",
+            "is_stem": True,
+            "fx": {"highpass_hz": 26.0, "eq_mid_db": -1.0, "eq_mid_hz": 320.0, "width": 1.15, "reverb_mix": 0.12},
+            "automation": [],
         }
 
     polished_stems = _polish_mix_stems(raw_stems, bpm, track_meta=track_meta)

@@ -42,11 +42,12 @@ def _norm_path_str(raw: str) -> str:
 
 def _resolve_stem_path(source_wav: str, repo_root: Path) -> Path | None:
     p = Path(source_wav)
-    if p.is_file():
+    if p.is_absolute() and p.is_file():
         return p
     for candidate in (
         repo_root / source_wav,
         repo_root / "exports" / "stems" / source_wav,
+        p,
     ):
         if candidate.is_file():
             return candidate

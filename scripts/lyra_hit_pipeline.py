@@ -245,9 +245,11 @@ def _shared_daw_rules() -> str:
         "(up to 7 non-vocal backing tracks; vocals NEVER eat backing slots!). Every stem track needs >= 4.0s sustained phrases, "
         "every vocal bar needs >= 3 simultaneous instrumental tracks underneath, and multi-stem scores MUST overlap >= 4 bars "
         "simultaneously in the Choruses—ZERO Piano -> Guitar -> Choir turn-taking or 1-bar pop-ins! Carve 1-3.2 kHz EQ & pan wide instead.\n"
+        "- BEAT-GRID WARPING (`target_bars`) & ZERO RUBATO COLLISIONS: Never paste two raw un-warped 19-second rubato recordings straight over each other! Lock stem phrases to the grid via `target_bars` (e.g. 2 or 4 bars at a time via Rubberband) or slice short 1-2 bar beat-warped motifs so every transient lands tight with the kit.\n"
+        "- STUDIO TRANSITIONS & AUTOMATION (MANDATORY FOR CHORUSES/DROPS): Never drop Vocals/Choir in cold over 85 ms! Add top-level `transitions` array with `{\"kind\": \"reverse_swell\", \"at_bar\": 16, \"bars_len\": 1.5, \"source_wav\": \"...\", \"source_start_secs\": ...}`, `\"riser\"`, and `\"impact\"`, PLUS per-track `automation` (`{\"param\": \"gain_db\" | \"lowpass_hz\", \"from_bar\": ..., \"to_bar\": ..., \"from_val\": ..., \"to_val\": ...}`) so energy sweeps up smoothly into every drop!\n"
         "- SPEED DISCIPLINE: Do at most 1-2 self-preview renders per turn (never 8-9 renders in one turn) so the full session finishes in ~2-4 minutes without burning quota.\n"
         "- NOTE SCHEMA: MIDI notes use `{step, pitch, duration_steps, velocity}` (16 steps = 1 bar). Stem placements use "
-        "`{at_bar, source_start_secs, duration_secs, pitch_semitones, gain_db, fade_in_secs, fade_out_secs}` (`dur >= 1.5s`, max stem phrase `>= 4.0s`, `|shift| <= 2.0`, `fade >= 0.08/0.12`, >= 2 MIDI tracks active).\n"
+        "`{at_bar, source_start_secs, duration_secs, target_bars, pitch_semitones, gain_db, fade_in_secs, fade_out_secs}` (`dur >= 1.5s`, max stem phrase `>= 4.0s`, `|shift| <= 2.0`, `fade >= 0.08/0.12`, >= 2 MIDI tracks active).\n"
     )
 
 

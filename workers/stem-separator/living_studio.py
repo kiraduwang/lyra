@@ -47,8 +47,8 @@ STUDIO_CHAIRS: dict[str, StudioChair] = {
         chair_id="mix_chair",
         title="Mix Sculptor Chair",
         masters="Bruce Swedien + Maurice Ravel + Hans Zimmer + BNYX",
-        mandate="3D Frequency Box separation (20-150 / 150-500 / 500-2k / 2k+), studio-cleaned real stems, per-track DAW FX punch, and A/B commercial translation.",
-        audition_question="Listening to solo stems vs. full master, where does 250-500 Hz mud, fade roughness, or low-volume timidity need FX surgery?",
+        mandate="3D Frequency Box separation, studio-cleaned stems, beat-locked `target_bars`, smooth transitions (`reverse_swell` / `riser` / `impact` / `automation` filter sweeps), shared room glue, and per-track DAW FX punch.",
+        audition_question="Do vocals/instruments build smoothly via reverse-reverb swells, filter sweeps, and risers instead of hard 85 ms block jumps, and does everything sit inside one shared acoustic room?",
     ),
 }
 

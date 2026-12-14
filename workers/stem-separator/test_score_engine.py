@@ -166,6 +166,49 @@ class TestScoreEngine(unittest.TestCase):
         rms_off_beat = float(np.sqrt(np.mean(anchor_out[round(0.420 * sr) : round(0.470 * sr)] ** 2)))
         self.assertLess(rms_on_kick, rms_off_beat * 0.80)
 
+    def test_automation_and_transitions(self):
+        import tempfile
+        import soundfile as sf
+
+        sr = score_engine.SR
+        t = np.arange(sr * 4, dtype=np.float32) / sr
+        sig = np.column_stack((0.35 * np.sin(2.0 * np.pi * 440.0 * t) + 0.25 * np.sin(2.0 * np.pi * 6000.0 * t),) * 2).astype(np.float64)
+        # 2 bars at 120 BPM = 4.0s
+        swept = score_engine._apply_automation(
+            sig,
+            [
+                {"param": "gain_db", "from_bar": 0.0, "to_bar": 1.0, "from_val": -18.0, "to_val": 0.0},
+                {"param": "lowpass_hz", "from_bar": 1.0, "to_bar": 2.0, "from_val": 350.0, "to_val": 12000.0},
+            ],
+            bpm=120.0,
+        )
+        self.assertEqual(swept.shape, sig.shape)
+        self.assertTrue(np.isfinite(swept).all())
+        # Bar 0 opening should be much quieter than settled bar 1 opening
+        self.assertLess(float(np.sqrt(np.mean(swept[: sr // 4] ** 2))), float(np.sqrt(np.mean(swept[round(1.6 * sr) : round(1.9 * sr)] ** 2))) * 0.4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            vox_p = td / "Vocals.wav"
+            sf.write(vox_p, np.column_stack((0.3 * np.sin(2.0 * np.pi * 440.0 * t[: sr * 2]),) * 2), sr)
+            res = score_engine._render_transitions(
+                [
+                    {"kind": "reverse_swell", "at_bar": 2.0, "bars_len": 1.0, "source_wav": str(vox_p)},
+                    {"kind": "riser", "at_bar": 2.0, "bars_len": 1.0},
+                    {"kind": "impact", "at_bar": 2.0},
+                ],
+                stem_tracks=[],
+                bpm=120.0,
+                bars=4,
+                workdir=td,
+            )
+            self.assertIsNotNone(res)
+            name, wav_out = res
+            self.assertEqual(name, "Transitions")
+            arr, _ = sf.read(wav_out, dtype="float32", always_2d=True)
+            self.assertTrue(np.isfinite(arr).all())
+            self.assertGreater(float(np.max(np.abs(arr))), 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
