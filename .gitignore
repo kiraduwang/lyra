@@ -21,6 +21,7 @@ crash_dumps/
 target/
 .venv/
 workers/audio-cpp/bin/
+workers/audio-cpp/src/
 __pycache__/
 *.pyc
 .pytest_cache/

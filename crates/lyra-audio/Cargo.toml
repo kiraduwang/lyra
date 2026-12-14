@@ -13,3 +13,10 @@ serde.workspace = true
 
 [dev-dependencies]
 lyra-midi = { path = "../lyra-midi" }
+
+[dependencies.rtrb]
+workspace=true
+[dependencies.symphonia]
+workspace=true
+[dependencies.rayon]
+workspace=true

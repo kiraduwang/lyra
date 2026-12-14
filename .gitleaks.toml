@@ -29,8 +29,11 @@ paths = [
   '''^target/''',
   '''^\.venv/''',
   '''^workers/audio-cpp/bin/''',
+  '''^workers/audio-cpp/src/''',
   '''^models/''',
   '''^exports/''',
+  '''^samples/''',
+  '''__pycache__/''',
 ]
 regexes = [
   '''sk-your-openai-key-stored-in-windows-credential-manager''',

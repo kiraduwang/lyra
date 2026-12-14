@@ -141,13 +141,12 @@ impl WorkerResidency {
 
     /// Auto-evict if idle past TTL.
     pub fn sweep_idle(&mut self) -> Option<ModelKind> {
-        if let (Some(model), Some(ts)) = (self.active_model, self.last_used) {
-            if ts.elapsed() >= self.ttl {
+        if let (Some(model), Some(ts)) = (self.active_model, self.last_used)
+            && ts.elapsed() >= self.ttl {
                 self.active_model = None;
                 self.last_used = None;
                 return Some(model);
             }
-        }
         None
     }
 

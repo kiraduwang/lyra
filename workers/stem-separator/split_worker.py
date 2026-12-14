@@ -27,8 +27,40 @@ def lower_process_priority() -> None:
             pass
 
 
+def separate(src,folder):
+    from pathlib import Path
+    import hashlib
+    import torch
+    from audio_separator.separator import Separator
+    models=Path(os.environ["LYRA_MODELS"])
+    weights=models/"5c90dfd2-34c22ccb.th"
+    if hashlib.sha256(weights.read_bytes()).hexdigest()!="34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd":
+        raise ValueError("Unverified separator weights")
+    torch.set_num_threads(6)
+    sep=Separator(model_file_dir=str(models),output_dir=str(folder),output_format="WAV",log_level=40)
+    sep.load_model(model_filename="htdemucs_6s.yaml")
+    paths=sep.separate(str(src))
+    result=[]
+    for name in ("Vocals","Guitar","Bass","Drums","Piano","Other"):
+        f=next(Path(p) for p in paths if "("+name+")" in Path(p).name)
+        f=Path(folder)/f.name
+        dest=Path(folder)/(name+".wav")
+        f.rename(dest)
+        result.append(dest)
+    worker_dir = str(Path(__file__).resolve().parent)
+    if worker_dir not in sys.path:
+        sys.path.insert(0, worker_dir)
+    from stem_cleaner import clean_stem_dir
+
+    clean_stem_dir(Path(folder))
+    return result
+
+
 def handle_request(req: dict) -> dict:
     cmd = req.get("cmd")
+    if cmd == "split":
+        from studio import main
+        return {"ok":True,"session":main({"op":"split","paths":[req["path"]],"out":req["out"],"title":"Isolated stems"})}
     if cmd == "ping":
         return {"ok": True, "worker": "lyra-stem-separator", "threads": 6}
     if cmd == "list_profiles":
@@ -36,8 +68,6 @@ def handle_request(req: dict) -> dict:
             "ok": True,
             "profiles": {
                 "fast_6stem": "htdemucs_6s.yaml",
-                "studio_vocals": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-                "mel_band_vocals": "vocals_mel_band_roformer.ckpt",
             },
         }
     return {"ok": False, "error": f"unsupported command: {cmd}"}

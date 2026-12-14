@@ -1,13 +1,16 @@
 //! Pinned `twelvetake-reaper-mcp==1.13.0` stdio client (zero open network sockets),
-//! atomic REAPER Undo block helpers, and click-free A/B/C take-lane mute-group switching.
+//! atomic REAPER Undo block helpers, click-free A/B/C take-lane mute-group switching,
+//! and Lyra's permanent Score-First -> Real REAPER VST3 render builder.
+
+pub mod score_render;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, timeout};
 
 pub const PINNED_MCP_PACKAGE: &str = "twelvetake-reaper-mcp==1.13.0";
 
@@ -50,7 +53,9 @@ impl ReaperMcpClient {
     /// Spawn `uvx twelvetake-reaper-mcp==1.13.0` over stdio (zero network sockets).
     pub async fn spawn_stdio() -> Result<Self> {
         let mut child = Command::new("uvx")
+            .arg("--offline")
             .arg(PINNED_MCP_PACKAGE)
+            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -84,12 +89,19 @@ impl ReaperMcpClient {
         self.stdin.flush().await?;
 
         let mut resp_line = String::new();
-        timeout(Duration::from_secs(15), self.stdout.read_line(&mut resp_line))
-            .await
-            .context("timed out waiting for MCP stdio response")??;
+        timeout(
+            Duration::from_secs(15),
+            self.stdout.read_line(&mut resp_line),
+        )
+        .await
+        .context("timed out waiting for MCP stdio response")??;
 
         let parsed: Value = serde_json::from_str(resp_line.trim())
             .with_context(|| format!("invalid JSON-RPC response: {resp_line}"))?;
+        anyhow::ensure!(
+            parsed["id"] == id && parsed.get("error").is_none(),
+            "MCP rejected request"
+        );
         Ok(parsed)
     }
 
@@ -129,6 +141,40 @@ impl ReaperMcpClient {
         Ok(names)
     }
 
+    async fn tool(&mut self, name: &str, args: Value) -> Result<Value> {
+        let r = self
+            .request("tools/call", json!({"name":name,"arguments":args}))
+            .await?;
+        let res = &r["result"];
+        anyhow::ensure!(res["isError"] != true, "REAPER unavailable");
+        let val = if res["structuredContent"].is_object() {
+            res["structuredContent"].clone()
+        } else {
+            serde_json::from_str(
+                res["content"][0]["text"]
+                    .as_str()
+                    .context("Missing REAPER response")?,
+            )?
+        };
+        anyhow::ensure!(val["ok"] == true, "REAPER bridge not running");
+        Ok(val)
+    }
+
+    // One mutating tool per confirmed request. The pinned wrapper opens and closes its own undo block.
+    pub async fn set_level(&mut self, index: usize, name: &str, db: f32) -> Result<()> {
+        anyhow::ensure!(
+            index < 12 && (-60.0..=6.0).contains(&db) && !name.trim().is_empty(),
+            "Unsafe level"
+        );
+        let info = self.tool("get_track", json!({"track_index":index})).await?;
+        anyhow::ensure!(info["info"]["name"] == name, "Active REAPER track differs");
+        self.tool(
+            "set_track_volume",
+            json!({"track_index":index,"volume_db":db}),
+        )
+        .await?;
+        Ok(())
+    }
     pub async fn shutdown(mut self) {
         let _ = self.child.kill().await;
     }

@@ -1,0 +1,437 @@
+use super::*;
+use gpui::{MouseMoveEvent, canvas, fill, point, relative, size};
+use lyra_audio::analysis::{Bars, buckets, cached, sum};
+use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+#[derive(Default)]
+pub struct RegionSlice {
+    start: f32,
+    end: f32,
+    name: String,
+}
+#[derive(Default)]
+pub struct Data {
+    pub bpm: f64,
+    regions: Vec<RegionSlice>,
+    pub stems: Vec<Bars>,
+    master: Bars,
+    old: Bars,
+    spectrum: Vec<Arc<[u8]>>,
+    cuts: Vec<(f32, f32, String)>,
+}
+impl Data {
+    pub fn build(info: Value, paths: &[PathBuf], pcm: &[Vec<[f32; 2]>], old: &[[f32; 2]]) -> Self {
+        let duration = info["duration"].as_f64().unwrap_or(1.).max(0.01);
+        let mut data = Self {
+            bpm: info["bpm"].as_f64().unwrap_or_default(),
+            master: buckets(&sum(pcm)),
+            old: buckets(old),
+            ..Default::default()
+        };
+        for (p, frames) in paths.iter().zip(pcm) {
+            data.stems
+                .push(cached(p).unwrap_or_else(|_| buckets(frames)))
+        }
+        for r in info["regions"].as_array().into_iter().flatten() {
+            data.regions.push(RegionSlice {
+                start: (r["start"].as_f64().unwrap_or(0.) / duration) as f32,
+                end: (r["end"].as_f64().unwrap_or(duration) / duration) as f32,
+                name: r["name"].as_str().unwrap_or("").into(),
+            })
+        }
+        for spec in info["spectrum"].as_array().into_iter().flatten() {
+            if let Ok(v) = serde_json::from_value::<Vec<Vec<u8>>>(spec.clone()) {
+                data.spectrum
+                    .push(v.into_iter().flatten().collect::<Vec<_>>().into())
+            }
+        }
+        for c in info["cuts"].as_array().into_iter().flatten() {
+            data.cuts.push((
+                c["start"].as_f64().unwrap_or_default() as f32,
+                c["end"].as_f64().unwrap_or_default() as f32,
+                format!(
+                    "{}   {:.3} s",
+                    c["name"].as_str().unwrap_or(""),
+                    c["source"].as_f64().unwrap_or_default()
+                ),
+            ))
+        }
+        data
+    }
+}
+pub struct Scope {
+    buf: [f32; 4096],
+    pub hz: f32,
+    line: Rc<Cell<[f32; 240]>>,
+    count: usize,
+}
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            buf: [0.; 4096],
+            hz: 0.,
+            line: Rc::new(Cell::new([0.; 240])),
+            count: 0,
+        }
+    }
+}
+impl Scope {
+    pub fn poll(&mut self, p: &mut WasapiWavPlayer) {
+        let mut n = 0;
+        while let Ok(x) = p.monitor.pop() {
+            self.buf[self.count % 4096] = x;
+            self.count += 1;
+            n += 1;
+            if n == 16384 {
+                break;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        let at = |i: usize| self.buf[(self.count + i) % 4096];
+        let zero = (1..1024)
+            .find(|&i| at(i - 1) <= 0. && at(i) > 0.)
+            .unwrap_or(0);
+        self.line.set(std::array::from_fn(|i| at(zero + i * 4)));
+        if self.count / 4096 == (self.count - n) / 4096 {
+            return;
+        }
+        let mut best = 0.58;
+        self.hz = 0.;
+        for lag in (p.rate as usize / 1100..(p.rate as usize / 45).min(2000)).step_by(2) {
+            let (mut a, mut b, mut c) = (0., 0., 0.);
+            for i in (0..2048).step_by(8) {
+                let (x, y) = (at(i), at(i + lag));
+                a += x * y;
+                b += x * x;
+                c += y * y;
+            }
+            let q = a / (b * c + 1e-8).sqrt();
+            if q > best {
+                best = q + 0.025;
+                self.hz = p.rate as f32 / lag as f32
+            }
+        }
+    }
+}
+fn rect(w: &mut Window, x: f32, y: f32, width: f32, height: f32, c: u32) {
+    w.paint_quad(fill(
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height))),
+        rgba(c),
+    ));
+}
+pub fn plot(
+    bars: Bars,
+    pos: f32,
+    color: u32,
+    h: f32,
+    beats: f32,
+    mark: Option<(usize, usize)>,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, w, _| {
+            let (x, y, width, height) = (
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            );
+            for i in 0..(beats as usize).min(2048) {
+                rect(
+                    w,
+                    x + i as f32 * width / beats,
+                    y,
+                    1.,
+                    height,
+                    if i % 4 == 0 { 0xa0b5ff44 } else { 0xa0b5ff12 },
+                )
+            }
+            if let Some((a, b)) = mark {
+                rect(
+                    w,
+                    x + width * a as f32 / 160.,
+                    y,
+                    width * (b + 1 - a) as f32 / 160.,
+                    height,
+                    0xb79aff55,
+                )
+            }
+            let step = width / bars.len().max(1) as f32;
+            for (i, [lo, hi]) in bars.iter().enumerate() {
+                let t = i as f32 * step;
+                let top = hi.max(0.).sqrt().min(1.) * height * 0.48;
+                rect(
+                    w,
+                    x + t,
+                    y + height * 0.5 - top,
+                    step.max(1.),
+                    (top + (-lo).max(0.).sqrt().min(1.) * height * 0.48).max(1.),
+                    (color << 8) | if t <= pos * width { 255 } else { 100 },
+                );
+            }
+            if pos >= 0. {
+                rect(w, x + pos * width, y, 1.5, height, 0xffffffff)
+            }
+        },
+    )
+    .w_full()
+    .h(px(h))
+}
+impl LyraStudio {
+    pub fn waveform(&self, cx: &Context<Self>, pos: f32, end: f32) -> impl IntoElement {
+        let data = self.visual.clone();
+        let geometry = Rc::new(Cell::new((0., 1.)));
+        let read = geometry.clone();
+        let fraction = move |x: gpui::Pixels| {
+            let (l, width) = read.get();
+            ((f32::from(x) - l) / width).clamp(0., 1.)
+        };
+        let drag = fraction.clone();
+        let play = fraction.clone();
+        let old = self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.before.load(Ordering::Acquire));
+        let mut view = col().gap_1();
+        if !data.regions.is_empty() {
+            view = view.child(row().gap_0().children(data.regions.iter().enumerate().map(
+                |(i, r)| {
+                    let start = r.start;
+                    div()
+                        .w(relative((r.end - r.start).max(0.)))
+                        .overflow_hidden()
+                        .child(
+                            self.btn(
+                                format!("{}  {}", (b'A' + (i % 26) as u8) as char, r.name),
+                                format!("region{i}"),
+                                (pos >= start && pos < r.end).then_some(COLORS[i % 7]),
+                                cx,
+                                move |s, _, _| {
+                                    if let Some(p) = &s.player {
+                                        p.seek_fraction(start)
+                                    }
+                                },
+                            )
+                            .into_any_element(),
+                        )
+                },
+            )));
+        }
+        let master = div()
+            .id("master")
+            .relative()
+            .w_full()
+            .cursor_pointer()
+            .children(data.regions.iter().enumerate().map(|(i, r)| {
+                div()
+                    .absolute()
+                    .left(relative(r.start))
+                    .w(relative(r.end - r.start))
+                    .h_full()
+                    .bg(rgba((COLORS[i % 7] << 8) | 19))
+            }))
+            .child(plot(
+                if old {
+                    data.old.clone()
+                } else {
+                    data.master.clone()
+                },
+                pos,
+                ICE,
+                78.,
+                end * data.bpm as f32 / 60.,
+                self.mark,
+            ))
+            .child(
+                canvas(
+                    move |b, _, _| geometry.set((b.origin.x.into(), b.size.width.into())),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &gpui::MouseDownEvent, _, cx| {
+                    if let Some(p) = &s.player {
+                        p.seek_fraction(play(e.position.x));
+                        cx.notify()
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                if e.pressed_button == Some(MouseButton::Left)
+                    && let Some(p) = &s.player
+                {
+                    p.seek_fraction(drag(e.position.x));
+                    cx.notify()
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
+                    let i = ((fraction(e.position.x) * 160.) as usize).min(159);
+                    s.mark = Some(match s.mark {
+                        Some((a, b)) if a == b => (a.min(i), a.max(i)),
+                        _ => (i, i),
+                    });
+                    s.keep = false;
+                    s.show_notes = false;
+                    w.focus(&s.focus, cx);
+                    cx.notify()
+                }),
+            );
+        view = view.child(master);
+        if !data.old.is_empty() {
+            for (a, title, bars, color) in [
+                (true, "A   Before", data.old.clone(), LILAC),
+                (false, "B   After", data.master.clone(), ICE),
+            ] {
+                let active = a == old;
+                view = view.child(
+                    row()
+                        .id(("lane-ab", a as usize))
+                        .cursor_pointer()
+                        .opacity(if active { 1. } else { 0.45 })
+                        .child(label(title, color).w(px(84.)))
+                        .child(div().flex_1().child(plot(bars, pos, color, 25., 0., None)))
+                        .child(
+                            label(
+                                if active && self.playing {
+                                    "● Playing"
+                                } else if active {
+                                    "Selected"
+                                } else {
+                                    "Listen"
+                                },
+                                ICE,
+                            )
+                            .w(px(78.)),
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(p) = &s.player {
+                                p.before.store(a, Ordering::Release);
+                                cx.notify()
+                            }
+                        })),
+                )
+            }
+        }
+        view
+    }
+    pub fn graphs(&self, now: f32, pos: f32, cx: &Context<Self>) -> gpui::Div {
+        let mut v = col().gap_1();
+        let scope = self.scope.line.clone();
+        let mut charts = row();
+        if let Some(spec) = self.visual.spectrum.get(self.selected).cloned() {
+            charts = charts.child(
+                col()
+                    .flex_1()
+                    .child(label(
+                        "7 kHz    /    55 Hz     ·     Indigo  −75 dB    →    Mint  0 dB",
+                        DIM,
+                    ))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |b, _, w, _| {
+                                let x = f32::from(b.origin.x);
+                                let y = f32::from(b.origin.y);
+                                let width = f32::from(b.size.width);
+                                for (i, &val) in spec.iter().enumerate().take(4032) {
+                                    if val > 8 {
+                                        let a = val as u32;
+                                        rect(
+                                            w,
+                                            x + (i / 21) as f32 * width / 192.,
+                                            y + (20 - i % 21) as f32 * 3.,
+                                            width / 192. + 0.2,
+                                            3.,
+                                            ((36 + a / 4) << 24)
+                                                | ((23 + a * 9 / 10) << 16)
+                                                | ((65 + a / 2) << 8)
+                                                | 255,
+                                        );
+                                    }
+                                }
+                                rect(w, x + pos * width, y, 1., 63., 0xffffffff)
+                            },
+                        )
+                        .w_full()
+                        .h(px(63.)),
+                    ),
+            );
+        }
+        charts = charts.child(
+            col()
+                .flex_1()
+                .child(label(
+                    if self.scope.hz > 0. && self.playing {
+                        format!("SCOPE     /     ≈ {:.0} Hz", self.scope.hz)
+                    } else {
+                        "SCOPE     /     — Hz".into()
+                    },
+                    ICE,
+                ))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |b, _, w, _| {
+                            let x = f32::from(b.origin.x);
+                            let y = f32::from(b.origin.y) + 31.;
+                            let width = f32::from(b.size.width);
+                            let line = scope.get();
+                            let n = width as usize;
+                            let mut prev = 0f32;
+                            for j in 0..n {
+                                let u = j as f32 * 239. / width;
+                                let k = (u as usize).min(238);
+                                let sample =
+                                    (line[k] + (line[k + 1] - line[k]) * (u - k as f32)) * 30.;
+                                rect(
+                                    w,
+                                    x + j as f32,
+                                    y + sample.min(prev),
+                                    1.1,
+                                    (sample - prev).abs() + 1.,
+                                    0x78e6d0ff,
+                                );
+                                prev = sample
+                            }
+                        },
+                    )
+                    .w_full()
+                    .h(px(63.)),
+                ),
+        );
+        v = v.child(charts);
+        if !self.visual.cuts.is_empty() {
+            let cuts = &self.visual.cuts;
+            let start = cuts.partition_point(|c| c.0 <= now).saturating_sub(5);
+            v = v.child(
+                row().flex_wrap().child(label("CUTS", DIM)).children(
+                    cuts.iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(7)
+                        .map(|(i, (a, b, name))| {
+                            let at = *a;
+                            self.btn(
+                                name.clone(),
+                                format!("cue{i}"),
+                                (now >= at && now < *b).then_some(LILAC),
+                                cx,
+                                move |s, _, _| {
+                                    if let Some(p) = &s.player {
+                                        p.seek_fraction(at / p.position_secs().1)
+                                    }
+                                },
+                            )
+                        }),
+                ),
+            )
+        }
+        v
+    }
+}
