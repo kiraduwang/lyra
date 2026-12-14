@@ -16,7 +16,7 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- Cera Negra V1 awaits approval. Local exports/cera-negra contains 16 bars of Dopamina and Dies Irae, -9.57 LUFS and -1.25 dBTP. Three shared guitar/choir beats checked in both directions. Local revision CLI uncommitted.
+- Cera Negra V2 awaits review. exports/cera-negra-v2 contains WAV and reports. Dopamina and Dies Irae only. 24 overlapping beats, 3 clashes each direction. -9.50 LUFS and -1.28 dBTP. Local revision CLI uncommitted.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
