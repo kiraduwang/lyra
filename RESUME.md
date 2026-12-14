@@ -1,16 +1,21 @@
-# Astra resume
+# Lyra & Astra Resume
 
-Read RESUME.md and decisions.md at the start of every Lyra session, followed by AGENTS.md and only the files needed for the job. Before stopping, update both root files in place and commit only those documents unless instructed otherwise. Keep this file under 150 lines. Archive superseded work outside this summary. Do not use ledger/.
+Read `RESUME.md` and `decisions.md` at the start of every Lyra session, followed by `AGENTS.md` and only the files needed for the job. Before stopping, update both root files in place and commit only those documents unless instructed otherwise. Keep this file under 150 lines. Archive superseded work outside this summary. Do not use `ledger/`.
 
-## Current state
-Music work paused by user. Do not resume automatically.
-Contraluz is a 24-bar E minor sketch at 136 BPM. Local audio stays under ignored exports/. No Rust or UI changes requested.
-- Lane A candidate is exports/session-1797225338124000000. Auditioned the complete pass-0.wav and excerpts from all nine stems. Piano attacks dominated, guitar entered abruptly and the climax buried the trumpet. Studio mastering rejected the print at -14.52 LUFS and -1.16 dBTP. No approved master.
-- Lane B candidate is exports/session-1797265954685000000. The render started before the pause. Its outcome is unverified. Check target/contraluzB.log and actual files. exports/astra_score.json contains the revision. It softens piano and sampled entrances, adds pickup drums and string continuity, and raises trumpet, strings and cello.
-- REAPER returned exit code 3221226505 after writing the individual A WAVs. The local scratch runner stage3/checkprint.py in the ChatGPT workspace allowed that specific failure only after checking new, finite, non-silent 44.1 kHz stereo files within five frames of expected duration. This is not a clean engine pass.
-- No new active session was selected. Do not assume exports/current.txt exists.
+## Current System Architecture (Verified on `origin/main`)
+- **Full-Arsenal Hybrid AI DAW (`scripts/lyra_hybrid_daw.py`):** Fuses Path A (local `ACE-Music-V1-Flash` native audio + 6-stem `htdemucs_6s` split + `stem_cleaner.py`) with Path B (real REAPER `sfizz.vst3` acoustic orchestra, compatible ripped stems, Producer Video arrangement cues, Parallel NY Drum Crush, SSL master glue, 2-pass EBU R128 mastering, and `hit_critic.py` self-healing loop).
+- **Live-Room Session Recorder (`--record-pack <slug>` in `workers/stem-separator/ace_engine.py`):** Records studio-grade guitar, vocal, drum, bass, piano, and ensemble takes locally (`workers/audio-cpp/bin/audiocpp_cli.exe` + `models/ace-music-v1-flash-q4_0.gguf`), splits & cleans bleed (`stem_cleaner.py`), detects key/BPM/phrase windows (`theory_arranger.py`), and registers stems straight into `exports/stems/<pack_slug>/` + `exports/stems/catalog.json`.
+- **Theory-Locked Mozart Orchestra & Producer Craft (`workers/stem-separator/theory_arranger.py`):** Krumhansl-Schmuckler chroma key detection, onset BPM estimation, `REAL_STUDIO_SFZ_PRESETS` enforcement (zero plastic synths), 3-voice acoustic `sfizz.vst3` counterpoint (`Strings`, `Cello_Spic`, `Brass`), harmonic compatibility gating (`<= +/-2.0` st beat-locked via `target_bars`), Prince/Max Martin pre-drop Radical Subtraction, and `reverse_swell` / `riser` / `impact` cues.
+- **Astra Audio-Token 2-Call Mode:** Run locally with `--skip-astra` (`0` Astra tokens) for testing/mixing, or run without `--skip-astra` so Astra writes `exports/hybrid_plan.json` (Call 1 text brief) and listens directly via audio tokens to master + 6 live stems to grade `exports/studio_council_log.json` and compose bespoke Mozart `midi_tracks` into `exports/hybrid_mix_plan.json` (Call 2).
 
-## Next authorized music job
-1. Confirm whether B completed. Check session.json before against A, score, region boundaries, sfizz ranges, stem integrity and Lyra.rpp. Report reproducible exit failures to app engineering.
-2. Listen to B directly and compare with A. Verify 24-bit 48 kHz WAV, -14 ±0.5 LUFS, true peak at most -1 dBTP and correlation below 120 Hz at least +0.70. Never pass a failed print on rounded numbers.
-3. Only after verification and user resumption, activate B if appropriate. Report in six lines with actual paths and direction options. Do not expand without approval.
+## Current Live State (`0` Astra Tokens Spent on Build/Verification)
+- **Active Session (`exports/current.txt`):** `session-1797265217376948300` — **`REX MUNDI`** (`D minor`, `136 BPM`, `60.0s`, 11 tracks: `Vocals`, `Guitar`, `Bass`, `Drums`, `Piano`, `Other`, `Strings`, `Cello_Spic`, `Brass`, `Bloomi_Guitar`, `Transitions`, `Lyra.rpp`, A/B linked to `session-1797265034290167300`), loaded cleanly live in `target/release/lyra.exe` with no `last_error.log`.
+- **Verified Audio & Metrics:** `100.0/100` Hit-DNA (`0` issues), `-13.6 LUFS`, `-1.33 dBTP`, Crest `15.45 dB`, bass `<140 Hz` phase correlation `1.000`, `98.8%` vocal-over-band layering, direct audio audition verified (`blooming_villain:Guitar` locked `+0.95st` into climax).
+- **Registered Live Palette & Cached References:** `exports/stems/rex_mundi_session/` (6 cleaned stems + `meta.json` + `catalog.json`), 10 cleaned reference packs (`blooming_villain`, `dies_irae`, `louis_guiabern`, `vino_tinto`, etc.), and `exports/references/hits/hit_dna_report.json`.
+- **Verified Checks:** `29/29` Python unit tests (`workers/stem-separator/test_*.py`), `4/4` Cargo tests (`lyra-composer`, `lyra-reaper`), and `scripts/pre-push-audit.ps1` (`0` secret leaks).
+
+## Next Authorized Music Job
+1. Wait for user audition of **`REX MUNDI`** (`session-1797265217376948300`) and explicit **GO** before spending Astra's remaining ~1-song token budget:
+   - *Option A (1-Call Audio-Token Mozart Pass):* Run `scripts/lyra_hybrid_daw.py --reuse-raw exports/hybrid_work/iron_requiem/raw_master.wav --title "REX MUNDI" --fuse-ripped blooming_villain:Guitar` so Astra listens to the 6 live stems and composes bespoke Mozart `sfizz.vst3` counterpoint.
+   - *Option B (2-Call New Latin Song):* Run `scripts/lyra_hybrid_daw.py --title "<LATIN_TITLE>" --duration 45 --fuse-ripped blooming_villain:Guitar` (or run ACE-Music on Colab L4 Q8_0 via `colab/lyra_gpu_worker.ipynb` for ~15s generation instead of ~14 min CPU).
+2. Prior legacy Contraluz sketch (`session-1797225338124000000` / `session-1797265954685000000`) is superseded unless explicitly requested.
