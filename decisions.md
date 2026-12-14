@@ -16,4 +16,5 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- Approved two text and two guitar-only cover takes at strength 0.28, all XL SFT. D minor, 152 BPM, Latin Dies Irae choir only. Intact stereo masters, no Demucs or VSCO. Aim for -9.5 LUFS and at most -1 dBTP. GitHub push remains pending.
+- User capped the run at one take. Do not resume generation without a new request. Choir-only requirement remains unmet.
+
