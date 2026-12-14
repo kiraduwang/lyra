@@ -16,5 +16,5 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- One score-conditioned L4 instrumental with real Mozart choir. No local substitute. Diagnose existing tasks before retry.
+- One score-conditioned L4 instrumental with real Mozart choir. No local substitute. L4 XL cover uses CPU offload, expandable segments and no startup LM.
 
