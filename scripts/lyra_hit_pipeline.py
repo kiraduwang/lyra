@@ -436,6 +436,134 @@ def run_live_hit(require_stem: str | None, fresh_dna: bool = False) -> int:
     return 0
 
 
+def run_full_hit(require_stem: str | None, brief: str = "") -> int:
+    prev_current = None
+    cur_txt = REPO / "exports" / "current.txt"
+    if cur_txt.is_file():
+        prev_current = cur_txt.read_text(encoding="utf-8").strip() or None
+
+    for p in (SCORE_PATH, COUNCIL_LOG_PATH):
+        if p.exists():
+            p.unlink()
+
+    py_exe = find_py_exe()
+    stem_target = require_stem or "dies_irae"
+    dna_loaded = _load_json(HIT_DNA_PATH)
+    council_full = build_council_brief("full", hit_dna=dna_loaded)
+    brief_text = brief.strip() or (
+        f"Epic < 2:00 (48-56 bar) Boss Battle Hit Song anchored by studio-cleaned `{stem_target}` stems "
+        "(choral chanting/vocals + rock/orchestral fusion), punching drums/bass pocket, Radical Subtraction "
+        "Verse-2 tension drop, and an unforgettable Chorus 2 *tochka* climax."
+    )
+
+    # --- TURN 1: COMPOSE FULL < 2:00 BOSS HIT SONG ---
+    prompt_t1 = (
+        f"YOU ARE ASTRA 6.3 + THE LIVING STUDIO COUNCIL — FULL SONG CREATION (`STAGE=FULL`, < 2:00).\n"
+        f"CREATIVE BRIEF: {brief_text}\n\n"
+        f"1. LISTEN directly with your audio tokens to `exports/stems/{stem_target}/cleaned/Vocals.wav` "
+        f"(plus check `exports/stems/{stem_target}/meta.json` for key/BPM/tuning_cents and top windows; also inspect "
+        f"`exports/stems/{stem_target}/cleaned/` instrumental stems and optionally `exports/stems/blooming_villain/cleaned/Guitar.wav`). "
+        "Note any tuning offset (e.g. `dies_irae` `-38 cents` -> compensate via subtle `pitch_semitones` within `+/- 2.0` if needed so it locks cleanly in-key!).\n"
+        f"2. Update `exports/astra_listen_log.json` keeping existing entries and adding `{stem_target}` with >= 2 `mm:ss` observations.\n"
+        "3. Compose a COMPLETE **48–56 bar (`bars` in `48..56`, `sketch_mode: false`, `bars * 240 / bpm < 120.0` seconds)** song in `exports/astra_score.json`:\n"
+        "   - Section Arc: Intro Pocket -> Verse 1 -> Chorus 1 (Main Vocal/Chant Drop + Ride Cymbal) -> "
+        "Verse 2 (Radical Subtraction tension drop) -> Chorus 2 (*Tochka* Climax + 2nd-cycle counter-layer) -> Tight Outro.\n"
+        "   - Keep `<= 4` simultaneous non-drum pitched tracks per bar (Rule-of-3 Anti-Mud), mono bass + bar-4/8 turnaround, humanized drums, and sculpted per-track `fx`.\n"
+        "   - SPEED DISCIPLINE: Do at most 1-2 self-preview renders so Turn 1 finishes fast.\n\n"
+        + council_full
+        + "\n\n"
+        + _shared_daw_rules()
+        + f'\nVerify Stage Full with: `"{py_exe}" workers/stem-separator/music_linter.py exports/astra_score.json --stage full --require-stem {stem_target}`\nReply FULL_DRAFT_READY.'
+    )
+    print(f"=== Turn 1 (full-hit): Astra Composing < 2:00 Boss Song ({stem_target}) ===", flush=True)
+    ok1, q1 = _invoke_with_repair(
+        prompt_t1,
+        stage="full",
+        required_listen_keys=(stem_target,),
+        required_chairs=(),
+        require_hit_dna=False,
+        require_rendered_review=False,
+        require_stem=stem_target,
+    )
+    if q1:
+        SUMMARY_PATH.write_text(json.dumps({"status": "paused_quota", "mode": "full-hit", "turn": 1}, indent=2), encoding="utf-8")
+        return 2
+    if not ok1:
+        return 1
+
+    print("=== Render 1: Rendering p1_full via REAPER + Studio Stem Cleaner + DAW FX ===", flush=True)
+    sc_full1 = json.loads(SCORE_PATH.read_text(encoding="utf-8"))
+    m_f1, rep_f1 = render_score_dir(
+        sc_full1,
+        out_dir=REPO / "exports" / "live_preview" / "p1_full",
+        stage="full",
+        require_stem=stem_target,
+        clean_out=True,
+    )
+    print(f"p1_full rendered: {json.dumps(m_f1)}", flush=True)
+
+    # --- TURN 2: ALL 4 LIVING CHAIRS AUDIT -> FINAL POLISH ---
+    all_chairs = ("pocket_chair", "architect_chair", "hook_chair", "mix_chair")
+    prompt_t2 = (
+        f"PHASE 2 — FULL LIVING STUDIO COUNCIL AUDIT & VETO PASS (`STAGE=FULL`, {stem_target})\n\n"
+        f"Your full < 2:00 song rendered into `exports/live_preview/p1_full/Lyra Master.wav` (plus stem WAVs in `exports/live_preview/p1_full/`).\n"
+        f"Metrics: {json.dumps(m_f1)}\nForensics:\n{rep_f1}\n\n"
+        + council_full
+        + "\n\nREQUIRED FINAL COUNCIL ACTIONS (ANTI-CHEAT & VETO < 8/10 ENFORCED):\n"
+        "1. LISTEN directly with your audio tokens to `exports/live_preview/p1_full/Lyra Master.wav` AND solo track WAVs.\n"
+        "2. Update `exports/astra_listen_log.json` setting `'rendered_master_review'` (`weak_spots`: >= 2 `mm:ss` findings across transitions, vocal tuning/mesh, pocket, or climax lift).\n"
+        "3. Populate ALL 4 Living Chairs (`pocket_chair`, `architect_chair`, `hook_chair`, `mix_chair`) in `exports/studio_council_log.json` with honest `score` (1..10), `heard`, and `action` (including `hook_chair`'s Radical Subtraction move).\n"
+        "4. Fix EVERY flaw in `exports/astra_score.json` (tuning/mesh, transitions, fills, climax contrast, per-track `fx`) until all 4 Chairs reach `>= 8/10` and `music_linter.py` passes cleanly!\n"
+        "5. SPEED DISCIPLINE: Keep self-previews to at most 1-2 renders so we publish quickly.\n"
+        + f'\nVerify Stage Full with: `"{py_exe}" workers/stem-separator/music_linter.py exports/astra_score.json --stage full --require-stem {stem_target}`\nReply FULL_FINAL_READY.'
+    )
+    print("=== Turn 2 (full-hit): All 4 Living Chairs Auditing p1_full & Final Polish ===", flush=True)
+    ok2, q2 = _invoke_with_repair(
+        prompt_t2,
+        stage="full",
+        required_listen_keys=(stem_target,),
+        required_chairs=all_chairs,
+        require_hit_dna=False,
+        require_rendered_review=True,
+        require_stem=stem_target,
+    )
+    if q2:
+        SUMMARY_PATH.write_text(
+            json.dumps({"status": "paused_quota", "mode": "full-hit", "turn": 2, "p1_full": m_f1}, indent=2),
+            encoding="utf-8",
+        )
+        return 2
+    if not ok2:
+        return 1
+
+    print("=== Final Publish: Rendering Full < 2:00 Song & Setting exports/current.txt ===", flush=True)
+    sc_final = json.loads(SCORE_PATH.read_text(encoding="utf-8"))
+    sess_id = f"session-{time.time_ns()}"
+    out_dir = REPO / "exports" / sess_id
+    m_pub, _ = render_score_dir(
+        sc_final,
+        out_dir=out_dir,
+        stage="full",
+        before_id=prev_current,
+        require_stem=stem_target,
+        clean_out=False,
+    )
+    (REPO / "exports" / "current.txt").write_text(sess_id, encoding="utf-8")
+    council_snapshot = _load_json(COUNCIL_LOG_PATH) or {}
+    summary = {
+        "status": "completed",
+        "mode": "full-hit",
+        "winner": sess_id,
+        "before": prev_current,
+        "p1_full": m_f1,
+        "published": m_pub,
+        "council": council_snapshot,
+    }
+    SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"COMPLETED (full-hit). Winner: {sess_id} (A/B before: {prev_current})", flush=True)
+    return 0
+
+
 def run_legacy_mode(mode: str, require_stem: str | None) -> int:
     stage = "hook" if mode == "nucleus" else "full"
     cur_txt = REPO / "exports" / "current.txt"
@@ -489,14 +617,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lyra + Astra 6.3 Living Studio Council Hit Pipeline.")
     parser.add_argument(
         "--mode",
-        choices=("live-hit", "nucleus", "expand"),
+        choices=("live-hit", "full-hit", "nucleus", "expand"),
         default="live-hit",
-        help="live-hit (Living Council step-by-step workflow), nucleus (8-bar hook), or expand (<2:00 full).",
+        help="live-hit (8-bar preview flow), full-hit (<2:00 full Living Council flow), nucleus, or expand.",
     )
     parser.add_argument(
         "--require-stem",
         default=None,
-        help="Optional required stem slug (live-hit defaults to 'blooming_villain').",
+        help="Optional required stem slug (e.g. dies_irae or blooming_villain).",
+    )
+    parser.add_argument(
+        "--brief",
+        default="",
+        help="Creative song brief passed to Astra 6.3 in full-hit mode.",
     )
     parser.add_argument(
         "--fresh-dna",
@@ -509,6 +642,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "live-hit":
             return run_live_hit(require_stem=args.require_stem, fresh_dna=args.fresh_dna)
+        if args.mode == "full-hit":
+            return run_full_hit(require_stem=args.require_stem, brief=args.brief)
         return run_legacy_mode(mode=args.mode, require_stem=args.require_stem)
     except Exception:
         traceback.print_exc()
