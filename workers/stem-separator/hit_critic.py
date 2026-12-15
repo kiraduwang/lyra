@@ -17,7 +17,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-PIPELINE_VERSION = "LYRAV5"
+PIPELINE_VERSION = "LYRAV6"
 SR = 44100
 
 
@@ -520,6 +520,28 @@ def write_run_manifest(root, run_id, report):
     return path
 
 
+def translation_advisories(wav_path):
+    from scipy.signal import butter, sosfiltfilt
+    import soundfile as sf
+    x, sr = sf.read(wav_path, always_2d=True)
+    if len(x) < 32 or sr <= 8000 or not np.isfinite(x).all():
+        return []
+    def energy(lo, hi):
+        band = sosfiltfilt(butter(4, (lo, hi), fs=sr, btype="band", output="sos"), x, axis=0)
+        return np.mean(band ** 2), np.mean(band.mean(axis=1) ** 2)
+    stereo_mid, mono_mid = energy(1000, 4000)
+    deep, _ = energy(25, 90)
+    upper, _ = energy(90, 250)
+    mid_delta = 10 * np.log10((mono_mid + 1e-15) / (stereo_mid + 1e-15))
+    bass_delta = 10 * np.log10((upper + 1e-15) / (deep + 1e-15))
+    notes = []
+    if stereo_mid > 1e-8 and mid_delta < -3:
+        notes.append({"mono_sum_mid_collapse_db": float(mid_delta)})
+    if deep > 1e-8 and bass_delta < -10:
+        notes.append({"upper_bass_translation_db": float(bass_delta)})
+    return notes
+
+
 def enforce_publish_gate(master_wav, target_lufs=-9.5, intro_end_sec=None, climax_start_sec=None,
                          onset_error_ms=None, *, beat_grid_verified=False, automation_verified=False,
                          soul_report=None, advisories=(), reference_audio=None, stem_wavs=None,
@@ -532,6 +554,8 @@ def enforce_publish_gate(master_wav, target_lufs=-9.5, intro_end_sec=None, clima
     complete = dict(onset_measured="onset_error_ms" in result["metrics"],
                     beat_grid_verified=bool(beat_grid_verified), automation_verified=bool(automation_verified))
     notes = list(advisories) + ["unverified_" + k for k, v in complete.items() if not v]
+    if Path(master_wav).is_file():
+        notes.extend(translation_advisories(master_wav))
     if reference_audio:
         from reference_anchor import compute_reference_dna_profile
         ref = compute_reference_dna_profile(reference_audio)

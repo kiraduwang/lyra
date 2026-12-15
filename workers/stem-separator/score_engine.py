@@ -1726,3 +1726,36 @@ def render_score_session(job: dict, folder: Path) -> list[Path]:
     (folder / "score.json").write_text(json.dumps(score, indent=2), encoding="utf-8")
     job["names"] = final_names
     return final_paths
+
+
+def measure_tuning_offset_cents(wav_path):
+    """Estimate equal-temperament offset from strong, interpolated spectral peaks."""
+    audio, sr = sf.read(wav_path, always_2d=True)
+    size = min(sr * 2, len(audio))
+    if size < sr // 2:
+        return None
+    votes, weights = [], []
+    for start in range(0, len(audio) - size + 1, size // 2):
+        frame = audio[start:start + size] * np.hanning(size)[:, None]
+        spec = np.linalg.norm(np.fft.rfft(frame, axis=0), axis=1)
+        peaks, _ = signal.find_peaks(spec, height=max(1e-8, spec.max() * .06))
+        peaks = peaks[(peaks * sr / size >= 100) & (peaks * sr / size <= 1800)]
+        peaks = peaks[np.argsort(spec[peaks])[-5:]]
+        left, mid, right = np.log(np.maximum([spec[peaks - 1], spec[peaks], spec[peaks + 1]], 1e-12))
+        bins = peaks + .5 * (left - right) / np.minimum(left - 2 * mid + right, -1e-12)
+        cents = 1200 * np.log2(bins * sr / size / 440)
+        votes.extend(np.exp(2j * np.pi * cents / 100))
+        weights.extend(spec[peaks] / np.sqrt(bins))
+    if not votes:
+        return None
+    center = np.average(votes, weights=weights)
+    return float(np.angle(center) * 100 / (2 * np.pi)) if abs(center) >= .7 else None
+
+
+def tuning_compensation_cents(source_wav, reference_wav):
+    source = measure_tuning_offset_cents(source_wav)
+    reference = measure_tuning_offset_cents(reference_wav)
+    if source is None or reference is None:
+        raise ValueError("Tuning cannot be verified for these clips")
+    delta = (reference - source + 50) % 100 - 50
+    return 0.0 if abs(delta) <= 3 else delta

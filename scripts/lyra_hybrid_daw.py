@@ -1,4 +1,4 @@
-"""LYRAV5 headless production pipeline with Lyra's Soul, gated mastering and optional Colab generation."""
+"""LYRAV6 headless production pipeline with Lyra's Soul, gated mastering and optional Colab generation."""
 from __future__ import annotations
 
 import argparse
@@ -396,7 +396,7 @@ def _repaint_payload(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
-def _template_project(template: Path, backing: Path, lead: Path, output: Path) -> str:
+def _template_project(template: Path, backing: Path, lead: Path, output: Path, *, lead_cents=0.0) -> str:
     """Clone a two-item, full-length WAV project. Preserve opaque FX chunks."""
     text = template.read_text(encoding="utf-8-sig")
     if not text.startswith("<REAPER_PROJECT ") or template.suffix.lower() != ".rpp":
@@ -406,19 +406,21 @@ def _template_project(template: Path, backing: Path, lead: Path, output: Path) -
     if abs(sf.info(lead).duration - duration) > 0.001:
         raise ValueError("Lead must be aligned and padded to backing length")
     settings = {
-        "RENDER_FILE": f'"{output.resolve()}"', "RENDER_PATTERN": '""',
+        "RENDER_FILE": f'"{output.absolute()}"', "RENDER_PATTERN": '""',
         "RENDER_RANGE": f"0 0 {duration:.10f} 18 0", "RENDER_STEMS": "0",
         "RENDER_ADDTOPROJ": "0", "RENDER_FMT": "0 2 48000",
     }
     lines = text.splitlines()
     stack = []
     items = 0
+    item_rate = None
     for i, line in enumerate(lines):
         s = line.strip()
         if s.startswith("<"):
             stack.append(s.split()[0])
             if stack[-1] == "<ITEM":
                 items += 1
+                item_rate = None
         elif s == ">":
             if not stack:
                 raise ValueError("Unbalanced RPP")
@@ -430,6 +432,8 @@ def _template_project(template: Path, backing: Path, lead: Path, output: Path) -
                 lines[i] = f"{indent}{key} {settings.pop(key)}"
             elif stack and stack[-1] == "<ITEM" and key in {"POSITION", "LENGTH", "SOFFS"}:
                 lines[i] = f"{indent}{key} {duration if key == 'LENGTH' else 0}"
+            elif stack and stack[-1] == "<ITEM" and key == "PLAYRATE":
+                item_rate = i
             elif key == "FILE" and stack and stack[-1] == "<SOURCE":
                 m = re.fullmatch(r'FILE\s+(?:"([^"]+)"|(\S+))(.*)', s)
                 if not m:
@@ -437,7 +441,13 @@ def _template_project(template: Path, backing: Path, lead: Path, output: Path) -
                 name = re.split(r"[/\\]", m[1] or m[2])[-1].lower()
                 if name not in inputs:
                     raise ValueError(f"Unexpected or duplicate template input: {name}")
-                lines[i] = f'{indent}FILE "{inputs.pop(name).resolve()}"{m[3]}'
+                lines[i] = f'{indent}FILE "{inputs.pop(name).absolute()}"{m[3]}'
+                if name == "lead.wav" and lead_cents:
+                    if item_rate is None:
+                        raise ValueError("Lead take needs a PLAYRATE row for tuning compensation")
+                    rate = lines[item_rate].split()
+                    rate[3] = f"{float(rate[3]) + lead_cents / 100:.6f}"
+                    lines[item_rate] = " " * (len(lines[item_rate]) - len(lines[item_rate].lstrip())) + " ".join(rate)
     if inputs or items != 2 or stack:
         raise ValueError("Template requires exactly two items: Backing_Master.wav and Lead.wav")
     lines[1:1] = [f"  {k} {v}" for k, v in settings.items()]
@@ -484,7 +494,13 @@ def _render_master_template(template: Path, backing: Path, lead: Path, master: P
     with tempfile.TemporaryDirectory(dir=master.parent) as tmp:
         wav = Path(tmp) / "print.wav"
         project = Path(tmp) / "Lyra_Master.rpp"
-        project.write_text(_template_project(template, backing, lead, wav), encoding="utf-8")
+        from score_engine import tuning_compensation_cents
+        try:
+            cents = tuning_compensation_cents(lead, backing)
+        except ValueError as exc:
+            print(f"Tuning advisory: {exc}")
+            cents = 0.0
+        project.write_text(_template_project(template, backing, lead, wav, lead_cents=cents), encoding="utf-8")
         profile = os.getenv("LYRA_REAPER_PROFILE")
         cfg = ["-cfgfile", str(Path(profile)/"reaper.ini")] if profile else []
         sp.run([str(find_reaper_exe()), "-newinst", "-nosplash", *cfg, "-renderproject", str(project)],
@@ -531,6 +547,8 @@ def _curate_best_take_with_astra(
     bpm: float,
     key: str,
     skip_astra: bool,
+    reference_audio: Path | None = None,
+    gate_reports=None,
 ) -> Path:
     """Let Astra 6.3 listen to all Colab L4 takes via audio tokens and pick the most musical take."""
     if not take_wavs:
@@ -542,35 +560,25 @@ def _curate_best_take_with_astra(
         )
         return best
 
-    pick_json = EXPORTS / "astra_take_pick.json"
-    if pick_json.exists():
-        pick_json.unlink()
-    takes_list = "\n".join(f"  - {p}" for p in take_wavs)
-    prompt = (
-        f"You are Lyra's Soul (Astra 6.3). Directly LISTEN with your audio tokens to ALL {len(take_wavs)} "
-        f"unconstrained Colab L4 takes for '{title}' ({key}, {bpm:.0f} BPM):\n"
-        f"{takes_list}\n\n"
-        "Judge strictly by human musical realism, orchestral-rock grandeur, dynamic contrast (intro vs climax), "
-        "and rhythmic pocket—NOT loudest RMS.\n"
-        "Write ONLY `exports/astra_take_pick.json` with keys: `winning_take` (exact filename, e.g. `approved_take_2.wav`), "
-        "`reason` (1 sentence), and `needs_repaint` (boolean). STOP immediately."
-    )
-    try:
-        _run_astra_turn(prompt, EXPORTS / "logs" / "hybrid_astra_take_pick.log", timeout_secs=300)
-        if pick_json.is_file():
-            choice = json.loads(pick_json.read_text(encoding="utf-8"))
-            wanted = str(choice.get("winning_take", "")).strip()
-            for p in take_wavs:
-                if p.name == wanted or str(p) == wanted:
-                    print(f"  [Lyra's Soul Take Pick] Astra chose {p.name}: {choice.get('reason', '')}", flush=True)
-                    return p
-    except Exception as exc:
-        print(f"  [Lyra's Soul Take Pick fallback] {exc}", flush=True)
+    from openai import OpenAI
+    import astra_director as director
 
-    return max(
-        take_wavs,
-        key=lambda p: float(np.sqrt(np.mean(hit_critic._read_audio_44k(p) ** 2) + 1e-12)),
-    )
+    if reference_audio is None:
+        raise ValueError("Provide --reference-audio for Astra take comparison")
+    client = OpenAI()
+    bar_map = {"bpm": bpm, "key": key, "bars": round(sf.info(take_wavs[0]).duration * bpm / 240)}
+    prefix = director.build_cached_prefix(
+        "Rate hook, acoustic realism, groove, and formal arc from 0 to 100.", bar_map, reference_audio)
+    scores = {}
+    for candidate in take_wavs:
+        report = gate_reports[candidate] if gate_reports is not None else hit_critic.enforce_publish_gate(candidate)
+        if report["passed"]:
+            packet = director.build_listening_packet(prefix, candidate, {}, report["musical_advisories"],
+                                                     _slugify(title) + "-" + work_dir.name)
+            scores[candidate] = director.listen(client, packet)["score"]
+    if not scores:
+        raise RejectedMaster("No take passed the director input gate")
+    return max(scores, key=scores.get)
 
 
 def _run_master_intact_pipeline(
@@ -1051,16 +1059,18 @@ def record_run(audio, report, plan):
     if chain not in ("native", "reaper"):
         raise ValueError("invalid master chain")
     audio = Path(audio)
+    if not audio.is_file():
+        raise FileNotFoundError(audio)
     folder = EXPORTS/"runs"/run_id
     folder.mkdir(parents=True)
     snapshot = folder/"candidate.wav"
-    if audio.is_file():
-        shutil.copyfile(audio, snapshot)
+    shutil.copyfile(audio, snapshot)
     manifest = hit_critic.write_run_manifest(EXPORTS, run_id, dict(report, master_chain=chain,
-        seed=plan.get("seed"), audio_path=str(snapshot)))
+        seed=plan.get("seed"), knob_arm=plan.get("knob_arm"), audio_path=str(snapshot)))
     append_entry(EXPORTS/"taste_ledger.jsonl", run_id=run_id, manifest_path=manifest,
         verdict=report["verdict"], rights_cleared=False, audio_path=snapshot,
         lora_path=plan.get("lora_path"), seed=plan.get("seed"), master_chain=chain, metrics=report["metrics"])
+    return manifest
 
 
 def _publish_session(
@@ -1085,9 +1095,10 @@ def _publish_session(
         m["intro_end_sec"], m["climax_start_sec"], m.get("onset_error_ms"),
         beat_grid_verified=prior["measurement_completeness"]["beat_grid_verified"],
         reference_audio=plan.get("reference_audio"), stem_wavs=best_stems)
-    record_run(best_dir/"Lyra Master.wav", final, plan)
+    manifest = record_run(best_dir/"Lyra Master.wav", final, plan)
     if final["verdict"] != "PASS":
         raise RejectedMaster(final["failures"])
+    print(f"PUBLISHED_MANIFEST={manifest}")
     sess_id = f"session-{time.time_ns()}"
     out_dir = EXPORTS / sess_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1236,6 +1247,9 @@ def _finish_intact(takes, args, plan, work_dir, title, bpm, key):
             master_target_lufs=args.master_target_lufs,
             reaper_master_template=args.reaper_master_template,
         )
+        if Path(result[0]).is_file():
+            manifest = record_run(result[0], result[2]["audio_gate"], plan)
+            print(f"TAKE_MANIFEST_{index}={manifest}")
         if not result[2]["audio_gate"]["passed"]:
             continue
         # Distinct filenames make a filename-only listening decision unambiguous.
@@ -1246,6 +1260,8 @@ def _finish_intact(takes, args, plan, work_dir, title, bpm, key):
         raise RejectedMaster("No take passed the external audio gates")
     winner = _curate_best_take_with_astra(
         list(accepted), work_dir, title=title, bpm=bpm, key=key, skip_astra=args.skip_astra,
+        reference_audio=args.reference_audio,
+        gate_reports={wav: result[2]["audio_gate"] for wav, (_, _, result) in accepted.items()},
     )
     raw, theory, (master, stems, report, meta) = accepted[winner]
     detected_key = str(theory.get("key") or key)
@@ -1268,7 +1284,7 @@ def _finish_intact(takes, args, plan, work_dir, title, bpm, key):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="LYRAV5 headless production pipeline")
+    parser = argparse.ArgumentParser(description="LYRAV6 headless production pipeline")
     parser.add_argument("--version", action="version", version=hit_critic.PIPELINE_VERSION)
     parser.add_argument(
         "--brief",
@@ -1280,7 +1296,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duration", type=float, default=45.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--threads", type=int, default=10)
-    parser.add_argument("--auto-loops", type=int, default=3)
+    parser.add_argument("--auto-loops", type=int, choices=[1, 2], default=2)
     parser.add_argument("--target-score", type=float, default=90.0)
     parser.add_argument("--max-takes", type=int, default=2)
     parser.add_argument("--overdub-stem", default=None)
@@ -1386,7 +1402,42 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lora-path")
     parser.add_argument("--lora-scale", type=float, default=0.75)
     parser.add_argument("--lora-trigger")
+    parser.add_argument("--director-plan", type=Path, help="Approved local REAPER revision plan")
+    parser.add_argument("--complete-stem", type=Path)
+    parser.add_argument("--lego-context", type=Path)
+    parser.add_argument("--lego-target")
+    parser.add_argument("--lego-bars")
+    parser.add_argument("--reuse-codes", type=Path)
+    parser.add_argument("--scout-n", type=int, choices=[16], help="Write a Scout-16 Colab plan")
+    parser.add_argument("--refine-top", type=int, choices=[3], default=3)
+    parser.add_argument("--auto-arm", action="store_true")
+    parser.add_argument("--genre-lane", default="gothic-corrido-symphonic")
+    if argv is None:
+        import sys
+        argv = sys.argv[1:]
+    if argv and argv[0] == "select":
+        from lyra_v6_tools import selection_cli
+        return selection_cli(argv[1:])
     args = parser.parse_args(argv)
+    if args.director_plan:
+        from lyra_v6_tools import run_director_plan
+        with colab_ace_client.remote_gpu_permission(allow_remote_gpu=False):
+            run_director_plan(args.director_plan)
+        return 0
+    if args.auto_arm:
+        import random
+        from knob_bandit import choose_arm
+        ledger = EXPORTS / "taste_ledger.jsonl"
+        history = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()
+                   if line.strip()] if ledger.exists() else []
+        args.knob_arm = choose_arm(history, args.genre_lane, random.Random(args.seed))
+        direction = {"balanced": "balanced section contrast",
+                     "grip": "firm syncopated bass and rhythmic accents",
+                     "arc": "understated intro and a single orchestral climax",
+                     "space": "clear counterpoint and space between phrases"}
+        args.brief = f"{args.brief}. {direction[args.knob_arm]}"
+        print(f"KNOB_ARM={args.knob_arm}")
+    audio_codes = args.reuse_codes.read_text(encoding="utf-8").strip() if args.reuse_codes else None
     if not args.master_chain:
         args.master_chain = "reaper" if args.reaper_master_template else "native"
     if (args.master_chain == "reaper") != bool(args.reaper_master_template):
@@ -1399,6 +1450,42 @@ def main(argv: list[str] | None = None) -> int:
                 api_token=colab_ace_client.get_ace_token())
     if not math.isfinite(args.master_target_lufs) or not -70 <= args.master_target_lufs <= -5:
         parser.error("LUFS target must be between -70 and -5")
+    if args.scout_n:
+        if args.complete_stem or args.lego_context or args.repaint_src or args.reuse_raw:
+            parser.error("Scout requires a fresh text-to-music brief")
+        path = EXPORTS / "runs" / str(time.time_ns()) / "scout.json"
+        path.parent.mkdir(parents=True, exist_ok=False)
+        payload = colab_ace_client.build_task_payload("text2music", args.brief, duration=args.duration,
+            bpm=args.bpm, keyscale=args.key, seed=args.seed, model_name=args.ace_model,
+            audio_codes=audio_codes, batch_size=8)
+        plan = dict(title=args.title, genre_lane=args.genre_lane, knob_arm=getattr(args, "knob_arm", "balanced"),
+                    scout_n=args.scout_n, refine_top=args.refine_top, payload=payload,
+                    lora_path=args.lora_path, lora_scale=args.lora_scale)
+        path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        print(f"SCOUT_PLAN={path}")
+        return 0
+    if args.complete_stem or args.lego_context or args.lego_target or args.lego_bars:
+        if sum(bool(p) for p in (args.complete_stem, args.lego_context)) != 1 or args.repaint_src or args.reuse_raw:
+            parser.error("Choose one standalone complete or lego task")
+        if args.lego_context and not (args.lego_target and args.lego_bars):
+            parser.error("Lego requires --lego-target and --lego-bars")
+        src = args.complete_stem or args.lego_context
+        span = TimeRange.parse(args.lego_bars, args.bpm) if args.lego_context else None
+        if span and span.section_end_sec > sf.info(src).duration + .001:
+            parser.error("Lego bars exceed the input")
+        payload = colab_ace_client.build_task_payload("lego" if span else "complete", args.brief,
+            src_audio=src, model_name=args.ace_model, seed=args.seed, bpm=args.bpm,
+            duration=sf.info(src).duration, lego_track=args.lego_target, audio_codes=audio_codes,
+            repainting_start=span.start_sec if span else 0,
+            repainting_end=span.section_end_sec if span else -1)
+        activate()
+        dest = EXPORTS / "runs" / str(time.time_ns()) / "candidate.wav"
+        colab_ace_client.run_ace_task_async(out_wav=dest, payload=payload, base_url=args.ace_url,
+                                           timeout_secs=args.ace_timeout)
+        report = hit_critic.enforce_publish_gate(dest, target_lufs=args.master_target_lufs)
+        record_run(dest, report, vars(args))
+        print(f"STEM_CANDIDATE={dest}")
+        return 0
     if args.repaint_src is not None or args.repaint_bars is not None:
         if not args.repaint_src or not args.repaint_bars or args.reaper_master_template or args.reuse_raw:
             parser.error("Repaint requires both --repaint-src and --repaint-bars as a standalone task")
@@ -1498,6 +1585,7 @@ def main(argv: list[str] | None = None) -> int:
         activate()
         plan["caption"] = colab_ace_client.prepend_trigger(plan["caption"], args.lora_trigger)
     plan.update(master_chain=args.master_chain, lora_path=args.lora_path,
+                knob_arm=getattr(args, "knob_arm", "balanced"),
                 reference_audio=str(args.reference_audio) if args.reference_audio else None)
     bpm = float(plan.get("bpm", args.bpm))
     dur = float(plan.get("duration_secs", args.duration))
@@ -1544,6 +1632,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=base_seed + take_i * 19,
                 reference_audio=args.reference_audio,
                 model_name=args.ace_model,
+                audio_codes=audio_codes,
             )
             colab_ace_client.run_ace_task_async(
                 out_wav=t_wav, payload=payload, base_url=args.ace_url, timeout_secs=args.ace_timeout

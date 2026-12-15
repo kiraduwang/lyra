@@ -54,3 +54,9 @@ desktop.ini
 exports/lora_dataset/
 exports/taste_ledger.jsonl
 exports/runs/
+
+/exports/sample_vault/
+/exports/taste_ledger.jsonl
+/exports/pending_centroid_updates.json
+/exports/.selection.lock/
+*.npz

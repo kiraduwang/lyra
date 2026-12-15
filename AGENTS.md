@@ -1,6 +1,6 @@
-# LYRAV5 agent rules
+# LYRAV6 agent rules
 
-LYRAV5 is the primary headless pipeline on main. Read RESUME.md, memory/RESUME.md, decisions.md and AGENTS.md first. Preserve Cera Negra V3 originals. Keep Lyra's Soul 3.0.0 and local DSP. Use the splitter venv directly and existing scripts. No bare Python, inline PowerShell Python or dependency sync. Keep lyra-ui frozen and do not rebuild lyra.exe. Astra Studio is retired. Require approval for downloads, installations, remote listening, Colab L4/A100 jobs and LoRA training. No paid Cloud Run.
+LYRAV6 is the primary headless pipeline on main. Read RESUME.md, memory/RESUME.md, decisions.md and AGENTS.md first. Preserve Cera Negra V3 originals. Keep Lyra's Soul 3.0.0 and local DSP. Use the splitter venv directly and existing scripts. No bare Python, inline PowerShell Python or dependency sync. Keep lyra-ui frozen and do not rebuild lyra.exe. Astra Studio is retired. Require approval for downloads, installations, remote listening, Colab L4/A100 jobs and LoRA training. No paid Cloud Run.
 
 Use native mastering until REAPER meets the true-peak gate. Require enforce_publish_gate, write-once run records, one GPU job per approved invocation and explicit rights clearance for dataset winners. Keep generated media, ledgers and credentials local.
 
@@ -14,7 +14,7 @@ Read and follow these rules on every session (Antigravity, Gemini, Codex/Astra, 
 ## 2. Lyra Architecture & UX Rules
 - **Clean Dark GPUI Only:** No Liquid Glass. Zero dead, fake, or unwired buttons—every visible control must perform real work.
 - **Low Footprint:** Keep idle RAM low, idle CPU near 0% (pause animations when paused/minimized), lock-free zero-allocation audio callbacks, and `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so no console window pops up.
-- Desktop release procedures are suspended for LYRAV5.
+- Desktop release procedures remain suspended.
 - **Google AI Pro Colab Budget:** If using Colab L4 GPU (`200 CU/mo`, `$0` overage), enforce a hard 50% safety cap (`100 CU/mo`). Do not spin up paid Cloud Run billing.
 
 ## 3. Strict Division of Duties & Permanent Composer Brain Law (`crates/lyra-composer/src/producer.md`)
@@ -47,3 +47,7 @@ Read and follow these rules on every session (Antigravity, Gemini, Codex/Astra, 
 ### Controlled comparison requirements
 - Before generation demand zero strong-beat clashes with real coverage, contrary motion >=35%, velocity SD >=4 per pitched track. Validate again against each measured backing. Require >=2.5 dB intro-to-climax stereo RMS lift and wider Side/Mid at the peak.
 - XL-SFT or XL-Turbo plus 4B LM for reference generation. Base only for lego/extract. Compare 3-4 Louis reference takes and 1-2 guitar-only covers at 0.28. Never silently ignore reference inputs or downgrade models. Keep drum crush off by default. Stage active lead between -1 and 0 dB relative to the bed. Use +1.2 dB Side air above 7 kHz at mastering.
+
+## Finalizing a v6 take
+
+When the user selects or finalizes a winner, run `lyra_hybrid_daw.py select` with its run manifest, the rejected manifests and the measured genre lane and knob arm. The command invokes `auto_record_selection`. Pass `--rights-cleared` only when the user has confirmed it. Keep the ledger, centroid updates, and golden bars local. Do not hand-edit the ledger.

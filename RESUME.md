@@ -1,9 +1,18 @@
-# LYRAV5 headless pipeline
+# LYRAV6 headless pipeline
+
+## Lyra v6 headless workflow
+- Use the v6 CLI with Soul v3 and the existing splitter venv. Leave the desktop and Cera Negra V3 originals intact.
+- Astra audio review is stateless and uses GPT-6.3 Astra at medium with a strict preflight input cap below 250,000 tokens. Director plans evaluate up to two prepared REAPER variants under a remote GPU lock.
+- Finalize an explicit winner with the hybrid CLI `select` command. It records winner and rejected audio by SHA-256 and queues rights-cleared centroid updates. Golden bars use half-open ranges.
+- Scout-16 writes a Colab plan. Evaluators and PEFT run in Colab only after approval. Bootstrap the lane with rights-cleared positive and negative examples first. Final stereo outputs still require PEP before audition.
+- See `docs/lyra_v6.md` for syntax, evaluator sources, and live checks still pending. The active LEVITICO LoRA training session was left alone.
+- Offline verification passed 80 pytest tests, 16 Rust tests with one live test ignored, and gitleaks reported zero findings.
+
 
 ## LEVITICO | Phase A
 - Local prep completed. Preserve Cera Negra V3 as the baseline. Next brief is LEVITICO, instrumental gothic corrido-symphonic with Latin choir, using Dopamina and Mozart's Dies Irae as references. Await genre confirmation, trained checkpoint directory and explicit GO before Phase B.
 - Local ceranegra_v1 dataset contains 45 verified 48 kHz stereo PCM24 clips from eight Opus sources, 1515.834 s. Decoded with 4 dB attenuation and split at 35 s. Default instrumental labels and fallback tempo/key estimates require review. No upload, training, or remote calls performed.
-- Main REAPER impulse passed at 0 ms and 0.1344 peak residual. Matched wet print still fails true peak. Notebook cell 5 writes an evaluation plan only. Confirm INT8 is off and run an actual four-seed blind comparison before selecting an adapter.
+- Main REAPER impulse passed at 0 ms and 0.1344 peak residual. Matched wet print still fails true peak. The revised training notebook performs a four-seed blind comparison. Verify the actual adapter archive and renders before selecting an adapter.
 
 ## LYRAV5 headless production
 - Use LYRAV5 on main with Lyra's Soul 3.0.0. The preferred baseline is `exports/cera-negra-v3/Cera Negra V3 - LYRAV5 Native.wav`. Kevin prefers this print overall and flagged guitar quality and abrupt later transitions. No song edits requested.

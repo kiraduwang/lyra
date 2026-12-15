@@ -15,7 +15,36 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from lora_client import load_lora, get_lora_status, prepend_trigger
+from contextlib import contextmanager
+from contextvars import ContextVar
+from lora_client import load_lora as _load_lora, get_lora_status as _get_lora_status, prepend_trigger
+
+_remote_gpu_allowed = ContextVar("remote_gpu_allowed", default=True)
+
+
+@contextmanager
+def remote_gpu_permission(*, allow_remote_gpu):
+    token = _remote_gpu_allowed.set(_remote_gpu_allowed.get() and allow_remote_gpu)
+    try:
+        yield
+    finally:
+        _remote_gpu_allowed.reset(token)
+
+
+def require_remote_gpu():
+    if not _remote_gpu_allowed.get():
+        raise PermissionError("Remote GPU is locked during local revision")
+
+
+def load_lora(*args, **kwargs):
+    require_remote_gpu()
+    return _load_lora(*args, **kwargs)
+
+
+def get_lora_status(*args, **kwargs):
+    require_remote_gpu()
+    return _get_lora_status(*args, **kwargs)
+
 import json
 import os
 import urllib.error
@@ -42,6 +71,7 @@ LEGO_TRACKS: frozenset[str] = frozenset(
 
 
 def get_ace_url(base_url: str | None = None) -> str:
+    require_remote_gpu()
     url = (base_url or os.environ.get("LYRA_ACE_URL") or "").strip().rstrip("/")
     if not url:
         raise ValueError(
@@ -77,6 +107,7 @@ def _http_json(
     timeout_secs: int = 300,
     headers: dict[str, str] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
+    require_remote_gpu()
     req_headers = {"Accept": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -143,10 +174,12 @@ def build_task_payload(
     repainting_end: float = -1.0,
     lego_track: str | None = None,
     instruction: str | None = None,
+    audio_codes: str | None = None,
+    batch_size: int = 1,
 ) -> dict[str, Any]:
     """Build a normalized ACE-Step 1.5 generation payload for any supported task_type."""
     task = task_type.strip().lower()
-    if task not in ("text2music", "cover", "repaint", "lego", "extract"):
+    if task not in ("text2music", "cover", "repaint", "lego", "extract", "complete"):
         raise ValueError(f"Unsupported ACE-Step 1.5 task_type: {task_type!r}")
 
     payload: dict[str, Any] = {
@@ -155,6 +188,14 @@ def build_task_payload(
         "lyrics": lyrics,
         "seed": int(seed),
     }
+    if type(batch_size) is not int or not 1 <= batch_size <= 8:
+        raise ValueError("ACE batch size must be 1–8")
+    if batch_size != 1:
+        payload["batch_size"] = batch_size
+    if audio_codes is not None:
+        if not audio_codes.strip() or len(audio_codes) > 1_000_000:
+            raise ValueError("Invalid ACE audio codes")
+        payload.update(audio_code_string=audio_codes, thinking=False)
     if bpm is not None:
         payload["bpm"] = round(float(bpm), 2)
     if keyscale:
@@ -167,7 +208,7 @@ def build_task_payload(
         payload["reference_audio_b64"] = _encode_audio_b64(reference_audio)
         payload["reference_audio_name"] = Path(reference_audio).name
 
-    if task in ("cover", "repaint", "lego", "extract"):
+    if task in ("cover", "repaint", "lego", "extract", "complete"):
         if src_audio is None:
             raise ValueError(f"task_type={task!r} requires src_audio (your chopped stem skeleton).")
         payload["src_audio_b64"] = _encode_audio_b64(src_audio)
@@ -179,7 +220,11 @@ def build_task_payload(
         payload["repainting_start"] = float(repainting_start)
         payload["repainting_end"] = float(repainting_end)
         payload["chunk_mask_mode"] = "explicit"
+    elif task == "complete":
+        payload["instruction"] = instruction or "Complete the input track with accompaniment:"
+        payload["thinking"] = False
     elif task == "lego":
+        payload["thinking"] = False
         if lego_track:
             tr = lego_track.strip().lower()
             if tr not in LEGO_TRACKS:

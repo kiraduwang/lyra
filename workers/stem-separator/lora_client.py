@@ -26,6 +26,8 @@ def prepend_trigger(caption: str, trigger: Optional[str]) -> str:
 
 
 def _auth_headers(api_token: Optional[str]) -> Dict[str, str]:
+    from colab_ace_client import require_remote_gpu
+    require_remote_gpu()
     headers = {"Content-Type": "application/json"}
     token = (api_token or os.environ.get("LYRA_COLAB_TOKEN") or "").strip()
     if token:

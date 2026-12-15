@@ -26,10 +26,12 @@ def print_master(output, bar, alignment=None, arcs=None, reports=()):
             not any("pre_drop" in w for w in r["warnings"]) for r in reports),
         advisories=[{"proxy_clashes": r["metrics"]["strong_beat_clashes"]} for r in reports],
         stem_wavs={k: output/(k+".wav") for k in (arcs or {}) if (output/(k+".wav")).exists()})
-    hit_critic.write_run_manifest(output.parents[1], output.name, gate)
+    if gate["passed"]:
+        master = master.rename(output/"Master.wav")
+    manifest = hit_critic.write_run_manifest(output.parents[1], output.name, dict(gate, audio_path=str(master)))
     if not gate["passed"]:
         raise RuntimeError(gate["failures"])
-    master = master.rename(output/"Master.wav")
+    print(f"PUBLISHED_MANIFEST={manifest}")
     from taste_ledger import append_entry
     append_entry(Path(__file__).resolve().parents[1]/"exports/taste_ledger.jsonl",
                  run_id=output.name, manifest_path=output/"manifest.json", verdict=gate["verdict"],
@@ -335,11 +337,16 @@ def arrange_phrases(folder,plan):
     print_master(output, bar, arcs=plan.get("arcs"), reports=reports)
 
 
-def run(path):
+def run(path, *, director_plan=False):
+    if director_plan:
+        from lyra_v6_tools import run_director_plan
+        from colab_ace_client import remote_gpu_permission
+        with remote_gpu_permission(allow_remote_gpu=False):
+            return run_director_plan(path)
     path = Path(path)
     plan = json.loads(path.read_text(encoding="utf-8-sig"))
     path = path.resolve()
-    folder = path.parent / "runs" / uuid.uuid4().hex
+    folder = Path(__file__).resolve().parents[1] / "exports" / "runs" / uuid.uuid4().hex
     folder.mkdir(parents=True)
     if 'clips' in plan:
         for role in plan['sources']:
