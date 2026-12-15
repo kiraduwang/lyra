@@ -7,6 +7,8 @@ targeted DAW v2 mix/EQ/sidechain/automation/transition upgrades on each loop.
 from __future__ import annotations
 
 import copy
+import json
+import subprocess
 import math
 from pathlib import Path
 from typing import Any
@@ -59,6 +61,67 @@ def _stereo_corr_below(audio: np.ndarray, cutoff_hz: float = 140.0) -> float:
         return 1.0
     corr = float(np.corrcoef(lo[:, 0], lo[:, 1])[0, 1])
     return 1.0 if not math.isfinite(corr) else corr
+
+
+def run_audio_regression_gate(
+    master_wav: Path, target_lufs: float = -9.5,
+    intro_end_sec: float | None = None, climax_start_sec: float | None = None,
+    onset_error_ms: float | None = None,
+) -> dict[str, Any]:
+    """Measure the delivered stereo file. Default to the first and last quarters."""
+    failures = []
+    metrics = {}
+    try:
+        x, sr = sf.read(master_wav, always_2d=True, dtype="float64")
+        if x.shape[1] != 2 or not np.isfinite(x).all() or len(x) < 64:
+            raise ValueError("expected finite stereo audio")
+        a = len(x) // 4 if intro_end_sec is None else round(intro_end_sec * sr)
+        b = 3 * len(x) // 4 if climax_start_sec is None else round(climax_start_sec * sr)
+        if not 0 < a <= b < len(x) or not math.isfinite(target_lufs):
+            raise ValueError("invalid section bounds or loudness target")
+
+        def section(z):
+            mid, side = (z[:, 0] + z[:, 1]) / 2, (z[:, 0] - z[:, 1]) / 2
+            if np.std(mid) < 1e-10:
+                raise ValueError("silent or undefined Mid in section")
+            return _db(float(np.sqrt(np.mean(z*z)))), float(np.std(side) / np.std(mid))
+
+        intro, w0 = section(x[:a])
+        peak, w1 = section(x[b:])
+        low = signal.sosfiltfilt(signal.butter(4, 140, fs=sr, output="sos"), x, axis=0)
+        if np.min(np.std(low, axis=0)) < 1e-10:
+            raise ValueError("undefined low-band correlation")
+        corr = float(np.corrcoef(low.T)[0, 1])
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", str(master_wav),
+             "-af", "loudnorm=I=-14:TP=-1:print_format=json", "-f", "null", "-"],
+            check=True, capture_output=True, text=True, timeout=180,
+        )
+        info = json.loads(result.stderr[result.stderr.rindex("{"):result.stderr.rindex("}") + 1])
+        lufs, tp = float(info["input_i"]), float(info["input_tp"])
+        if not all(map(math.isfinite, (corr, lufs, tp, intro, peak, w0, w1))):
+            raise ValueError("non-finite meter reading")
+        metrics.update(cor_lo=corr, lufs=lufs, tp_dbtp=tp, lift_db=peak-intro,
+                       intro_side_mid=w0, climax_side_mid=w1, intro_end_sec=a/sr,
+                       climax_start_sec=b/sr, target_lufs=target_lufs)
+        if corr < 0.98:
+            failures.append("cor_lo")
+        if abs(lufs - target_lufs) > 0.5:
+            failures.append("lufs")
+        if tp > -1.0:
+            failures.append("true_peak")
+        if peak - intro < 2.5:
+            failures.append("lift_db")
+        if w1 <= w0:
+            failures.append("side_mid")
+        if onset_error_ms is not None:
+            if not math.isfinite(onset_error_ms) or abs(onset_error_ms) >= 20.0:
+                failures.append("onset_error_ms")
+            if math.isfinite(onset_error_ms):
+                metrics["onset_error_ms"] = float(onset_error_ms)
+    except (ValueError, RuntimeError, OSError, KeyError, OverflowError, subprocess.SubprocessError) as exc:
+        failures.append(f"measurement: {exc}")
+    return {"passed": not failures, "failures": failures, "metrics": metrics}
 
 
 def evaluate_hybrid_mix(
@@ -408,3 +471,36 @@ def propose_mix_upgrades(
         fixes.append("Micro-polish: widened Guitar stereo spread (+0.06)")
 
     return nxt, fixes
+
+
+def _offline_benchmark() -> int:
+    """Compare an existing master with one fresh print from its premaster."""
+    import argparse
+    import tempfile
+    from score_engine import apply_impact_master_bus
+
+    parser = argparse.ArgumentParser(description=_offline_benchmark.__doc__)
+    parser.add_argument("premaster", type=Path)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("--output", type=Path, help="Save a passing WAV only, never overwrite")
+    parser.add_argument("--intro-end-sec", type=float)
+    parser.add_argument("--climax-start-sec", type=float)
+    parser.add_argument("--target-lufs", type=float, default=-9.5)
+    args = parser.parse_args()
+    options = dict(target_lufs=args.target_lufs, intro_end_sec=args.intro_end_sec,
+                   climax_start_sec=args.climax_start_sec)
+    before = run_audio_regression_gate(args.baseline, **options)
+    with tempfile.TemporaryDirectory() as folder:
+        output = Path(folder) / "benchmark.wav"
+        apply_impact_master_bus(args.premaster, output, target_lufs=args.target_lufs)
+        after = run_audio_regression_gate(output, **options)
+        if args.output and after["passed"]:
+            import shutil
+            with output.open("rb") as src, args.output.open("xb") as dest:
+                shutil.copyfileobj(src, dest)
+    print(json.dumps({"before": before, "after": after}, indent=2, allow_nan=False))
+    return 0 if after["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_offline_benchmark())

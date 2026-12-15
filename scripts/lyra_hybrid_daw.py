@@ -23,6 +23,7 @@ import shutil
 import subprocess as sp
 import sys
 import time
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,7 @@ from score_engine import (  # noqa: E402
     _render_reaper_stems,
     _render_transitions,
     apply_impact_master_bus,
+    find_reaper_exe,
     overdub_lead_on_intact_master,
 )
 
@@ -389,6 +391,103 @@ def _detect_downbeat_snap_secs(wav_path: Path, fallback_bpm: float, target_bar: 
     return round(nominal_sec, 4)
 
 
+def _repaint_payload(args: argparse.Namespace) -> dict[str, Any]:
+    """One-based inclusive bars in 4/4. The API uses an exclusive end time."""
+    match = re.fullmatch(r"([1-9]\d*)-([1-9]\d*)", args.repaint_bars)
+    if not match or not math.isfinite(args.bpm) or args.bpm <= 0:
+        raise ValueError("Expected positive BPM and bars such as 5-8")
+    first, last = map(int, match.groups())
+    src = args.repaint_src
+    info = sf.info(src)
+    bar = 240.0 / args.bpm
+    if info.format not in {"WAV", "WAVEX", "RF64"} or first > last or last * bar > info.duration + 1/info.samplerate:
+        raise ValueError("Repaint interval must fit inside the source WAV")
+    return colab_ace_client.build_task_payload(
+        "repaint", caption=args.brief, src_audio=src, bpm=args.bpm, seed=args.seed,
+        duration=info.duration, model_name=args.ace_model,
+        repainting_start=(first - 1) * bar, repainting_end=min(last * bar, info.duration),
+    )
+
+
+def _template_project(template: Path, backing: Path, lead: Path, output: Path) -> str:
+    """Clone a two-item, full-length WAV project. Preserve opaque FX chunks."""
+    text = template.read_text(encoding="utf-8-sig")
+    if not text.startswith("<REAPER_PROJECT ") or template.suffix.lower() != ".rpp":
+        raise ValueError("Expected a saved REAPER project")
+    inputs = {"backing_master.wav": backing, "lead.wav": lead}
+    duration = sf.info(backing).duration
+    if abs(sf.info(lead).duration - duration) > 0.001:
+        raise ValueError("Lead must be aligned and padded to backing length")
+    settings = {
+        "RENDER_FILE": f'"{output.resolve()}"', "RENDER_PATTERN": '""',
+        "RENDER_RANGE": f"0 0 {duration:.10f} 18 0", "RENDER_STEMS": "0",
+        "RENDER_ADDTOPROJ": "0", "RENDER_FMT": "0 2 48000",
+    }
+    lines = text.splitlines()
+    stack = []
+    items = 0
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("<"):
+            stack.append(s.split()[0])
+            if stack[-1] == "<ITEM":
+                items += 1
+        elif s == ">":
+            if not stack:
+                raise ValueError("Unbalanced RPP")
+            stack.pop()
+        elif s:
+            key = s.split()[0]
+            indent = line[:len(line)-len(line.lstrip())]
+            if len(stack) == 1 and key in settings:
+                lines[i] = f"{indent}{key} {settings.pop(key)}"
+            elif stack and stack[-1] == "<ITEM" and key in {"POSITION", "LENGTH", "SOFFS"}:
+                lines[i] = f"{indent}{key} {duration if key == 'LENGTH' else 0}"
+            elif key == "FILE" and stack and stack[-1] == "<SOURCE":
+                m = re.fullmatch(r'FILE\s+(?:"([^"]+)"|(\S+))(.*)', s)
+                if not m:
+                    raise ValueError("Unsupported template media line")
+                name = re.split(r"[/\\]", m[1] or m[2])[-1].lower()
+                if name not in inputs:
+                    raise ValueError(f"Unexpected or duplicate template input: {name}")
+                lines[i] = f'{indent}FILE "{inputs.pop(name).resolve()}"{m[3]}'
+    if inputs or items != 2 or stack:
+        raise ValueError("Template requires exactly two items: Backing_Master.wav and Lead.wav")
+    lines[1:1] = [f"  {k} {v}" for k, v in settings.items()]
+    return "\n".join(lines) + "\n"
+
+
+def _render_master_template(template: Path, backing: Path, lead: Path, master: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=master.parent) as tmp:
+        wav = Path(tmp) / "print.wav"
+        project = Path(tmp) / "Lyra_Master.rpp"
+        project.write_text(_template_project(template, backing, lead, wav), encoding="utf-8")
+        sp.run([str(find_reaper_exe()), "-newinst", "-nosplash", "-renderproject", str(project)],
+               check=True, timeout=600)
+        info = sf.info(wav)
+        if info.channels != 2 or info.duration < sf.info(backing).duration - 0.01:
+            raise RuntimeError("Incomplete REAPER template print")
+        wav.replace(master)
+
+
+class RejectedMaster(RuntimeError):
+    """A measured print failed the mandatory gate."""
+
+
+def _gate(master: Path, target: float, theory: dict, bpm: float, climax=None) -> dict:
+    bar = 240.0 / bpm
+    report = hit_critic.run_audio_regression_gate(
+        master, target_lufs=target,
+        intro_end_sec=theory["intro_end_bar"] * bar if "intro_end_bar" in theory else None,
+        climax_start_sec=climax if climax is not None else theory["climax_bar"] * bar,
+        onset_error_ms=theory.get("onset_error_ms"),
+    )
+    master.with_suffix(".gate.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+    if not report["passed"]:
+        print(f"Rejected {master}: {report['failures']}", flush=True)
+    return report
+
+
 def _curate_best_take_with_astra(
     take_wavs: list[Path],
     work_dir: Path,
@@ -418,7 +517,7 @@ def _curate_best_take_with_astra(
         f"{takes_list}\n\n"
         "Judge strictly by human musical realism, orchestral-rock grandeur, dynamic contrast (intro vs climax), "
         "and rhythmic pocket—NOT loudest RMS.\n"
-        "Write ONLY `exports/astra_take_pick.json` with keys: `winning_take` (exact filename, e.g. `raw_take_2.wav`), "
+        "Write ONLY `exports/astra_take_pick.json` with keys: `winning_take` (exact filename, e.g. `approved_take_2.wav`), "
         "`reason` (1 sentence), and `needs_repaint` (boolean). STOP immediately."
     )
     try:
@@ -447,6 +546,7 @@ def _run_master_intact_pipeline(
     theory: dict[str, Any],
     fuse_ripped: str | None,
     master_target_lufs: float = -9.5,
+    reaper_master_template: Path | None = None,
 ) -> tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any]]:
     """Master-Intact Path: NEVER runs htdemucs_6s on `raw_master_wav`; snaps & overdubs lead directly."""
     out_dir = work_dir / "master_intact"
@@ -472,6 +572,7 @@ def _run_master_intact_pipeline(
     snapped_climax_bar = round(climax_sec / bar_secs, 3)
 
     combined = master_arr.astype(np.float32)
+    aligned = np.zeros_like(combined) if reaper_master_template else None
     out_stems: dict[str, Path] = {}
     backing_p = out_dir / "Backing_Master.wav"
     sf.write(str(backing_p), master_arr.astype(np.float32), SR, subtype="FLOAT")
@@ -491,17 +592,15 @@ def _run_master_intact_pipeline(
         )
         for l_name, (l_wav, _) in lead_layers.items():
             l_arr = hit_critic._read_audio_44k(l_wav)
-            combined = overdub_lead_on_intact_master(
-                combined,
-                l_arr,
-                sr=SR,
-                target_rel_db=-0.5,
-                duck_db=-1.8,
-                pocket_lo_hz=1200.0,
-                pocket_hi_hz=2600.0,
-                guitar_hpf_hz=140.0,
-                early_room_mix=0.07,
-            )
+            if reaper_master_template:
+                count = min(len(l_arr), n_frames)
+                aligned[:count] += l_arr[:count]
+            else:
+                combined = overdub_lead_on_intact_master(
+                    combined, l_arr, sr=SR, target_rel_db=-0.5, duck_db=-1.8,
+                    pocket_lo_hz=1200.0, pocket_hi_hz=2600.0, guitar_hpf_hz=140.0,
+                    early_room_mix=0.07,
+                )
             dst_l = out_dir / f"{l_name}.wav"
             sf.write(str(dst_l), l_arr[:n_frames].astype(np.float32), SR, subtype="FLOAT")
             out_stems[l_name] = dst_l
@@ -512,26 +611,30 @@ def _run_master_intact_pipeline(
             )
 
     mix_wav = out_dir / "mix.wav"
-    sf.write(str(mix_wav), combined.astype(np.float32), SR, subtype="FLOAT")
-
     master_wav = out_dir / "Lyra Master.wav"
-    apply_impact_master_bus(
-        mix_wav,
-        master_wav,
-        target_lufs=master_target_lufs,
-        true_peak_dbtp=-1.0,
-        side_air_db=1.2,
-    )
+    if reaper_master_template:
+        if not np.any(aligned):
+            raise ValueError("Master template requires a non-silent --fuse-ripped lead")
+        lead = out_dir / "Lead.wav"
+        sf.write(lead, aligned, SR, subtype="FLOAT")
+        sf.write(mix_wav, combined + aligned, SR, subtype="FLOAT")
+        _render_master_template(reaper_master_template, backing_p, lead, master_wav)
+    else:
+        sf.write(mix_wav, combined, SR, subtype="FLOAT")
+        apply_impact_master_bus(mix_wav, master_wav, target_lufs=master_target_lufs)
+    gate = _gate(master_wav, master_target_lufs, theory, bpm, climax_sec)
     m_j, m_lo, m_all, crest_db = measure_audio(master_wav)
     report = hit_critic.evaluate_hybrid_mix(
         master_wav, out_stems, bpm=bpm, loudnorm_info=m_j, target_lufs=master_target_lufs
     )
+    report["audio_gate"] = gate
     audio_meta = {
+        "audio_gate": gate,
         "lufs": round(float(m_j["input_i"]), 2),
         "tp_dbtp": round(float(m_j["input_tp"]), 2),
         "lra": float(m_j["input_lra"]),
         "crest_db": round(crest_db, 2),
-        "cor_lo": round(m_lo, 3),
+        "cor_lo": round(gate["metrics"].get("cor_lo", m_lo), 4),
         "cor_all": round(m_all, 3),
     }
     return master_wav, out_stems, report, audio_meta
@@ -710,6 +813,7 @@ def _render_mix_iteration(
     extra_layers: dict[str, tuple[Path, dict[str, Any]]] | None = None,
     mute_ace_vocals: bool = False,
     use_transitions: bool = False,
+    target_lufs: float = -14.0,
 ) -> tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any]]:
     iter_dir.mkdir(parents=True, exist_ok=True)
     tracks_cfg: dict[str, dict[str, Any]] = mix_plan.get("tracks", {})
@@ -867,28 +971,13 @@ def _render_mix_iteration(
         ["ffmpeg", "-y", "-v", "error", "-i", str(mix_wav), "-filter_complex", glue_fc, "-c:a", "pcm_f32le", str(glued_wav)],
         check=True,
     )
-    mix_j, _, _, _ = measure_audio(glued_wav)
-    params = "".join(f":measured_{k}={mix_j['input_' + k]}" for k in ("i", "tp", "lra", "thresh"))
     master_wav = iter_dir / "Lyra Master.wav"
-    m_j, m_lo, m_all, crest_db = mix_j, 1.0, 1.0, 12.0
-    lufs, tp = -14.0, -1.2
-    for i_target in (-13.6, -13.4, -13.8, -14.0, -13.2):
-        chain = (
-            f"loudnorm=I={i_target}:LRA=11:TP=-1.2{params}:offset={mix_j['target_offset']}:linear=true,"
-            "alimiter=limit=-1.1dB:level=false,"
-            "aresample=48000:filter_size=64:osf=s32:output_sample_bits=24:dither_method=triangular"
-        )
-        sp.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(glued_wav), "-af", chain, "-c:a", "pcm_s24le", str(master_wav)],
-            check=True,
-        )
-        m_j, m_lo, m_all, crest_db = measure_audio(master_wav)
-        lufs = float(m_j["input_i"])
-        tp = float(m_j["input_tp"])
-        if abs(lufs - (-14.0)) <= 0.5 and tp <= -1.0:
-            break
-
-    report = hit_critic.evaluate_hybrid_mix(master_wav, out_stems, bpm=bpm, loudnorm_info=m_j)
+    apply_impact_master_bus(glued_wav, master_wav, target_lufs=target_lufs)
+    m_j, m_lo, m_all, crest_db = measure_audio(master_wav)
+    lufs, tp = float(m_j["input_i"]), float(m_j["input_tp"])
+    report = hit_critic.evaluate_hybrid_mix(
+        master_wav, out_stems, bpm=bpm, loudnorm_info=m_j, target_lufs=target_lufs
+    )
     audio_meta = {
         "lufs": round(lufs, 2),
         "tp_dbtp": round(tp, 2),
@@ -1068,13 +1157,57 @@ def _publish_session(
     return out_dir
 
 
+def _finish_intact(takes, args, plan, work_dir, title, bpm, key):
+    """Render every candidate before any audio-token request. Never audition rejected takes."""
+    accepted = {}
+    for index, raw in enumerate(takes, 1):
+        theory = _apply_reference_blueprint(
+            theory_arranger.analyze_audio_theory(raw, fallback_bpm=bpm), args.reference
+        )
+        result = _run_master_intact_pipeline(
+            raw_master_wav=raw, work_dir=work_dir / f"take_{index}", bpm=bpm,
+            theory=theory, fuse_ripped=args.fuse_ripped,
+            master_target_lufs=args.master_target_lufs,
+            reaper_master_template=args.reaper_master_template,
+        )
+        if not result[2]["audio_gate"]["passed"]:
+            continue
+        # Distinct filenames make a filename-only listening decision unambiguous.
+        preview = work_dir / f"approved_take_{index}.wav"
+        shutil.copy2(result[0], preview)
+        accepted[preview] = (raw, theory, result)
+    if not accepted:
+        raise RejectedMaster("No take passed the external audio gates")
+    winner = _curate_best_take_with_astra(
+        list(accepted), work_dir, title=title, bpm=bpm, key=key, skip_astra=args.skip_astra,
+    )
+    raw, theory, (master, stems, report, meta) = accepted[winner]
+    detected_key = str(theory.get("key") or key)
+    pub_dir = _publish_session(
+        title=title, bpm=bpm, key=detected_key, plan=plan,
+        mix_plan={"mode": "master_intact", "target_lufs": args.master_target_lufs},
+        best_dir=master.parent, best_report=report, audio_meta=meta, best_stems=stems,
+        theory=theory, registered_pack=None,
+    )
+    summary = {
+        "session_id": pub_dir.name, "session_dir": str(pub_dir), "title": title,
+        "bpm": bpm, "key": detected_key, "used_astra": not args.skip_astra,
+        "master_intact": True, "hit_score": report["hit_score"], "meter": meta,
+        "gen_info": {"backend": "reuse" if args.reuse_raw else args.ace_backend,
+                     "model": args.ace_model, "wav": str(raw), "takes": list(map(str, takes))},
+    }
+    SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"PUBLISHED_HYBRID_SESSION={pub_dir}", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lyra Next-Gen Hybrid AI DAW Orchestrator.")
     parser.add_argument(
         "--brief",
         default="Radio-ready dark pop rock and Mozart Dies Irae orchestral anthem combining Taylor Swift anthemic chorus hooks, The Weeknd synth groove, and Persona heavy guitar riffs with soaring choir + lead vocals over the full band.",
     )
-    parser.add_argument("--title", default="REX MUNDI")
+    parser.add_argument("--title", default="Cera Negra V3")
     parser.add_argument("--bpm", type=float, default=136.0)
     parser.add_argument("--key", default="D minor")
     parser.add_argument("--duration", type=float, default=45.0)
@@ -1178,7 +1311,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ace-timeout", type=int, default=1800, help="Timeout seconds for ACE-Music generation.")
     parser.add_argument("--skip-astra", action="store_true")
     parser.add_argument("--reuse-raw", type=Path, default=None)
+    parser.add_argument("--reaper-master-template", type=Path,
+                        help="Master-intact RPP with Backing_Master.wav and Lead.wav items")
+    parser.add_argument("--repaint-src", type=Path)
+    parser.add_argument("--repaint-bars", help="Inclusive 4/4 bars starting at 1, e.g. 5-8")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.master_target_lufs) or not -70 <= args.master_target_lufs <= -5:
+        parser.error("LUFS target must be between -70 and -5")
+    if args.repaint_src is not None or args.repaint_bars is not None:
+        if not args.repaint_src or not args.repaint_bars or args.reaper_master_template or args.reuse_raw:
+            parser.error("Repaint requires both --repaint-src and --repaint-bars as a standalone task")
+        try:
+            payload = _repaint_payload(args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+        dest = EXPORTS / "repaint" / f"{args.repaint_src.stem}_{args.repaint_bars}_{time.time_ns()}.wav"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        colab_ace_client.run_ace_task_async(out_wav=dest, payload=payload, base_url=args.ace_url,
+                                            timeout_secs=args.ace_timeout)
+        print(f"REPAINT_WAV={dest}")
+        return 0
+    if args.reuse_raw and not args.reuse_raw.is_file():
+        parser.error("Missing --reuse-raw WAV")
+    if args.reaper_master_template:
+        if not args.reaper_master_template.is_file() or not args.fuse_ripped or args.master_intact is False:
+            parser.error("Provide an existing master template, --fuse-ripped and master-intact mode")
+        if not args.reuse_raw and args.ace_backend not in ("colab-text2music", "colab-cover"):
+            parser.error("Template requires --reuse-raw, colab-text2music or colab-cover")
+        args.master_intact = True
 
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if "LYRA_MODELS" not in os.environ:
@@ -1252,6 +1412,9 @@ def main(argv: list[str] | None = None) -> int:
         else args.ace_backend in ("colab-text2music", "colab-cover")
     )
 
+    if args.reuse_raw and use_master_intact:
+        return _finish_intact([args.reuse_raw], args, plan, work_dir, title, bpm, key)
+
     # Phase 2 & 3: Path A Audio Generation + Stem Prep (Master-Intact Colab, Sample-First Lego, or Local CPU)
     prebuilt_extra_layers: dict[str, tuple[Path, dict[str, Any]]] | None = None
     stems_dir = work_dir / "stems"
@@ -1292,9 +1455,8 @@ def main(argv: list[str] | None = None) -> int:
             if r_db > best_rms:
                 best_rms = r_db
                 best_take = t_wav
-        best_take = _curate_best_take_with_astra(
-            take_wavs, work_dir, title=title, bpm=bpm, key=key, skip_astra=args.skip_astra
-        )
+        if use_master_intact:
+            return _finish_intact(take_wavs, args, plan, work_dir, title, bpm, key)
         raw_wav = work_dir / "raw_master.wav"
         shutil.copy2(best_take, raw_wav)
         gen_info = {
@@ -1307,44 +1469,6 @@ def main(argv: list[str] | None = None) -> int:
         theory = theory_arranger.analyze_audio_theory(raw_wav, fallback_bpm=bpm)
         theory = _apply_reference_blueprint(theory, args.reference)
         detected_key = str(theory.get("key") or key)
-        if use_master_intact:
-            print("=== Phase 3 & 4 (Master-Intact Mode — Skipping htdemucs_6s Round-Trip!) ===", flush=True)
-            m_wav, m_stems, m_rep, m_meta = _run_master_intact_pipeline(
-                raw_master_wav=raw_wav,
-                work_dir=work_dir,
-                bpm=bpm,
-                theory=theory,
-                fuse_ripped=args.fuse_ripped,
-                master_target_lufs=args.master_target_lufs,
-            )
-            pub_dir = _publish_session(
-                title=title,
-                bpm=bpm,
-                key=detected_key,
-                plan=plan,
-                mix_plan={"mode": "master_intact", "target_lufs": args.master_target_lufs},
-                best_dir=m_wav.parent,
-                best_report=m_rep,
-                audio_meta=m_meta,
-                best_stems=m_stems,
-                theory=theory,
-                registered_pack=None,
-            )
-            summary = {
-                "session_id": pub_dir.name,
-                "session_dir": str(pub_dir),
-                "title": title,
-                "bpm": bpm,
-                "key": detected_key,
-                "used_astra": not args.skip_astra,
-                "master_intact": True,
-                "hit_score": m_rep["hit_score"],
-                "meter": m_meta,
-                "gen_info": gen_info,
-            }
-            SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-            print(f"PUBLISHED_HYBRID_SESSION={pub_dir}", flush=True)
-            return 0
         split_info = ace_engine.split_and_clean_ace_master(raw_wav, stems_dir)
         stem_files = {k: Path(v) for k, v in split_info["stems"].items()}
 
@@ -1436,9 +1560,8 @@ def main(argv: list[str] | None = None) -> int:
                 if r_db > best_rms:
                     best_rms = r_db
                     best_take = t_wav
-            best_take = _curate_best_take_with_astra(
-                take_wavs, work_dir, title=title, bpm=bpm, key=key, skip_astra=args.skip_astra
-            )
+            if use_master_intact:
+                return _finish_intact(take_wavs, args, plan, work_dir, title, bpm, key)
             raw_wav = work_dir / "raw_master.wav"
             shutil.copy2(best_take, raw_wav)
             gen_info = {
@@ -1449,47 +1572,6 @@ def main(argv: list[str] | None = None) -> int:
                 "skeleton_wav": str(skeleton_wav),
                 "master_intact": use_master_intact,
             }
-            if use_master_intact:
-                theory = theory_arranger.analyze_audio_theory(raw_wav, fallback_bpm=bpm)
-                theory = _apply_reference_blueprint(theory, args.reference)
-                detected_key = str(theory.get("key") or key)
-                print("=== Phase 3 & 4 (Master-Intact Mode — Skipping htdemucs_6s Round-Trip!) ===", flush=True)
-                m_wav, m_stems, m_rep, m_meta = _run_master_intact_pipeline(
-                    raw_master_wav=raw_wav,
-                    work_dir=work_dir,
-                    bpm=bpm,
-                    theory=theory,
-                    fuse_ripped=args.fuse_ripped,
-                    master_target_lufs=args.master_target_lufs,
-                )
-                pub_dir = _publish_session(
-                    title=title,
-                    bpm=bpm,
-                    key=detected_key,
-                    plan=plan,
-                    mix_plan={"mode": "master_intact", "target_lufs": args.master_target_lufs},
-                    best_dir=m_wav.parent,
-                    best_report=m_rep,
-                    audio_meta=m_meta,
-                    best_stems=m_stems,
-                    theory=theory,
-                    registered_pack=None,
-                )
-                summary = {
-                    "session_id": pub_dir.name,
-                    "session_dir": str(pub_dir),
-                    "title": title,
-                    "bpm": bpm,
-                    "key": detected_key,
-                    "used_astra": not args.skip_astra,
-                    "master_intact": True,
-                    "hit_score": m_rep["hit_score"],
-                    "meter": m_meta,
-                    "gen_info": gen_info,
-                }
-                SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-                print(f"PUBLISHED_HYBRID_SESSION={pub_dir}", flush=True)
-                return 0
             print("=== Phase 3: htdemucs_6s + stem_cleaner + Theory Analysis ===", flush=True)
             split_info = ace_engine.split_and_clean_ace_master(raw_wav, stems_dir)
             stem_files = {k: Path(v) for k, v in split_info["stems"].items()}
@@ -1631,6 +1713,7 @@ def main(argv: list[str] | None = None) -> int:
             overdub_stem=args.overdub_stem,
             extra_layers=extra_layers,
             mute_ace_vocals=args.ripped_vocals_only,
+            target_lufs=args.master_target_lufs,
             use_transitions=args.with_transitions,
         )
         score_val = float(report["hit_score"])
@@ -1639,11 +1722,16 @@ def main(argv: list[str] | None = None) -> int:
             f"LUFS={audio_meta['lufs']} TP={audio_meta['tp_dbtp']} | issues={len(report['issues'])}",
             flush=True,
         )
-        if score_val > best_score:
+        gate = _gate(master_wav, args.master_target_lufs, theory, bpm)
+        report["audio_gate"] = gate
+        audio_meta["audio_gate"] = gate
+        if gate["passed"]:
+            audio_meta["cor_lo"] = round(gate["metrics"]["cor_lo"], 4)
+        if gate["passed"] and score_val > best_score:
             best_score = score_val
             best_state = (iter_dir, out_stems, report, audio_meta, copy.deepcopy(mix_plan))
 
-        if score_val >= args.target_score:
+        if gate["passed"] and score_val >= args.target_score:
             loop_logs.append({"loop": loop_i, "hit_score": score_val, "report": report, "fixes": ["Target score reached"]})
             break
 
@@ -1652,7 +1740,8 @@ def main(argv: list[str] | None = None) -> int:
         mix_plan = next_plan
 
     AUTO_LOG_PATH.write_text(json.dumps(loop_logs, indent=2), encoding="utf-8")
-    assert best_state is not None
+    if best_state is None:
+        raise RejectedMaster("No mix passed the external audio gates")
     best_dir, best_stems, best_report, best_meta, best_mix_plan = best_state
     MIX_PLAN_PATH.write_text(json.dumps(best_mix_plan, indent=2), encoding="utf-8")
 
@@ -1694,7 +1783,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         call2_brain_block = lyras_soul.format_call2_soul_prompt(production_dossier)
         call2_prompt = (
-            f"Use your audio-token capabilities to directly listen to the live-recorded session master ({raw_wav}), "
+            "Use your audio-token capabilities to directly listen to "
             f"the current Hybrid DAW master ({best_dir / 'Lyra Master.wav'}), the 6 cleaned stems in {stems_dir}, "
             f"and the fused stems in {work_dir / 'ripped_cache'} ({fused_names}).\n"
             f"Song Grid: key={detected_key} (target {key}), bpm={bpm:.1f}, bars={theory['bars']}, "
@@ -1786,12 +1875,17 @@ def main(argv: list[str] | None = None) -> int:
                 overdub_stem=args.overdub_stem,
                 extra_layers=astra_layers,
                 mute_ace_vocals=args.ripped_vocals_only,
+                target_lufs=args.master_target_lufs,
                 use_transitions=args.with_transitions or bool(astra_plan.get("transitions")),
             )
             a_score = float(a_rep["hit_score"])
             print(f"  [Astra Call 2 Mix] hit_score={a_score:.2f} | issues={a_rep['issues']}", flush=True)
             # Always respect Astra's audio-token mix without blind heuristic overwrites
-            if a_score >= 70.0:
+            gate = _gate(a_master, args.master_target_lufs, theory, bpm)
+            a_rep["audio_gate"] = gate
+            a_meta["audio_gate"] = gate
+            if gate["passed"] and a_score >= 70.0:
+                a_meta["cor_lo"] = round(gate["metrics"]["cor_lo"], 4)
                 best_dir, best_stems, best_report, best_meta, best_mix_plan = (
                     a_dir,
                     a_stems,

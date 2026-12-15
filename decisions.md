@@ -10,21 +10,21 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 - **Thin Rust Shell & Repo Hygiene:** Keep Rust/GPUI frozen as transport/viewer until offline audio proves release-grade. Run `pytest`, `cargo test --workspace`, and `scripts/pre-push-audit.ps1` (`0` leaks) before every push.
 
 ## Current Engineering State
-- **Clean "Mog Suno" Master-Intact Pipeline** implemented & verified (`53/53` Python tests, `16 passed` Rust tests, `0` `gitleaks` leaks, `0` Astra tokens spent):
-  - `score_engine.py`: `overdub_lead_on_intact_master()` (Mid-only zero-phase `1.2–2.6 kHz` dynamic pocket, active-window `-0.5 dB` staging, 45ms early room on lead only, `<140 Hz` mono lock, `_declick_and_tame_peaks`) + `apply_impact_master_bus()` (`-9.5 LUFS` Impact Master default / `-14.0` Streaming, Side-only `>7 kHz` air, `<= -1.0 dBTP`).
-  - `lyra_hybrid_daw.py`: `--master-intact` skips `htdemucs_6s` on our own GPU stereo master, `_parallel_drum_crush` default `blend=0.0`, `--ace-backend colab-text2music`, `--ace-model acestep-v15-xl-sft`, `--num-takes`, downbeat-snapped `Bloomi_Guitar`, and dense 30–40 word tag captions.
-  - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
+- Headless v4 pipeline, Lyra's Soul remains v3.0.0. Only Cera Negra V3 is active. No desktop rebuild, paid Cloud Run, Colab submission or remote listening in this pass.
+- Offline verification passed 60 pytest tests and 16 Rust workspace tests, with one live Rust test ignored. Gitleaks found zero leaks in the tree and history.
+- The Colab gateway retains both HTTP 409 model guards. Cell 3 enables both CPU offloads below 40 GiB and disables both at or above 40 GiB. Syntax and simulated 24/40/80 GiB branches passed locally. Restart on Colab only with authorization.
+- After peak taming, remove residual low Side with a fourth-order zero-phase 140 Hz filter. Measure true peak on the delivered file after oversampled limiting. Reject invalid meters and failed candidates before listening or publication.
+- Require correlation >= 0.98, target ±0.5 LUFS, true peak <= -1 dBTP, lift >= 2.5 dB, increasing Side/Mid and absolute onset error <20 ms when supplied.
 
 ## Pending User Choices
-- Review Cera Negra V3 against V2 before expansion. Keep both leads overlapping. Evaluate the remaining Choir vs Guitar clash (1/22), the pre-drop and the narrower peak by ear. Keep the 16-bar V3 master and original stems intact.
+- Review the Cera Negra v4 master against its original V3 master before expansion. Keep both leads overlapping. Evaluate the remaining Choir vs Guitar clash (1/22), the pre-drop and the narrower peak by ear. Keep the 16-bar V3 master and original stems intact.
 
 ## Cera Negra workflow
 - Use the V3 RPP master alone for the reference. Switch to the five trimmed stems for editing. The raw sum exceeds full scale and omits downstream processing. Keep the stock FX template separate.
-- Use only LYRA V3 and Lyra's Soul v3. Astra Studio is retired from this workflow. Keep direct REAPER control project-scoped with TwelveTake 1.13.0 and arbitrary actions disabled.
+- Use the Lyra v4 headless pipeline and Lyra's Soul v3. Astra Studio is retired from this workflow. Keep direct REAPER control project-scoped with TwelveTake 1.13.0 and arbitrary actions disabled.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
 - Master-intact Best-of-N requests Astra audio-token curation. Existing RMS fallback still applies when Astra is skipped or a pick cannot be obtained. Fractional snapped downbeats survive lead placement. The detector still has a nominal-grid fallback, so confirm real downbeats for the 16-bar trial.
 - The harmonic verifier rejects zero coverage when required and checks sustained notes across strong beats. Overdubs preserve a 160 ms wet tail and preserve the original samples outside active and tail windows.
-- Both Colab submission routes accept model or model_name and return HTTP 409 for a mismatch. The async route removes uploaded conditioning audio when the upstream request fails. Deploy the updated notebook for the controlled L4/A100 trial. Confirm live curation, actual backing harmonic coverage and measured onset alignment before accepting a take.
-- Full offline gate passed. Pytest 53 passed, 0 failed or skipped. Cargo workspace 16 passed, 0 failed, 1 live test ignored. Gitleaks 0 findings in the working tree and history. Colab and audio generation were intentionally excluded from this pass.
+- TDR Nova and Kotelnikov x64 are installed per user. REAPER discovery and a saved mastering template still require validation. No FX binary chunks were constructed for the new template path.

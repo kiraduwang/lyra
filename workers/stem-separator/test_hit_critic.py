@@ -211,5 +211,143 @@ class TestHitCritic(unittest.TestCase):
         self.assertAlmostEqual(mid_amp, expected, places=3)
 
 
+class TestPipelineV4(unittest.TestCase):
+    def setUp(self):
+        import sys
+        from unittest import mock
+        self.mock = mock
+        self.repo = Path(__file__).resolve().parents[2]
+        scripts = str(self.repo / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        import lyra_hybrid_daw
+        self.daw = lyra_hybrid_daw
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.src = self.root / "source.wav"
+        self.out = self.root / "print.wav"
+
+    def test_gate_and_sub_repair(self):
+        from hit_critic import run_audio_regression_gate
+        from score_engine import apply_impact_master_bus
+        x = _sine_stereo(87, 6, 0.22, True) + _sine_stereo(430, 6, 0.14)
+        x[:3*SR] *= 0.4
+        x[3*SR:] += _sine_stereo(2600, 3, 0.14, True)
+        sf.write(self.src, x, SR, subtype="FLOAT")
+        before = run_audio_regression_gate(self.src)
+        self.assertIn("cor_lo", before["failures"])
+        apply_impact_master_bus(self.src, self.out)
+        after = run_audio_regression_gate(self.out, onset_error_ms=19.99)
+        self.assertGreaterEqual(after["metrics"]["cor_lo"], 0.98)
+        self.assertTrue(after["passed"], after)
+        bad = run_audio_regression_gate(self.out, -14, onset_error_ms=20)
+        self.assertFalse(bad["passed"])
+        self.assertEqual(set(bad["failures"]), {"lufs", "onset_error_ms"})
+
+    def test_flat_hot_and_unmeasurable(self):
+        from hit_critic import run_audio_regression_gate
+        sf.write(self.src, _sine_stereo(80, 4, 1.1), SR, subtype="FLOAT")
+        failed = run_audio_regression_gate(self.src)
+        self.assertTrue({"true_peak", "side_mid", "lift_db"} <= set(failed["failures"]))
+        self.assertFalse(run_audio_regression_gate(self.src, intro_end_sec=9)["passed"])
+        self.assertFalse(run_audio_regression_gate(self.out)["passed"])
+
+    def test_failed_take_never_reaches_listening(self):
+        from types import SimpleNamespace
+        d = self.daw
+        args = SimpleNamespace(reference=None, fuse_ripped=None, master_target_lufs=-9.5,
+                               reaper_master_template=None, skip_astra=False)
+        failed = (self.out, {}, {"audio_gate": {"passed": False}}, {})
+        with self.mock.patch.object(d.theory_arranger, "analyze_audio_theory", return_value={}), \
+             self.mock.patch.object(d, "_run_master_intact_pipeline", return_value=failed), \
+             self.mock.patch.object(d, "_curate_best_take_with_astra") as listen, \
+             self.mock.patch.object(d, "_publish_session") as publish:
+            with self.assertRaises(d.RejectedMaster):
+                d._finish_intact([self.src, self.src], args, {}, self.root, "test", 120, "D")
+            listen.assert_not_called()
+            publish.assert_not_called()
+
+    def test_template_substitution(self):
+        template = self.root / "Lyra_Master.rpp"
+        lead = self.root / "aligned lead.wav"
+        for wav in (self.src, lead):
+            sf.write(wav, _sine_stereo(80, 2), SR)
+        saved = '<REAPER_PROJECT 0.1 "7" 0\n  RENDER_FILE "old.wav"\n  <VST "Test"\n    QUJD\n  >\n'
+        for name in ("Backing_Master.wav", "Lead.wav"):
+            saved += f'  <TRACK\n    <ITEM\n      LENGTH 8\n      <SOURCE WAVE\n        FILE "old/{name}" 1\n      >\n    >\n  >\n'
+        saved += ">\n"
+        template.write_text(saved, encoding="utf-8")
+        clone = self.daw._template_project(template, self.src, lead, self.out)
+        for path in (self.src, lead, self.out):
+            self.assertIn(f'"{path}"', clone)
+        self.assertIn("    QUJD", clone)
+        self.assertNotIn("old", clone)
+        self.assertEqual(clone.count("LENGTH 2.0"), 2)
+        self.assertEqual(template.read_text(encoding="utf-8"), saved)
+        def render(cmd, **kwargs):
+            self.assertIn("-renderproject", cmd)
+            project = Path(cmd[-1])
+            self.assertIn(str(lead), project.read_text(encoding="utf-8"))
+            (project.parent / "print.wav").write_bytes(self.src.read_bytes())
+
+        with self.mock.patch.object(self.daw, "find_reaper_exe", return_value="reaper.exe"), \
+             self.mock.patch.object(self.daw.sp, "run", side_effect=render):
+            self.daw._render_master_template(template, self.src, lead, self.out)
+        self.assertEqual(self.out.read_bytes(), self.src.read_bytes())
+        template.write_text(saved.replace("Lead.wav", "other.wav"), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.daw._template_project(template, self.src, lead, self.out)
+
+    def test_peak_limiter_transients(self):
+        from hit_critic import run_audio_regression_gate
+        from score_engine import apply_impact_master_bus
+        x = _sine_stereo(85, 4, 0.15)
+        x += _sine_stereo(900, 4, 0.09)
+        x[::4096, :] += 2.5
+        sf.write(self.src, x, SR, subtype="FLOAT")
+        apply_impact_master_bus(self.src, self.out)
+        report = run_audio_regression_gate(self.out)
+        self.assertLessEqual(report["metrics"]["tp_dbtp"], -1.0)
+        self.assertLessEqual(abs(report["metrics"]["lufs"] + 9.5), 0.5)
+
+    def test_standalone_repaint(self):
+        d = self.daw
+        sf.write(self.src, np.zeros((16000 * 16, 2)), 16000)
+        argv = ["--repaint-src", str(self.src), "--bpm", "120", "--repaint-bars"]
+        with self.mock.patch.object(d, "EXPORTS", self.root), \
+             self.mock.patch.object(d.colab_ace_client, "run_ace_task_async") as submit, \
+             self.mock.patch.object(d, "_run_astra_turn") as listen:
+            self.assertEqual(d.main(argv + ["5-8"]), 0)
+            payload = submit.call_args.kwargs["payload"]
+            self.assertEqual(payload["task_type"], "repaint")
+            self.assertEqual(payload["repainting_start"], 8)
+            self.assertEqual(payload["repainting_end"], 16)
+            self.assertEqual(payload["src_audio_name"], self.src.name)
+            for bad in ("0-4", "3-2", "5-9", "four"):
+                with self.assertRaises(SystemExit):
+                    d.main(argv + [bad])
+            submit.assert_called_once()
+            listen.assert_not_called()
+
+    def test_cell3_vram_and_guards(self):
+        import ast
+        import json
+        path = self.repo / "notebooks/lyra_ace_step_15_colab_l4.ipynb"
+        source = "".join(json.loads(path.read_text(encoding="utf-8"))["cells"][3]["source"])
+        ast.parse(source)
+        self.assertEqual(source.count("body.get('model') or body.get('model_name')"), 2)
+        self.assertEqual(source.count("raise HTTPException(409,"), 2)
+        block = source[source.index("vram_bytes ="):source.index("ace_log =")]
+        for gb, expected in ((24, "true"), (40, "false"), (80, "false")):
+            torch = self.mock.Mock()
+            torch.cuda.get_device_properties.return_value.total_memory = gb * 1024**3
+            env = {}
+            exec(block, {"torch": torch, "ace_env": env, "ACE_MODEL": "acestep-v15-xl-sft"})
+            torch.cuda.get_device_properties.assert_called_once_with(0)
+            for flag in ("ACESTEP_OFFLOAD_TO_CPU", "ACESTEP_LM_OFFLOAD_TO_CPU"):
+                self.assertEqual(env[flag], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

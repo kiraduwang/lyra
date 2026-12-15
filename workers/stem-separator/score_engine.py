@@ -18,6 +18,7 @@ import os
 import shutil
 import struct
 import subprocess as sp
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -1397,6 +1398,22 @@ def overdub_lead_on_intact_master(
     return combined.astype(np.float32)
 
 
+def _collapse_sub_side(x: np.ndarray, sr: int) -> np.ndarray:
+    """Remove low Side after nonlinear processing, allowing for crossover leakage."""
+    sos = signal.butter(4, 140, fs=sr, output="sos")
+    mid = x.mean(axis=1)
+    side = (x[:, 0] - x[:, 1]) * 0.5
+    # A low Side/Mid RMS ratio bounds correlation even for quadrature bass.
+    limit = 0.08 * np.std(signal.sosfiltfilt(sos, mid))
+    low_side = signal.sosfiltfilt(sos, side)
+    for _ in range(12):
+        side -= low_side
+        low_side = signal.sosfiltfilt(sos, side)
+        if np.std(low_side) <= limit:
+            break
+    return np.column_stack((mid + side, mid - side))
+
+
 def apply_impact_master_bus(
     in_wav: Path,
     out_wav: Path,
@@ -1428,32 +1445,48 @@ def apply_impact_master_bus(
         x = np.tanh(x * drive_lin) / math.tanh(drive_lin)
 
     x = _declick_and_tame_peaks(x, is_drum=False)
-    pre_wav = out_wav.parent / "_impact_pre.wav"
+    if n_frames >= 64:
+        x = _collapse_sub_side(x, sr)
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(pre_wav), x.astype(np.float32), sr, subtype="FLOAT")
+    ceiling = min(-1.0, float(true_peak_dbtp))
+    lim_db = ceiling - 0.35
 
-    # 3. 2-pass EBU R128 loudnorm + strict <= true_peak_dbtp limiter (24-bit / 48 kHz)
-    m_res = sp.run(
-        [
-            "ffmpeg", "-hide_banner", "-i", str(pre_wav),
-            "-af", f"loudnorm=I={target_lufs:.1f}:LRA=11:TP={true_peak_dbtp:.1f}:print_format=json",
-            "-f", "null", "-",
-        ],
-        capture_output=True, text=True, check=True,
-    )
-    info = json.loads(m_res.stderr[m_res.stderr.rindex("{") : m_res.stderr.rindex("}") + 1])
-    params = "".join(f":measured_{k}={info['input_' + k]}" for k in ("i", "tp", "lra", "thresh"))
-    lim_db = min(-1.05, float(true_peak_dbtp) - 0.1)
-    chain = (
-        f"loudnorm=I={target_lufs:.1f}:LRA=11:TP={lim_db:.2f}{params}:offset={info['target_offset']}:linear=true,"
-        f"alimiter=limit={lim_db:.2f}dB:level=false,"
-        "aresample=48000:filter_size=64:osf=s32:output_sample_bits=24:dither_method=triangular"
-    )
-    sp.run(
-        ["ffmpeg", "-y", "-v", "error", "-i", str(pre_wav), "-af", chain, "-c:a", "pcm_s24le", str(out_wav)],
-        check=True,
-    )
-    pre_wav.unlink(missing_ok=True)
+    def measure(path):
+        result = sp.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", str(path),
+             "-af", f"loudnorm=I={target_lufs:.1f}:LRA=11:TP={ceiling:.1f}:print_format=json",
+             "-f", "null", "-"], capture_output=True, text=True, check=True,
+        )
+        info = json.loads(result.stderr[result.stderr.rindex("{"):result.stderr.rindex("}") + 1])
+        if not all(math.isfinite(float(info[k])) for k in ("input_i", "input_tp")):
+            raise ValueError("Cannot master an unmeasurable input")
+        return info
+
+    with tempfile.TemporaryDirectory(dir=out_wav.parent) as tmp:
+        pre_wav = Path(tmp) / "pre.wav"
+        candidate = Path(tmp) / "candidate.wav"
+        sf.write(pre_wav, x, sr, subtype="FLOAT")
+        info = measure(pre_wav)
+        params = "".join(f":measured_{k}={info['input_' + k]}" for k in ("i", "tp", "lra", "thresh"))
+        # Reprint from float source, never cascade limiters on a quantized master.
+        gain = 0.0
+        for attempt in range(4):
+            chain = (
+                f"loudnorm=I={target_lufs:.1f}:LRA=11:TP={ceiling:.1f}{params}:offset={info['target_offset']}:linear=true,"
+                f"aresample=192000,volume={gain:.3f}dB,alimiter=limit={lim_db:.3f}dB:level=false:latency=true,"
+                "aresample=48000:filter_size=64:osf=s32:output_sample_bits=24:dither_method=triangular"
+            )
+            sp.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(pre_wav),
+                    "-af", chain, "-c:a", "pcm_s24le", str(candidate)], check=True)
+            measured = measure(candidate)
+            delta = target_lufs - float(measured["input_i"])
+            overshoot = float(measured["input_tp"]) - ceiling
+            if (abs(delta) < 0.1 and overshoot <= 0) or attempt == 3:
+                break
+            gain += max(-2.0, min(2.0, delta))
+            if overshoot > 0:
+                lim_db -= overshoot + 0.1
+        candidate.replace(out_wav)
     return {"target_lufs": target_lufs, "true_peak_limit": lim_db, "wav": str(out_wav)}
 
 
