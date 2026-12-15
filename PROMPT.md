@@ -1,3 +1,5 @@
+> Historical reference only. LYRAV5 supersedes these instructions. Follow AGENTS.md and RESUME.md for active production.
+
 # Lyra — Final Master Specification
 
 Build **Lyra**, a sleek, Apple Music / iOS Liquid Glass, GPU-accelerated **Rust + GPUI** Windows desktop **Executive Producer Studio** engineered to turn raw musical taste into studio-grade tracks with **effortless simplicity, studio-grade style, and minimum RAM/CPU/iGPU overhead**.

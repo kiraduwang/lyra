@@ -1,3 +1,5 @@
+> Historical reference only. LYRAV5 supersedes these instructions. Follow AGENTS.md and RESUME.md for active production.
+
 # Antigravity Handoff — Lyra Setup B (Lyra's Soul + Colab L4 ACE-Step 1.5 `lego` + Live REAPER MCP)
 
 > **Token Discipline Rule:** All core **Lyra's Soul** code, tests, and the Colab ACE-Step 1.5 REST client are ALREADY written in this ZIP. Do NOT rewrite existing working files from scratch, do NOT burn tokens editing Rust/GPUI, and do NOT spend Astra calls until the 8-bar Setup B verification passes and I give **GO**.

@@ -1,4 +1,8 @@
-# Lyra — Permanent Agent Rules, Skills & Engineering Standards
+# LYRAV5 agent rules
+
+LYRAV5 is the primary headless pipeline on main. Read RESUME.md, memory/RESUME.md, decisions.md and AGENTS.md first. Preserve Cera Negra V3 originals. Keep Lyra's Soul 3.0.0 and local DSP. Use the splitter venv directly and existing scripts. No bare Python, inline PowerShell Python or dependency sync. Keep lyra-ui frozen and do not rebuild lyra.exe. Astra Studio is retired. Require approval for downloads, installations, remote listening, Colab L4/A100 jobs and LoRA training. No paid Cloud Run.
+
+Use native mastering until REAPER meets the true-peak gate. Require enforce_publish_gate, write-once run records, one GPU job per approved invocation and explicit rights clearance for dataset winners. Keep generated media, ledgers and credentials local.
 
 Read and follow these rules on every session (Antigravity, Gemini, Codex/Astra, Claude, or any subagent).
 
@@ -10,7 +14,7 @@ Read and follow these rules on every session (Antigravity, Gemini, Codex/Astra, 
 ## 2. Lyra Architecture & UX Rules
 - **Clean Dark GPUI Only:** No Liquid Glass. Zero dead, fake, or unwired buttons—every visible control must perform real work.
 - **Low Footprint:** Keep idle RAM low, idle CPU near 0% (pause animations when paused/minimized), lock-free zero-allocation audio callbacks, and `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so no console window pops up.
-- **Desktop Shortcut & Detached Launch Standing Rule:** Whenever rebuilding `target/release/lyra.exe`, automatically update the user's Desktop `Lyra.lnk` shortcut with `crates/lyra-ui/assets/icon.ico` and relaunch without asking. Always launch Lyra detached outside the shell job object via `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '<lyra.exe>'; CurrentDirectory = '<repo>' }` (never plain `Start-Process` or `explorer.exe` inside a short-lived shell command, which closes child GUI processes on exit), and verify `Get-Process lyra` (`MainWindowTitle = Lyra`) in a separate follow-up call.
+- Desktop release procedures are suspended for LYRAV5.
 - **Google AI Pro Colab Budget:** If using Colab L4 GPU (`200 CU/mo`, `$0` overage), enforce a hard 50% safety cap (`100 CU/mo`). Do not spin up paid Cloud Run billing.
 
 ## 3. Strict Division of Duties & Permanent Composer Brain Law (`crates/lyra-composer/src/producer.md`)
@@ -30,7 +34,7 @@ Read and follow these rules on every session (Antigravity, Gemini, Codex/Astra, 
 - **Prompt Refinement Skills:** `~/.gemini/config/skills/reframe/SKILL.md` and `~/.gemini/config/skills/sharpen/SKILL.md` (from official `cursor/plugins` `pstack`, MIT). Use `reframe` + `sharpen` when translating rough ideas into high-precision engineering prompts.
 - **Composer Skill:** `crates/lyra-composer/src/producer.md` (synced with `~/.codex/skills/lyra-compose/SKILL.md`).
 - **Audio Audition Skill:** `~/.gemini/config/skills/audio-studio-player/SKILL.md`.
-- **Trust But Verify:** Never accept claims or metric JSON files at face value—verify rendered WAVs (non-silent, clean dynamics, actual musical sound), `cargo test --workspace`, `cargo build --release`, and `scripts/pre-push-audit.ps1`.
+- **Trust But Verify:** Never accept claims or metric JSON files at face value—verify rendered WAVs (non-silent, clean dynamics, actual musical sound), `cargo test --workspace`, `scripts/verify-lyras-soul.ps1`, and `scripts/pre-push-audit.ps1`.
 
 ## New-song production gates after JUDICIUM
 - Read memory/RESUME.md for the latest findings. Start with one original motif, a contrasting answer and one peak. Write space into the score. Audition real raw phrases. Never use a low-detail SFZ mockup as the default full orchestra or send a rigid MIDI guide through a full cover by default.

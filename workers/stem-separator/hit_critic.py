@@ -17,6 +17,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+PIPELINE_VERSION = "LYRAV5"
 SR = 44100
 
 
@@ -512,7 +513,7 @@ def write_run_manifest(root, run_id, report):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
         raise ValueError("invalid run ID")
     path = Path(root) / "runs" / run_id / "manifest.json"
-    encoded = json.dumps(dict(report, run_id=run_id), allow_nan=False, indent=2)
+    encoded = json.dumps(dict(report, run_id=run_id, pipeline=PIPELINE_VERSION), allow_nan=False, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as stream:
         stream.write(encoded)
@@ -554,16 +555,18 @@ def _offline_benchmark() -> int:
     parser.add_argument("premaster", type=Path)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--output", type=Path, help="Save a passing WAV only, never overwrite")
+    parser.add_argument("--ceiling", type=float, default=-1.20)
+    parser.add_argument("--section-end-sec", type=float)
     parser.add_argument("--intro-end-sec", type=float)
     parser.add_argument("--climax-start-sec", type=float)
     parser.add_argument("--target-lufs", type=float, default=-9.5)
     args = parser.parse_args()
     options = dict(target_lufs=args.target_lufs, intro_end_sec=args.intro_end_sec,
-                   climax_start_sec=args.climax_start_sec)
+                   climax_start_sec=args.climax_start_sec, section_end_sec=args.section_end_sec)
     before = enforce_publish_gate(args.baseline, **options)
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "benchmark.wav"
-        apply_impact_master_bus(args.premaster, output, target_lufs=args.target_lufs)
+        apply_impact_master_bus(args.premaster, output, target_lufs=args.target_lufs, true_peak_dbtp=args.ceiling)
         after = enforce_publish_gate(output, **options)
         if args.output and after["passed"]:
             import shutil

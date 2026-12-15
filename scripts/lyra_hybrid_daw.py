@@ -1,16 +1,4 @@
-"""Lyra Hybrid AI DAW Orchestrator — Path A (ACE-Music-V1-Flash) + Path B (DAW v2) + Autonomous Hit Critic.
-
-Architecture:
-  Phase 1: Creative Brief -> `exports/hybrid_plan.json` (local `lyra_ace_brief.py` when `--skip-astra`,
-           or ultra-lean Astra Call 1 text brief).
-  Phase 2: Native full-band + vocal audio generation via `ACE-Music-V1-Flash` (`ace_engine.py`).
-  Phase 3: Studio 6-stem deconstruction (`htdemucs_6s`) & bleed restoration (`stem_cleaner.py`).
-  Phase 4: Autonomous Self-Improving DAW v2 Mix Loop (`hit_critic.py` -> `score_engine._polish_mix_stems`
-           + `_render_transitions` -> EBU R128 mastering -> monotonic Hit-DNA ratchet, 0 Astra tokens).
-           When Astra is enabled, runs ultra-lean Call 2 audio-token council critique (+ optional 1-shot repaint).
-  Phase 5: Publishes complete Lyra DAW multitrack session (`exports/session-<ns>/`) with `Lyra.rpp`,
-           `session.json`, live spectrogram, A/B `before` link, `meter.json`, and `exports/current.txt`.
-"""
+"""LYRAV5 headless production pipeline with Lyra's Soul, gated mastering and optional Colab generation."""
 from __future__ import annotations
 
 import argparse
@@ -1280,7 +1268,8 @@ def _finish_intact(takes, args, plan, work_dir, title, bpm, key):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Lyra Next-Gen Hybrid AI DAW Orchestrator.")
+    parser = argparse.ArgumentParser(description="LYRAV5 headless production pipeline")
+    parser.add_argument("--version", action="version", version=hit_critic.PIPELINE_VERSION)
     parser.add_argument(
         "--brief",
         default="Radio-ready dark pop rock and Mozart Dies Irae orchestral anthem combining Taylor Swift anthemic chorus hooks, The Weeknd synth groove, and Persona heavy guitar riffs with soaring choir + lead vocals over the full band.",

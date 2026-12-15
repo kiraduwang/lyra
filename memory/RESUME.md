@@ -1,18 +1,20 @@
-# Lyra production handoff
+# LYRAV5 production handoff
 
-## v5 headless production
+## LYRAV5 headless production
+- Use LYRAV5 on main with Lyra's Soul 3.0.0. The preferred baseline is `exports/cera-negra-v3/Cera Negra V3 - LYRAV5 Native.wav`. Kevin prefers this print overall and flagged guitar quality and abrupt later transitions. No song edits requested.
+- Native target −1.20 dBTP measured −9.58 LUFS, −1.25 dBTP, low correlation 0.9998 and 13.21 dB lift through bar 16 excluding the tail.
 - Cera Negra V3 remains the sole active song. Originals unchanged. No live generation, paid jobs, installs or remote listening. Keep Soul v3 and the desktop unchanged.
 - Use enforce_publish_gate for final stereo prints. Missing onset, grid or automation evidence is advisory. Exhausted unverified MIDI blocks rendering. Run manifests are write-once. Only human-approved rights-cleared winners qualify for the local LoRA ledger export.
 - Internal bars are zero-based and half-open. CLI repaint bars are one-based inclusive. Cell 3 caches repaint keys for the gateway process lifetime. Repaint allows two retries, a 300 s polling budget and one GPU job. Restarting loses the cache. LoRA training, activation and live repaint remain unverified and require approval.
 - Cera native targets −1.05 and −1.20 measured −1.10 and −1.25 dBTP. At matched loudness native reached −9.48 LUFS and −1.17 dBTP. The REAPER float comparison reached −9.51 LUFS and +3.76 dBTP, rejected. Do not publish the REAPER print. Musical windows end at 24.48 s. Guitar/choir masking advisory covers 2.2 seconds.
-- Isolated REAPER profile indexed TDR Nova 2.2.3 and Kotelnikov 1.6.7. The generated two-item template passed impulse PDC at 0 ms with nonzero residual. Rescan VST paths in the main profile before use. Review limiter settings before any tone decision.
+- Isolated REAPER profile indexed TDR Nova 2.2.3 and Kotelnikov 1.6.7. The generated two-item template passed impulse PDC at 0 ms with nonzero residual. The main REAPER cache also lists both plugins. A one-second template render completed in that profile. Review limiter settings before any tone decision.
 - Offline verification passed 72 pytest tests, 16 Rust tests and zero leaks. One live Rust test ignored.
 
 
 Read RESUME.md, decisions.md and AGENTS.md. Cera Negra V3 is the sole active song. Keep audio, sessions, credentials and endpoints local.
 
-- The current audition is `exports/cera-negra-v3/Cera Negra V3 - Lyra v4 Master.wav`, printed from the existing mix with the native impact bus. Keep the original WAV and RPP intact. The RPP still references the original master.
-- Identical gate windows (0–6.12 s and 18.36 s through the tail) give original → v4 low correlation 0.9943 → 0.9998, loudness -9.54 → -9.52 LUFS, true peak -1.24 → -1.05 dBTP and lift 12.39 → 13.26 dB. New Side/Mid 0.210 → 0.646. Onset error unavailable. User listening decision pending.
+- The earlier audition was `exports/cera-negra-v3/Cera Negra V3 - Lyra v4 Master.wav`, printed from the existing mix with the native impact bus. Keep the original WAV and RPP intact. The RPP still references the original master.
+- Identical gate windows (0–6.12 s and 18.36 s through the tail) give original → v4 low correlation 0.9943 → 0.9998, loudness -9.54 → -9.52 LUFS, true peak -1.24 → -1.05 dBTP and lift 12.39 → 13.26 dB. New Side/Mid 0.210 → 0.646. Onset error unavailable. The LYRAV5 native print supersedes this audition.
 - The Colab gateway retains both HTTP 409 model guards. Cell 3 enables both CPU offloads below 40 GiB and disables both at or above 40 GiB. Syntax and simulated 24/40/80 GiB branches passed locally. Restart on Colab only with authorization.
 
 

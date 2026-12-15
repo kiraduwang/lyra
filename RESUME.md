@@ -1,17 +1,19 @@
-# Lyra v5 headless pipeline
+# LYRAV5 headless pipeline
 
-## v5 headless production
+## LYRAV5 headless production
+- Use LYRAV5 on main with Lyra's Soul 3.0.0. The preferred baseline is `exports/cera-negra-v3/Cera Negra V3 - LYRAV5 Native.wav`. Kevin prefers this print overall and flagged guitar quality and abrupt later transitions. No song edits requested.
+- Native target −1.20 dBTP measured −9.58 LUFS, −1.25 dBTP, low correlation 0.9998 and 13.21 dB lift through bar 16 excluding the tail.
 - Cera Negra V3 remains the sole active song. Originals unchanged. No live generation, paid jobs, installs or remote listening. Keep Soul v3 and the desktop unchanged.
 - Use enforce_publish_gate for final stereo prints. Missing onset, grid or automation evidence is advisory. Exhausted unverified MIDI blocks rendering. Run manifests are write-once. Only human-approved rights-cleared winners qualify for the local LoRA ledger export.
 - Internal bars are zero-based and half-open. CLI repaint bars are one-based inclusive. Cell 3 caches repaint keys for the gateway process lifetime. Repaint allows two retries, a 300 s polling budget and one GPU job. Restarting loses the cache. LoRA training, activation and live repaint remain unverified and require approval.
 - Cera native targets −1.05 and −1.20 measured −1.10 and −1.25 dBTP. At matched loudness native reached −9.48 LUFS and −1.17 dBTP. The REAPER float comparison reached −9.51 LUFS and +3.76 dBTP, rejected. Do not publish the REAPER print. Musical windows end at 24.48 s. Guitar/choir masking advisory covers 2.2 seconds.
-- Isolated REAPER profile indexed TDR Nova 2.2.3 and Kotelnikov 1.6.7. The generated two-item template passed impulse PDC at 0 ms with nonzero residual. Rescan VST paths in the main profile before use. Review limiter settings before any tone decision.
+- Isolated REAPER profile indexed TDR Nova 2.2.3 and Kotelnikov 1.6.7. The generated two-item template passed impulse PDC at 0 ms with nonzero residual. The main REAPER cache also lists both plugins. A one-second template render completed in that profile. Review limiter settings before any tone decision.
 - Offline verification passed 72 pytest tests, 16 Rust tests and zero leaks. One live Rust test ignored.
 
 - The Colab gateway retains both HTTP 409 model guards. Cell 3 enables both CPU offloads below 40 GiB and disables both at or above 40 GiB. Syntax and simulated 24/40/80 GiB branches passed locally. Restart on Colab only with authorization.
 
 
-Read `RESUME.md` and `decisions.md` at the start of every Lyra session, followed by `AGENTS.md` and only the files needed for the job. Before stopping, update both root files in place and commit only those documents unless instructed otherwise. Keep this file under 150 lines. Archive superseded work outside this summary. Do not use `ledger/`.
+Read `RESUME.md`, `memory/RESUME.md` and `decisions.md` at the start of every Lyra session, followed by `AGENTS.md` and only the files needed for the job. Before stopping, update both root files in place and commit only those documents unless instructed otherwise. Keep this file under 150 lines. Archive superseded work outside this summary. Do not use `ledger/`.
 
 ## Current system architecture (Lyra's Soul v3.0.0)
 - **Lyra's Soul (`workers/stem-separator/lyras_soul.json` + `lyras_soul.py`):**
@@ -27,10 +29,10 @@ Read `RESUME.md` and `decisions.md` at the start of every Lyra session, followed
 
 ## Current session — Cera Negra V3
 - Open `exports/cera-negra-v3/Cera Negra V3.RPP` in REAPER. Six items start at zero, 48 kHz stereo, 25.58 s. The 16-bar grid uses 1.53 s per bar (4/4, 156.862745 BPM). Markers use zero-based plan times. The full master plays alone. Mute it before unmuting the five rendered stems, trimmed by 20 dB each because the raw sum peaks at +15.52 dBFS. The stems precede mix and mastering processing.
-- The current audition is `exports/cera-negra-v3/Cera Negra V3 - Lyra v4 Master.wav`, printed from the existing mix with the native impact bus. Keep the original WAV and RPP intact. The RPP still references the original master.
-- Identical gate windows (0–6.12 s and 18.36 s through the tail) give original → v4 low correlation 0.9943 → 0.9998, loudness -9.54 → -9.52 LUFS, true peak -1.24 → -1.05 dBTP and lift 12.39 → 13.26 dB. New Side/Mid 0.210 → 0.646. Onset error unavailable. User listening decision pending.
+- The earlier audition was `exports/cera-negra-v3/Cera Negra V3 - Lyra v4 Master.wav`, printed from the existing mix with the native impact bus. Keep the original WAV and RPP intact. The RPP still references the original master.
+- Identical gate windows (0–6.12 s and 18.36 s through the tail) give original → v4 low correlation 0.9943 → 0.9998, loudness -9.54 → -9.52 LUFS, true peak -1.24 → -1.05 dBTP and lift 12.39 → 13.26 dB. New Side/Mid 0.210 → 0.646. Onset error unavailable. The LYRAV5 native print supersedes this audition.
 - V3 uses the revised Dopamina guitar phrases and Dies Irae choir with overlapping leads. See `revision.json`, `dossier.json`, `checks.json` and `metrics.json`. Reported strong-beat clashes are Guitar vs Choir 0/22 and Choir vs Guitar 1/22 (V2 3/24 each). Both checks pass with a pre-drop warning. The verification score has empty tracks while the render applies gain arcs. V3 master RMS falls from -14.45 to -24.39 dBFS over plan windows 10.5–10.9 and 11.5–11.9.
-- Verified REAPER 7.86 and uv/uvx 0.13.15. Installed TwelveTake 1.13.0 Lua bridge and autostart after PyPI SHA-256 comparison, bundled script comparison and Defender scan. Codex already had project-only paths and actions disabled. Read project summary and all six items through MCP. GitHub CLI read access to private origin verified. No push.
+- Verified REAPER 7.86 and uv/uvx 0.13.15. Installed TwelveTake 1.13.0 Lua bridge and autostart after PyPI SHA-256 comparison, bundled script comparison and Defender scan. Codex already had project-only paths and actions disabled. Read project summary and all six items through MCP. GitHub main is the shared LYRAV5 branch.
 - Use the headless Lyra pipeline with Soul v3. Keep Astra Studio retired.
 - Revision CLI is now tracked. Local producer note remains separate.
 

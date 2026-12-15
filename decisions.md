@@ -1,11 +1,13 @@
-# Lyra Decisions
+# LYRAV5 Decisions
 
-## v5 headless production
+## LYRAV5 headless production
+- Use LYRAV5 on main with Lyra's Soul 3.0.0. The preferred baseline is `exports/cera-negra-v3/Cera Negra V3 - LYRAV5 Native.wav`. Kevin prefers this print overall and flagged guitar quality and abrupt later transitions. No song edits requested.
+- Native target −1.20 dBTP measured −9.58 LUFS, −1.25 dBTP, low correlation 0.9998 and 13.21 dB lift through bar 16 excluding the tail.
 - Cera Negra V3 remains the sole active song. Originals unchanged. No live generation, paid jobs, installs or remote listening. Keep Soul v3 and the desktop unchanged.
 - Use enforce_publish_gate for final stereo prints. Missing onset, grid or automation evidence is advisory. Exhausted unverified MIDI blocks rendering. Run manifests are write-once. Only human-approved rights-cleared winners qualify for the local LoRA ledger export.
 - Internal bars are zero-based and half-open. CLI repaint bars are one-based inclusive. Cell 3 caches repaint keys for the gateway process lifetime. Repaint allows two retries, a 300 s polling budget and one GPU job. Restarting loses the cache. LoRA training, activation and live repaint remain unverified and require approval.
 - Cera native targets −1.05 and −1.20 measured −1.10 and −1.25 dBTP. At matched loudness native reached −9.48 LUFS and −1.17 dBTP. The REAPER float comparison reached −9.51 LUFS and +3.76 dBTP, rejected. Do not publish the REAPER print. Musical windows end at 24.48 s. Guitar/choir masking advisory covers 2.2 seconds.
-- Isolated REAPER profile indexed TDR Nova 2.2.3 and Kotelnikov 1.6.7. The generated two-item template passed impulse PDC at 0 ms with nonzero residual. Rescan VST paths in the main profile before use. Review limiter settings before any tone decision.
+- Isolated REAPER profile indexed TDR Nova 2.2.3 and Kotelnikov 1.6.7. The generated two-item template passed impulse PDC at 0 ms with nonzero residual. The main REAPER cache also lists both plugins. A one-second template render completed in that profile. Review limiter settings before any tone decision.
 - Offline verification passed 72 pytest tests, 16 Rust tests and zero leaks. One live Rust test ignored.
 
 
@@ -24,11 +26,11 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 - Require correlation >= 0.98, target ±0.5 LUFS, true peak <= -1 dBTP, lift >= 2.5 dB, increasing Side/Mid and absolute onset error <20 ms when supplied.
 
 ## Pending User Choices
-- Review the Cera Negra v4 master against its original V3 master before expansion. Keep both leads overlapping. Evaluate the remaining Choir vs Guitar clash (1/22), the pre-drop and the narrower peak by ear. Keep the 16-bar V3 master and original stems intact.
+- Keep the LYRAV5 native print as the reference until further direction. Keep both leads overlapping. Evaluate the remaining Choir vs Guitar clash (1/22), the pre-drop and the narrower peak by ear. Keep the 16-bar V3 master and original stems intact.
 
 ## Cera Negra workflow
 - Use the V3 RPP master alone for the reference. Switch to the five trimmed stems for editing. The raw sum exceeds full scale and omits downstream processing. Keep the stock FX template separate.
-- Use the Lyra v5 headless pipeline and Lyra's Soul v3. Astra Studio is retired from this workflow. Keep direct REAPER control project-scoped with TwelveTake 1.13.0 and arbitrary actions disabled.
+- Use the LYRAV5 headless pipeline and Lyra's Soul v3. Astra Studio is retired from this workflow. Keep direct REAPER control project-scoped with TwelveTake 1.13.0 and arbitrary actions disabled.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.

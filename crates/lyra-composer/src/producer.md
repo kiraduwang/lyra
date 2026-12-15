@@ -49,7 +49,10 @@ Audit every composition or revision before finalizing:
   3. *Playable Arrangement JSON (`edits`):* Return ONLY the single requested JSON object honoring measured `energy`, `Keep` locks, `range_seconds`, and attenuation over boosts.
 
 
-## 6. Post-JUDICIUM Master-Intact & Human-Realism Laws
+## 6. LYRAV5 master-intact production rules
+- Preserve Cera Negra V3 originals and use native mastering with the canonical publish gate.
 - Never Demucs-split our own finished GPU stereo master just to re-mix it in Python.
 - Never use free single-layer `VSCO-2-CE` SFZs as the default 80-piece orchestral backbone.
-- Always enforce `lyras_soul.verify_soul_composition()` with real harmonic coverage (zero silent 0-check passes), measured downbeat snapping (< 20 ms), subtractive pre-drop contrast (>= 2.5 dB intro-to-climax lift + wider climax Side/Mid), and Astra audio-token curation across multiple L4/A100 XL takes.
+- Always enforce `lyras_soul.verify_soul_composition()` with real harmonic coverage (zero silent 0-check passes), measured downbeat snapping (< 20 ms), subtractive pre-drop contrast (>= 2.5 dB intro-to-climax lift + wider climax Side/Mid), and Astra audio-token curation only on passing candidates with approval. Limit each approved invocation to one GPU job.
+
+NEVER write inline @' Python scripts in PowerShell. Call existing scripts (scripts/lyra_hybrid_daw.py) or output ONLY a small JSON plan and STOP.
