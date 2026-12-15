@@ -1,9 +1,14 @@
 # LYRAV5 Decisions
 
+## LEVITICO | Phase A
+- Local prep completed. Preserve Cera Negra V3 as the baseline. Next brief is LEVITICO, instrumental gothic corrido-symphonic with Latin choir, using Dopamina and Mozart's Dies Irae as references. Await genre confirmation, trained checkpoint directory and explicit GO before Phase B.
+- Local ceranegra_v1 dataset contains 45 verified 48 kHz stereo PCM24 clips from eight Opus sources, 1515.834 s. Decoded with 4 dB attenuation and split at 35 s. Default instrumental labels and fallback tempo/key estimates require review. No upload, training, or remote calls performed.
+- Main REAPER impulse passed at 0 ms and 0.1344 peak residual. Matched wet print still fails true peak. Notebook cell 5 writes an evaluation plan only. Confirm INT8 is off and run an actual four-seed blind comparison before selecting an adapter.
+
 ## LYRAV5 headless production
 - Use LYRAV5 on main with Lyra's Soul 3.0.0. The preferred baseline is `exports/cera-negra-v3/Cera Negra V3 - LYRAV5 Native.wav`. Kevin prefers this print overall and flagged guitar quality and abrupt later transitions. No song edits requested.
 - Native target −1.20 dBTP measured −9.58 LUFS, −1.25 dBTP, low correlation 0.9998 and 13.21 dB lift through bar 16 excluding the tail.
-- Cera Negra V3 remains the sole active song. Originals unchanged. No live generation, paid jobs, installs or remote listening. Keep Soul v3 and the desktop unchanged.
+- Cera Negra V3 remains the protected baseline. Originals unchanged. No live generation, paid jobs, installs or remote listening. Keep Soul v3 and the desktop unchanged.
 - Use enforce_publish_gate for final stereo prints. Missing onset, grid or automation evidence is advisory. Exhausted unverified MIDI blocks rendering. Run manifests are write-once. Only human-approved rights-cleared winners qualify for the local LoRA ledger export.
 - Internal bars are zero-based and half-open. CLI repaint bars are one-based inclusive. Cell 3 caches repaint keys for the gateway process lifetime. Repaint allows two retries, a 300 s polling budget and one GPU job. Restarting loses the cache. LoRA training, activation and live repaint remain unverified and require approval.
 - Cera native targets −1.05 and −1.20 measured −1.10 and −1.25 dBTP. At matched loudness native reached −9.48 LUFS and −1.17 dBTP. The REAPER float comparison reached −9.51 LUFS and +3.76 dBTP, rejected. Do not publish the REAPER print. Musical windows end at 24.48 s. Guitar/choir masking advisory covers 2.2 seconds.
