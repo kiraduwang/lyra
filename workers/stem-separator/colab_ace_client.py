@@ -14,6 +14,8 @@ Zero hardcoded URLs or credentials.
 from __future__ import annotations
 
 import base64
+import hashlib
+from lora_client import load_lora, get_lora_status, prepend_trigger
 import json
 import os
 import urllib.error
@@ -200,6 +202,11 @@ def build_task_payload(
         else:
             raise ValueError("task_type='extract' requires lego_track or instruction.")
 
+    if task == "repaint":
+        identity = [hashlib.sha256(base64.b64decode(payload["src_audio_b64"])).hexdigest(),
+                    payload["repainting_start"], payload["repainting_end"], payload["seed"],
+                    payload.get("model", ""), payload["caption"]]
+        payload["idempotency_key"] = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     return payload
 
 
@@ -286,19 +293,22 @@ def run_ace_task_async(
 
     root = get_ace_url(base_url)
     hdrs = _auth_headers(api_token)
-    try:
-        _, sub_body, _ = _http_json(f"{root}/lyra_submit", payload=payload, timeout_secs=60, headers=hdrs)
-    except RuntimeError as exc:
-        if "HTTP 404" in str(exc):
-            return run_ace_task(
-                out_wav=out_wav,
-                payload=payload,
-                base_url=base_url,
-                endpoint="/lyra_generate",
-                timeout_secs=timeout_secs,
-                api_token=api_token,
-            )
-        raise
+    repaint = payload.get("task_type") == "repaint"
+    if repaint and not payload.get("idempotency_key"):
+        raise ValueError("repaint requires idempotency key")
+    max_retries = 2 if repaint else 0
+    for attempt in range(max_retries + 1):
+        try:
+            _, sub_body, _ = _http_json(f"{root}/lyra_submit", payload=payload, timeout_secs=60, headers=hdrs)
+            break
+        except (RuntimeError, TimeoutError) as exc:
+            if not repaint and "HTTP 404" in str(exc):
+                return run_ace_task(out_wav=out_wav, payload=payload, base_url=base_url,
+                                    endpoint="/lyra_generate", timeout_secs=timeout_secs, api_token=api_token)
+            if attempt == max_retries or "HTTP 4" in str(exc):
+                raise
+    if repaint:
+        timeout_secs = min(timeout_secs, 300)
     sub_j = json.loads(sub_body.decode("utf-8", errors="replace"))
     task_id = sub_j.get("task_id")
     if not task_id:
@@ -307,7 +317,7 @@ def run_ace_task_async(
     deadline = time.time() + timeout_secs
     while time.time() < deadline:
         status, body, headers = _http_json(
-            f"{root}/lyra_poll/{task_id}", payload=None, timeout_secs=60, headers=hdrs
+            f"{root}/lyra_poll/{task_id}", payload=None, timeout_secs=min(60, max(.01, deadline-time.time())), headers=hdrs
         )
         ctype = (headers.get("Content-Type") or headers.get("content-type") or "").lower()
         if "audio/" in ctype or body[:4] == b"RIFF":

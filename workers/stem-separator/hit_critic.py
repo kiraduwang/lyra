@@ -66,7 +66,7 @@ def _stereo_corr_below(audio: np.ndarray, cutoff_hz: float = 140.0) -> float:
 def run_audio_regression_gate(
     master_wav: Path, target_lufs: float = -9.5,
     intro_end_sec: float | None = None, climax_start_sec: float | None = None,
-    onset_error_ms: float | None = None,
+    onset_error_ms: float | None = None, section_end_sec: float | None = None,
 ) -> dict[str, Any]:
     """Measure the delivered stereo file. Default to the first and last quarters."""
     failures = []
@@ -77,7 +77,8 @@ def run_audio_regression_gate(
             raise ValueError("expected finite stereo audio")
         a = len(x) // 4 if intro_end_sec is None else round(intro_end_sec * sr)
         b = 3 * len(x) // 4 if climax_start_sec is None else round(climax_start_sec * sr)
-        if not 0 < a <= b < len(x) or not math.isfinite(target_lufs):
+        end = len(x) if section_end_sec is None else round(section_end_sec * sr)
+        if not 0 < a <= b < end <= len(x) or not math.isfinite(target_lufs):
             raise ValueError("invalid section bounds or loudness target")
 
         def section(z):
@@ -87,7 +88,7 @@ def run_audio_regression_gate(
             return _db(float(np.sqrt(np.mean(z*z)))), float(np.std(side) / np.std(mid))
 
         intro, w0 = section(x[:a])
-        peak, w1 = section(x[b:])
+        peak, w1 = section(x[b:end])
         low = signal.sosfiltfilt(signal.butter(4, 140, fs=sr, output="sos"), x, axis=0)
         if np.min(np.std(low, axis=0)) < 1e-10:
             raise ValueError("undefined low-band correlation")
@@ -473,6 +474,76 @@ def propose_mix_upgrades(
     return nxt, fixes
 
 
+def verify_repaint_acceptance(source, candidate, start_sec, end_sec, xfade=0.05, **kwargs):
+    old, sr = sf.read(source, always_2d=True)
+    new, rate = sf.read(candidate, always_2d=True)
+    failures = []
+    a, b = round(start_sec*sr), round(end_sec*sr)
+    if rate != sr or new.shape != old.shape or not 0 <= a < b <= len(old) or xfade < 0:
+        failures.append("length_rate_or_range")
+    else:
+        margin = round(xfade*sr)
+        left, right = max(0, a-margin), min(len(old), b+margin)
+        diff = new-old
+        if np.max(abs(np.concatenate((diff[:left], diff[right:]))), initial=0) > 1e-6:
+            failures.append("outside_null")
+        for i in (left, a, b, right):
+            if 0 < i < len(new):
+                local = np.diff(new[max(0,i-256):i+256], axis=0)
+                if max(abs(new[i]-new[i-1])) > max(.08, 8*np.median(abs(local))):
+                    failures.append("seam")
+                    break
+    return enforce_publish_gate(candidate, extra_failures=failures, **kwargs)
+
+
+class CircuitBreaker:
+    def __init__(self):
+        self.counts = {}
+
+    def strike(self, error_type, failing_gate):
+        key = (error_type, failing_gate)
+        self.counts[key] = self.counts.get(key, 0) + 1
+        if self.counts[key] >= 2:
+            raise RuntimeError(f"Pipeline halted\nError: {error_type}\nGate: {failing_gate}\nIdentical failures: 2\nInspect manifest before retrying")
+
+
+def write_run_manifest(root, run_id, report):
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+        raise ValueError("invalid run ID")
+    path = Path(root) / "runs" / run_id / "manifest.json"
+    encoded = json.dumps(dict(report, run_id=run_id), allow_nan=False, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(encoded)
+    return path
+
+
+def enforce_publish_gate(master_wav, target_lufs=-9.5, intro_end_sec=None, climax_start_sec=None,
+                         onset_error_ms=None, *, beat_grid_verified=False, automation_verified=False,
+                         soul_report=None, advisories=(), reference_audio=None, stem_wavs=None,
+                         section_end_sec=None, extra_failures=()):
+    result = run_audio_regression_gate(master_wav, target_lufs, intro_end_sec, climax_start_sec,
+                                       onset_error_ms, section_end_sec)
+    failures = result["failures"] + list(extra_failures)
+    if soul_report is not None and (soul_report.get("hard_failure") or not soul_report.get("passed")):
+        failures.append("soul_repair_exhausted_unverified_midi")
+    complete = dict(onset_measured="onset_error_ms" in result["metrics"],
+                    beat_grid_verified=bool(beat_grid_verified), automation_verified=bool(automation_verified))
+    notes = list(advisories) + ["unverified_" + k for k, v in complete.items() if not v]
+    if reference_audio:
+        from reference_anchor import compute_reference_dna_profile
+        ref = compute_reference_dna_profile(reference_audio)
+        actual = compute_reference_dna_profile(master_wav)
+        notes.append({"reference_dna_delta": {k: (np.asarray(actual[k])-ref[k]).tolist() for k in ref}})
+    if stem_wavs:
+        from lyras_soul import detect_stem_masking_collisions
+        notes.extend(detect_stem_masking_collisions(stem_wavs))
+    return dict(verdict="FAIL" if failures else "PASS", hard_failures=failures,
+                musical_advisories=notes, measurement_completeness=complete,
+                metrics=result["metrics"], passed=not failures, failures=failures)
+
+
 def _offline_benchmark() -> int:
     """Compare an existing master with one fresh print from its premaster."""
     import argparse
@@ -489,11 +560,11 @@ def _offline_benchmark() -> int:
     args = parser.parse_args()
     options = dict(target_lufs=args.target_lufs, intro_end_sec=args.intro_end_sec,
                    climax_start_sec=args.climax_start_sec)
-    before = run_audio_regression_gate(args.baseline, **options)
+    before = enforce_publish_gate(args.baseline, **options)
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "benchmark.wav"
         apply_impact_master_bus(args.premaster, output, target_lufs=args.target_lufs)
-        after = run_audio_regression_gate(output, **options)
+        after = enforce_publish_gate(output, **options)
         if args.output and after["passed"]:
             import shutil
             with output.open("rb") as src, args.output.open("xb") as dest:

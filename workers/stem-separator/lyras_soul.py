@@ -370,6 +370,34 @@ def _measure_contrary_motion(upper_notes: list[dict[str, Any]], lower_notes: lis
     return (contrary_or_oblique / float(total_moves), total_moves)
 
 
+def detect_stem_masking_collisions(stem_wavs, band_hz=(1000, 4000)):
+    import soundfile as sf
+    from itertools import combinations
+    from scipy import signal
+    levels = {}
+    for name, wav in stem_wavs.items():
+        x, sr = sf.read(wav, always_2d=True)
+        y = signal.sosfiltfilt(signal.butter(4, band_hz, "bandpass", fs=sr, output="sos"), x.mean(axis=1))
+        hop = sr//10
+        frames = y[:len(y)//hop*hop].reshape(-1, hop)
+        levels[name] = 10*np.log10(1e-15+np.mean(frames**2, axis=1))
+    result = []
+    for a, b in combinations(levels, 2):
+        n = min(len(levels[a]), len(levels[b]))
+        x, y = levels[a][:n], levels[b][:n]
+        hits = np.flatnonzero((np.minimum(x,y)>-40) & (abs(x-y)<6))
+        if len(hits):
+            result.append(dict(masking=[a,b], seconds=len(hits)/10, first_sec=float(hits[0])/10,
+                               advice="Try a Mid pocket or pass the lead between voices"))
+    return result
+
+
+def require_verified_midi(report):
+    if not report.get("passed"):
+        report["hard_failure"] = "soul_repair_exhausted_unverified_midi"
+    return report
+
+
 def verify_soul_composition(
     mix_plan: dict[str, Any],
     dossier: dict[str, Any],

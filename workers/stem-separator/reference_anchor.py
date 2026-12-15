@@ -25,6 +25,21 @@ _PITCH_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
 _STEM_NAMES = ("Vocals", "Guitar", "Bass", "Drums", "Piano", "Other")
 
 
+def compute_reference_dna_profile(path):
+    x, sr = sf.read(path, always_2d=True)
+    if sr <= 14000 or len(x) < 64 or not np.isfinite(x).all():
+        raise ValueError("invalid reference")
+    def power(z):
+        return float(10*np.log10(max(1e-15, np.mean(z*z))))
+    level = power(x)
+    tilt = []
+    for freq, mode in [(140,"lowpass"), ((140,500),"bandpass"), ((1000,4000),"bandpass"), (7000,"highpass")]:
+        filt = signal.butter(4, freq, mode, fs=sr, output="sos")
+        tilt.append(power(signal.sosfiltfilt(filt, x, axis=0))-level)
+    return dict(tilt_db=tilt, crest_db=float(20*np.log10(max(1e-12, abs(x).max()))-level),
+                quarters_db=[power(z)-level for z in np.array_split(x, 4)])
+
+
 def _clean_slug(name: str) -> str:
     low = name.lower()
     for needle, label in [

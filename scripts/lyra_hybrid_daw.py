@@ -40,6 +40,7 @@ for _p in (str(SCRIPTS_DIR), str(WORKERS_DIR)):
 import ace_engine  # noqa: E402
 import colab_ace_client  # noqa: E402
 import hit_critic  # noqa: E402
+from timebase import TimeRange, measure_onset_deviation_ms
 import lyras_soul  # noqa: E402
 import theory_arranger  # noqa: E402
 from astra_daw import find_models_dir, find_py_exe, measure_audio  # noqa: E402
@@ -393,19 +394,17 @@ def _detect_downbeat_snap_secs(wav_path: Path, fallback_bpm: float, target_bar: 
 
 def _repaint_payload(args: argparse.Namespace) -> dict[str, Any]:
     """One-based inclusive bars in 4/4. The API uses an exclusive end time."""
-    match = re.fullmatch(r"([1-9]\d*)-([1-9]\d*)", args.repaint_bars)
-    if not match or not math.isfinite(args.bpm) or args.bpm <= 0:
-        raise ValueError("Expected positive BPM and bars such as 5-8")
-    first, last = map(int, match.groups())
+    span = TimeRange.parse(args.repaint_bars, args.bpm)
+    first, last = span.start_bar + 1, span.end_bar
     src = args.repaint_src
     info = sf.info(src)
     bar = 240.0 / args.bpm
     if info.format not in {"WAV", "WAVEX", "RF64"} or first > last or last * bar > info.duration + 1/info.samplerate:
         raise ValueError("Repaint interval must fit inside the source WAV")
     return colab_ace_client.build_task_payload(
-        "repaint", caption=args.brief, src_audio=src, bpm=args.bpm, seed=args.seed,
+        "repaint", caption=colab_ace_client.prepend_trigger(args.brief, args.lora_trigger), src_audio=src, bpm=args.bpm, seed=args.seed,
         duration=info.duration, model_name=args.ace_model,
-        repainting_start=(first - 1) * bar, repainting_end=min(last * bar, info.duration),
+        repainting_start=span.start_sec, repainting_end=min(span.section_end_sec, info.duration),
     )
 
 
@@ -457,13 +456,51 @@ def _template_project(template: Path, backing: Path, lead: Path, output: Path) -
     return "\n".join(lines) + "\n"
 
 
+def check_null_and_pdc(dry, wet, sr):
+    if wet.shape != dry.shape or not np.isfinite(wet).all() or not np.any(wet):
+        raise ValueError("incomplete or silent FX output")
+    residual = float(np.max(np.abs(wet-dry)))
+    delay = abs(np.argmax(abs(wet).max(axis=1))-np.argmax(abs(dry).max(axis=1))) * 1000 / sr
+    if residual <= 1e-5 or delay >= 1:
+        raise ValueError(f"null wet output or uncompensated latency: {residual=} {delay=}")
+    return dict(pdc_ms=float(delay), residual=residual)
+
+
+def validate_template(template):
+    text = template.read_text(encoding="utf-8-sig")
+    flags = re.findall(r"(?m)^\s*BYPASS[ \t]+([^\n]+)", text)
+    rates = re.findall(r"(?m)^\s*PLAYRATE\s+(\S+)", text)
+    if len(flags) < 3 or any(f.split() != ["0","0","0"] for f in flags):
+        raise ValueError("missing, offline or bypassed FX")
+    if len(rates) not in (2, 3) or any(float(rate) != 1 for rate in rates):
+        raise ValueError("template item rate must equal one")
+    cache = Path(os.environ.get("LYRA_REAPER_PROFILE", Path(os.environ["APPDATA"]) / "REAPER")) / "reaper-vstplugins64.ini"
+    indexed = cache.read_text(errors="replace").lower().replace("_", " ")
+    for fx in ("TDR Nova", "TDR Kotelnikov", "ReaLimit"):
+        if not any("<VST " in line and fx in line for line in text.splitlines()) or fx.lower() not in indexed:
+            raise ValueError(f"{fx} unavailable. REAPER Preferences > Plug-ins > VST > Re-scan")
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)
+        dry = np.zeros((96000, 2))
+        dry[24000] = 0.999
+        sf.write(p/"dry.wav", dry, 48000, subtype="FLOAT")
+        sf.write(p/"silent.wav", dry*0, 48000, subtype="FLOAT")
+        _render_master_template(template, p/"dry.wav", p/"silent.wav", p/"wet.wav")
+        wet, sr = sf.read(p/"wet.wav", always_2d=True)
+        if sr != 48000:
+            raise ValueError("invalid render sample rate")
+        return check_null_and_pdc(dry, wet, sr)
+
+
 def _render_master_template(template: Path, backing: Path, lead: Path, master: Path) -> None:
     with tempfile.TemporaryDirectory(dir=master.parent) as tmp:
         wav = Path(tmp) / "print.wav"
         project = Path(tmp) / "Lyra_Master.rpp"
         project.write_text(_template_project(template, backing, lead, wav), encoding="utf-8")
-        sp.run([str(find_reaper_exe()), "-newinst", "-nosplash", "-renderproject", str(project)],
-               check=True, timeout=600)
+        profile = os.getenv("LYRA_REAPER_PROFILE")
+        cfg = ["-cfgfile", str(Path(profile)/"reaper.ini")] if profile else []
+        sp.run([str(find_reaper_exe()), "-newinst", "-nosplash", *cfg, "-renderproject", str(project)],
+               check=True, timeout=90)
         info = sf.info(wav)
         if info.channels != 2 or info.duration < sf.info(backing).duration - 0.01:
             raise RuntimeError("Incomplete REAPER template print")
@@ -476,13 +513,23 @@ class RejectedMaster(RuntimeError):
 
 def _gate(master: Path, target: float, theory: dict, bpm: float, climax=None) -> dict:
     bar = 240.0 / bpm
-    report = hit_critic.run_audio_regression_gate(
-        master, target_lufs=target,
+    grid = theory.get("downbeats_sec")
+    onset = {}
+    verified = bool(theory.get("beat_grid_verified"))
+    if grid is not None and len(grid):
+        audio, sr = sf.read(master, always_2d=True)
+        onset = measure_onset_deviation_ms(audio, grid, sr=sr, nominal=not verified)
+        verified = onset["beat_grid_verified"]
+    else:
+        verified = False
+    report = hit_critic.enforce_publish_gate(
+        master, target_lufs=target, beat_grid_verified=verified,
         intro_end_sec=theory["intro_end_bar"] * bar if "intro_end_bar" in theory else None,
         climax_start_sec=climax if climax is not None else theory["climax_bar"] * bar,
-        onset_error_ms=theory.get("onset_error_ms"),
+        onset_error_ms=theory.get("onset_error_ms", onset.get("p90_ms") if verified else None),
     )
-    master.with_suffix(".gate.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+    report["metrics"].update(onset)
+    hit_critic.write_run_manifest(master.parent, str(time.time_ns()), report)
     if not report["passed"]:
         print(f"Rejected {master}: {report['failures']}", flush=True)
     return report
@@ -1008,6 +1055,26 @@ def _compute_spectrum(paths: list[Path], duration: float) -> list[list[list[int]
     return spectrum
 
 
+def record_run(audio, report, plan):
+    from taste_ledger import append_entry
+    import uuid
+    run_id = uuid.uuid4().hex
+    chain = plan.get("master_chain") or "native"
+    if chain not in ("native", "reaper"):
+        raise ValueError("invalid master chain")
+    audio = Path(audio)
+    folder = EXPORTS/"runs"/run_id
+    folder.mkdir(parents=True)
+    snapshot = folder/"candidate.wav"
+    if audio.is_file():
+        shutil.copyfile(audio, snapshot)
+    manifest = hit_critic.write_run_manifest(EXPORTS, run_id, dict(report, master_chain=chain,
+        seed=plan.get("seed"), audio_path=str(snapshot)))
+    append_entry(EXPORTS/"taste_ledger.jsonl", run_id=run_id, manifest_path=manifest,
+        verdict=report["verdict"], rights_cleared=False, audio_path=snapshot,
+        lora_path=plan.get("lora_path"), seed=plan.get("seed"), master_chain=chain, metrics=report["metrics"])
+
+
 def _publish_session(
     *,
     title: str,
@@ -1022,6 +1089,17 @@ def _publish_session(
     theory: dict[str, Any] | None = None,
     registered_pack: str | None = None,
 ) -> Path:
+    prior = audio_meta.get("audio_gate")
+    if not prior or prior.get("verdict") != "PASS":
+        raise RejectedMaster("missing or failed gate")
+    m = prior["metrics"]
+    final = hit_critic.enforce_publish_gate(best_dir/"Lyra Master.wav", m["target_lufs"],
+        m["intro_end_sec"], m["climax_start_sec"], m.get("onset_error_ms"),
+        beat_grid_verified=prior["measurement_completeness"]["beat_grid_verified"],
+        reference_audio=plan.get("reference_audio"), stem_wavs=best_stems)
+    record_run(best_dir/"Lyra Master.wav", final, plan)
+    if final["verdict"] != "PASS":
+        raise RejectedMaster(final["failures"])
     sess_id = f"session-{time.time_ns()}"
     out_dir = EXPORTS / sess_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1269,8 +1347,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--num-takes",
         type=int,
-        default=3,
-        help="Number of Colab L4 takes to generate in colab-text2music / colab-cover mode (default 3).",
+        default=1,
+        help="Number of Colab L4 takes to generate in colab-text2music / colab-cover mode (default 1).",
     )
     parser.add_argument(
         "--reference-audio",
@@ -1315,7 +1393,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="Master-intact RPP with Backing_Master.wav and Lead.wav items")
     parser.add_argument("--repaint-src", type=Path)
     parser.add_argument("--repaint-bars", help="Inclusive 4/4 bars starting at 1, e.g. 5-8")
+    parser.add_argument("--master-chain", choices=["native", "reaper"])
+    parser.add_argument("--lora-path")
+    parser.add_argument("--lora-scale", type=float, default=0.75)
+    parser.add_argument("--lora-trigger")
     args = parser.parse_args(argv)
+    if not args.master_chain:
+        args.master_chain = "reaper" if args.reaper_master_template else "native"
+    if (args.master_chain == "reaper") != bool(args.reaper_master_template):
+        parser.error("REAPER chain requires exactly one template and excludes native mastering")
+
+    def activate():
+        if args.lora_path:
+            colab_ace_client.load_lora(args.lora_path, args.lora_scale,
+                base_url=colab_ace_client.get_ace_url(args.ace_url),
+                api_token=colab_ace_client.get_ace_token())
     if not math.isfinite(args.master_target_lufs) or not -70 <= args.master_target_lufs <= -5:
         parser.error("LUFS target must be between -70 and -5")
     if args.repaint_src is not None or args.repaint_bars is not None:
@@ -1325,12 +1417,25 @@ def main(argv: list[str] | None = None) -> int:
             payload = _repaint_payload(args)
         except (ValueError, RuntimeError, OSError) as exc:
             parser.error(str(exc))
-        dest = EXPORTS / "repaint" / f"{args.repaint_src.stem}_{args.repaint_bars}_{time.time_ns()}.wav"
+        activate()
+        dest = EXPORTS / "runs" / str(time.time_ns()) / "candidate.wav"
         dest.parent.mkdir(parents=True, exist_ok=True)
         colab_ace_client.run_ace_task_async(out_wav=dest, payload=payload, base_url=args.ace_url,
                                             timeout_secs=args.ace_timeout)
-        print(f"REPAINT_WAV={dest}")
+        report = hit_critic.verify_repaint_acceptance(
+            args.repaint_src, dest, payload["repainting_start"], payload["repainting_end"],
+            target_lufs=args.master_target_lufs, reference_audio=args.reference_audio)
+        record_run(dest, report, vars(args))
+        if not report["passed"]:
+            raise RejectedMaster(report["hard_failures"])
+        approved = EXPORTS / "repaint" / f"{args.repaint_src.stem}_{args.repaint_bars}_{time.time_ns()}.wav"
+        approved.parent.mkdir(parents=True, exist_ok=True)
+        dest.rename(approved)
+        print(f"REPAINT_WAV={approved}")
         return 0
+    if not args.reuse_raw and args.ace_backend.startswith("colab"):
+        if args.num_takes != 1 or (args.ace_backend == "colab-lego" and "," in args.lego_tracks):
+            parser.error("One GPU job per invocation")
     if args.reuse_raw and not args.reuse_raw.is_file():
         parser.error("Missing --reuse-raw WAV")
     if args.reaper_master_template:
@@ -1338,6 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("Provide an existing master template, --fuse-ripped and master-intact mode")
         if not args.reuse_raw and args.ace_backend not in ("colab-text2music", "colab-cover"):
             parser.error("Template requires --reuse-raw, colab-text2music or colab-cover")
+        validate_template(args.reaper_master_template)
         args.master_intact = True
 
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1399,6 +1505,11 @@ def main(argv: list[str] | None = None) -> int:
         _run_astra_turn(call1_prompt, EXPORTS / "logs" / "hybrid_astra_call1.log", timeout_secs=360)
         plan = json.loads(HYBRID_PLAN_PATH.read_text(encoding="utf-8"))
 
+    if args.ace_backend.startswith("colab") and not args.reuse_raw:
+        activate()
+        plan["caption"] = colab_ace_client.prepend_trigger(plan["caption"], args.lora_trigger)
+    plan.update(master_chain=args.master_chain, lora_path=args.lora_path,
+                reference_audio=str(args.reference_audio) if args.reference_audio else None)
     bpm = float(plan.get("bpm", args.bpm))
     dur = float(plan.get("duration_secs", args.duration))
     title = str(plan.get("title", args.title))
@@ -1703,6 +1814,7 @@ def main(argv: list[str] | None = None) -> int:
     best_score = -1.0
     best_state: tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any], dict[str, Any]] | None = None
 
+    breaker = hit_critic.CircuitBreaker()
     for loop_i in range(1, max(1, args.auto_loops) + 1):
         iter_dir = work_dir / f"loop_{loop_i}"
         master_wav, out_stems, report, audio_meta = _render_mix_iteration(
@@ -1723,6 +1835,8 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         gate = _gate(master_wav, args.master_target_lufs, theory, bpm)
+        for failure in gate["hard_failures"]:
+            breaker.strike("audio", failure)
         report["audio_gate"] = gate
         audio_meta["audio_gate"] = gate
         if gate["passed"]:
@@ -1843,6 +1957,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"violations={v_rep['violation_count']}",
                     flush=True,
                 )
+            if lyras_soul.require_verified_midi(v_rep).get("hard_failure"):
+                raise RejectedMaster(v_rep["hard_failure"])
             astra_layers = dict(extra_layers)
             raw_midi = astra_plan.get("midi_tracks")
             if isinstance(raw_midi, list) and raw_midi:
@@ -1932,4 +2048,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:2] == ["--revise-plan"]:
+        from lyra_revision import run
+        run(Path(sys.argv[2]))
+    else:
+        raise SystemExit(main())

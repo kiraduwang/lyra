@@ -317,7 +317,12 @@ class TestPipelineV4(unittest.TestCase):
         argv = ["--repaint-src", str(self.src), "--bpm", "120", "--repaint-bars"]
         with self.mock.patch.object(d, "EXPORTS", self.root), \
              self.mock.patch.object(d.colab_ace_client, "run_ace_task_async") as submit, \
+             self.mock.patch.object(d.hit_critic, "verify_repaint_acceptance", return_value={"passed": True}) as check, \
+             self.mock.patch.object(d, "record_run") as record, \
              self.mock.patch.object(d, "_run_astra_turn") as listen:
+            def fake_submit(out_wav, **kwargs):
+                out_wav.write_bytes(self.src.read_bytes())
+            submit.side_effect = fake_submit
             self.assertEqual(d.main(argv + ["5-8"]), 0)
             payload = submit.call_args.kwargs["payload"]
             self.assertEqual(payload["task_type"], "repaint")
@@ -328,6 +333,8 @@ class TestPipelineV4(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     d.main(argv + [bad])
             submit.assert_called_once()
+            check.assert_called_once()
+            record.assert_called_once()
             listen.assert_not_called()
 
     def test_cell3_vram_and_guards(self):

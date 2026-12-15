@@ -154,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--reperf-mode",
         choices=("cover", "hybrid-bc"),
-        default="hybrid-bc",
+        default="cover",
         help="Colab L4 live realization: 'cover' or 'hybrid-bc' (Mode B cover guitar/room + Mode C chained lego Drums/Bass/Strings/Brass).",
     )
     parser.add_argument("--ace-url", default=None)
@@ -162,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-astra-call1", action="store_true", help="Reuse existing exports/score_first_composition.json.")
     parser.add_argument("--skip-astra-call2", action="store_true", help="Skip Call 2 audio-token mix.")
     args = parser.parse_args(argv)
+    if args.reperf_mode == "hybrid-bc":
+        parser.error("Chained generation exceeds the one-job budget")
 
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if "LYRA_MODELS" not in os.environ:
@@ -247,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
         dossier1,
         instrument_ranges=INSTRUMENT_RANGES,
     )
+    if lyras_soul.require_verified_midi(v_pre).get("hard_failure"):
+        raise RuntimeError(v_pre["hard_failure"])
     VERIFIER_REPORT_PATH.write_text(json.dumps(v_pre, indent=2), encoding="utf-8")
     print(
         f"  [Lyra's Soul Pre-Render Check] passed={v_pre['passed']} | violations={v_pre['violation_count']} | metrics={v_pre['metrics']}",
@@ -396,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
         mute_ace_vocals=True,
         use_transitions=False,
     )
+    best_meta["audio_gate"] = lhd._gate(best_master, -14, theory, bpm)
+    if not best_meta["audio_gate"]["passed"]:
+        raise lhd.RejectedMaster(best_meta["audio_gate"]["failures"])
     best_dir = base_dir
     best_mix_plan = base_mix_plan
     MIX_PLAN_PATH.write_text(json.dumps(best_mix_plan, indent=2), encoding="utf-8")
@@ -463,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
                     v_post = lyras_soul.verify_soul_composition(
                         astra_plan, dossier2, instrument_ranges=INSTRUMENT_RANGES
                     )
+                    if lyras_soul.require_verified_midi(v_post).get("hard_failure"):
+                        raise RuntimeError(v_post["hard_failure"])
                     VERIFIER_REPORT_PATH.write_text(json.dumps(v_post, indent=2), encoding="utf-8")
                     print(
                         f"  [Lyra's Soul Call 2 Verifier] passed={v_post['passed']} | violations={v_post['violation_count']}",
@@ -497,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"LUFS={a_meta['lufs']} TP={a_meta['tp_dbtp']} cor_lo={a_meta['cor_lo']} | issues={a_rep['issues']}",
                 flush=True,
             )
+            a_meta["audio_gate"] = lhd._gate(a_master, -14, theory, bpm)
             best_dir, best_stems, best_report, best_meta, best_mix_plan = (
                 a_dir,
                 a_stems,

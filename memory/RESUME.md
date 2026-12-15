@@ -1,11 +1,18 @@
 # Lyra production handoff
 
+## v5 headless production
+- Cera Negra V3 remains the sole active song. Originals unchanged. No live generation, paid jobs, installs or remote listening. Keep Soul v3 and the desktop unchanged.
+- Use enforce_publish_gate for final stereo prints. Missing onset, grid or automation evidence is advisory. Exhausted unverified MIDI blocks rendering. Run manifests are write-once. Only human-approved rights-cleared winners qualify for the local LoRA ledger export.
+- Internal bars are zero-based and half-open. CLI repaint bars are one-based inclusive. Cell 3 caches repaint keys for the gateway process lifetime. Repaint allows two retries, a 300 s polling budget and one GPU job. Restarting loses the cache. LoRA training, activation and live repaint remain unverified and require approval.
+- Cera native targets −1.05 and −1.20 measured −1.10 and −1.25 dBTP. At matched loudness native reached −9.48 LUFS and −1.17 dBTP. The REAPER float comparison reached −9.51 LUFS and +3.76 dBTP, rejected. Do not publish the REAPER print. Musical windows end at 24.48 s. Guitar/choir masking advisory covers 2.2 seconds.
+- Isolated REAPER profile indexed TDR Nova 2.2.3 and Kotelnikov 1.6.7. The generated two-item template passed impulse PDC at 0 ms with nonzero residual. Rescan VST paths in the main profile before use. Review limiter settings before any tone decision.
+- Offline verification passed 72 pytest tests, 16 Rust tests and zero leaks. One live Rust test ignored.
+
+
 Read RESUME.md, decisions.md and AGENTS.md. Cera Negra V3 is the sole active song. Keep audio, sessions, credentials and endpoints local.
 
 - The current audition is `exports/cera-negra-v3/Cera Negra V3 - Lyra v4 Master.wav`, printed from the existing mix with the native impact bus. Keep the original WAV and RPP intact. The RPP still references the original master.
 - Identical gate windows (0–6.12 s and 18.36 s through the tail) give original → v4 low correlation 0.9943 → 0.9998, loudness -9.54 → -9.52 LUFS, true peak -1.24 → -1.05 dBTP and lift 12.39 → 13.26 dB. New Side/Mid 0.210 → 0.646. Onset error unavailable. User listening decision pending.
-- Headless v4 pipeline, Lyra's Soul remains v3.0.0. Only Cera Negra V3 is active. No desktop rebuild, paid Cloud Run, Colab submission or remote listening in this pass.
-- Offline verification passed 60 pytest tests and 16 Rust workspace tests, with one live Rust test ignored. Gitleaks found zero leaks in the tree and history.
 - The Colab gateway retains both HTTP 409 model guards. Cell 3 enables both CPU offloads below 40 GiB and disables both at or above 40 GiB. Syntax and simulated 24/40/80 GiB branches passed locally. Restart on Colab only with authorization.
 
 
@@ -23,6 +30,6 @@ Read RESUME.md, decisions.md and AGENTS.md. Cera Negra V3 is the sole active son
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
-- Master-intact Best-of-N requests Astra audio-token curation. Existing RMS fallback still applies when Astra is skipped or a pick cannot be obtained. Fractional snapped downbeats survive lead placement. The detector still has a nominal-grid fallback, so confirm real downbeats for the 16-bar trial.
+- The one-job limit applies before generation. Compare existing candidates locally.
 - The harmonic verifier rejects zero coverage when required and checks sustained notes across strong beats. Overdubs preserve a 160 ms wet tail and preserve the original samples outside active and tail windows.
 - Re-run hit_critic.py with the premaster and baseline WAVs plus explicit intro and climax times for a local comparison. The optional --output saves only a passing new file.
