@@ -20,7 +20,7 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
 
 ## Cera Negra workflow
 - Use the V3 RPP master alone for the reference. Switch to the five trimmed stems for editing. The raw sum exceeds full scale and omits downstream processing. Keep the stock FX template separate.
-- Keep the pinned TwelveTake 1.13.0 connection project-scoped with arbitrary actions disabled. Use the isolated Cera Negra Studio A/B snapshots for local comparison. Live Astra audio calls remain unverified.
+- Use only LYRA V3 and Lyra's Soul v3. Astra Studio is retired from this workflow. Keep direct REAPER control project-scoped with TwelveTake 1.13.0 and arbitrary actions disabled.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
