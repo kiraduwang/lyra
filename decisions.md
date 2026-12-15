@@ -16,7 +16,11 @@ Maintain this root file alongside `RESUME.md` every session. Keep current choice
   - `hit_critic.py`: configurable `target_lufs` so `-9.5 LUFS` Impact masters are not penalized.
 
 ## Pending User Choices
-- Cera Negra V2 awaits review. exports/cera-negra-v2 contains WAV and reports. Dopamina and Dies Irae only. 24 overlapping beats, 3 clashes each direction. -9.50 LUFS and -1.28 dBTP. Local revision CLI uncommitted.
+- Review Cera Negra V3 against V2 before expansion. Keep both leads overlapping. Evaluate the remaining Choir vs Guitar clash (1/22), the pre-drop and the narrower peak by ear. Keep the 16-bar V3 master and original stems intact.
+
+## Cera Negra workflow
+- Use the V3 RPP master alone for the reference. Switch to the five trimmed stems for editing. The raw sum exceeds full scale and omits downstream processing. Keep the stock FX template separate.
+- Keep the pinned TwelveTake 1.13.0 connection project-scoped with arbitrary actions disabled. Use the isolated Cera Negra Studio A/B snapshots for local comparison. Live Astra audio calls remain unverified.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.

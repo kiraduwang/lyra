@@ -26,7 +26,14 @@ Read `RESUME.md` and `decisions.md` at the start of every Lyra session, followed
   - **Stage 3 (Astra Call 2 Audio-Token Final Mix):** Direct audio-token listening & studio mix through `_declick_and_tame_peaks` + `<140 Hz` mono lock + 2-pass EBU R128.
   - **Audio Metrics:** `-13.91 LUFS`, `-1.10 dBTP`, Crest `15.46 dB` (zero needle spikes), Master `<140 Hz` phase `0.992`, Hit-DNA `86.01/100` (~93/100 excluding instrumental `vocals_stem_unavailable`).
 - **Prior References:** `CRIMSON REQUIEM` (`session-1797275506584873400`), `CORONA IRAE V1` (`session-1797268595217816400`), `REX MUNDI` (`session-1797265217376948300`).
-- Cera Negra V2 awaits review. exports/cera-negra-v2 contains WAV and reports. Dopamina and Dies Irae only. 24 overlapping beats, 3 clashes each direction. -9.50 LUFS and -1.28 dBTP. Local revision CLI uncommitted.
+
+## Current session — Cera Negra V3
+- Open `exports/cera-negra-v3/Cera Negra V3.RPP` in REAPER. Six items start at zero, 48 kHz stereo, 25.58 s. The 16-bar grid uses 1.53 s per bar (4/4, 156.862745 BPM). Markers use zero-based plan times. The full master plays alone. Mute it before unmuting the five rendered stems, trimmed by 20 dB each because the raw sum peaks at +15.52 dBFS. The stems precede mix and mastering processing.
+- Keep V2 as the A/B baseline. V3 uses the revised Dopamina guitar phrases and Dies Irae choir with overlapping leads. See `revision.json`, `dossier.json`, `checks.json` and `metrics.json`. Reported strong-beat clashes are Guitar vs Choir 0/22 and Choir vs Guitar 1/22 (V2 3/24 each). Both checks pass with a pre-drop warning. The verification score has empty tracks while the render applies gain arcs. V3 master RMS falls from -14.45 to -24.39 dBFS over plan windows 10.5–10.9 and 11.5–11.9.
+- Remeasured V3 at -9.54 LUFS, -1.24 dBTP, 13.11 dB lift, width 0.21 to 0.66 and low-band correlation 0.9943 below 140 Hz. V2 was -9.50 LUFS, -1.28 dBTP and 7.71 dB lift. Listening approval remains open.
+- Verified REAPER 7.86 and uv/uvx 0.13.15. Installed TwelveTake 1.13.0 Lua bridge and autostart after PyPI SHA-256 comparison, bundled script comparison and Defender scan. Codex already had project-only paths and actions disabled. Read project summary and all six items through MCP. GitHub CLI read access to private origin verified. No push.
+- From the AJITA root, `Cera Negra Studio/Compare.ps1` starts the local A/B server at http://127.0.0.1:8765/ using the splitter venv. A = V2, B = V3, five V3 stage copies and a timing-only bar map. Copies are snapshots. Local preview only, API key absent at launch. Waveforms and spectrograms verified. Original studio launcher defaults to 8788.
+- Existing edits to producer.md and lyra_hybrid_daw.py and untracked scripts/lyra_revision.py remain local.
 
 ## Lyra's Soul v3.0.0
 - Composer Brain is unified in `workers/stem-separator/lyras_soul.json`, `workers/stem-separator/lyras_soul.py` and `crates/lyra-composer/src/producer.md`.
