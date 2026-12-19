@@ -249,6 +249,42 @@ class TestLyraV8Offline(unittest.TestCase):
         self.assertEqual(len(job["score"]["midi_tracks"]), 3)
         self.assertGreater(len(job["score"]["midi_tracks"][0]["notes"]), 0)
 
+    def test_09_acoustic_preview_synth_v8_zero_reaper(self):
+        import acoustic_preview_synth_v8 as synth
+
+        fake_bp = {"cleanroom_no_audio_samples": True, "source_sha256": "abc", "grid": {"active_bpm": 120.0, "active_meter": "3/4"}, "sections": []}
+        recomp = rec.recompose_from_blueprint(fake_bp, title="Preview Synth V8")
+        with tempfile.TemporaryDirectory() as td:
+            out_wav = Path(td) / "preview.wav"
+            info = synth.render_v8_preview_wav(recomp, out_wav, max_duration_sec=6.0)
+            self.assertTrue(out_wav.is_file())
+            self.assertEqual(info["sample_rate"], 48000)
+            ver = hv.verify_recomposition_v8(recomp, rendered_wav=out_wav)
+            self.assertTrue(ver["passed"], msg=str(ver))
+            self.assertTrue(ver["audio_passed"])
+            self.assertLessEqual(ver["audio_metrics"]["true_peak_dbtp"], -1.0)
+            self.assertGreaterEqual(ver["audio_metrics"]["low_140hz_corr"], 0.90)
+
+    def test_10_unified_v8_pipeline_end_to_end(self):
+        import lyra_v8_pipeline as pipe
+
+        sr = 48000
+        audio = _make_multisection_34_song(sr)
+        with tempfile.TemporaryDirectory() as td:
+            ref_p = Path(td) / "ref.wav"
+            out_d = Path(td) / "run_out"
+            sf.write(ref_p, audio.astype(np.float32), sr, subtype="PCM_24")
+            manifest = pipe.run_v8_pipeline(
+                ref_p, out_d, title="Unified V8 Hit", preset_id="opera_belico",
+                target_bpm=120.0, target_meter="3/4", max_preview_sec=6.0,
+            )
+            self.assertEqual(manifest["cost_cu"], 0.0)
+            self.assertFalse(manifest["hook_approved_by_human"])
+            self.assertTrue(manifest["verification"]["passed"], msg=str(manifest["verification"]))
+            self.assertTrue(manifest["verification"]["audio_passed"])
+            for rel in manifest["artifacts"].values():
+                self.assertTrue((out_d / rel).is_file(), msg=f"Missing artifact {rel}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,6 +13,7 @@ anyhow.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 lyra-audio = { path = "../lyra-audio" }
+lyra-backend = { path = "../lyra-backend" }
 lyra-composer = { path = "../lyra-composer" }
 lyra-core = { path = "../lyra-core" }
 lyra-reaper = { path = "../lyra-reaper" }

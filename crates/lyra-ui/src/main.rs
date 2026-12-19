@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod session;
+mod theme_m3;
 mod viz;
 use gpui::{
     App, Bounds, Context, ExternalPaths, FocusHandle, Image, ImageFormat, KeyDownEvent,
@@ -7,6 +8,7 @@ use gpui::{
     div, img, prelude::*, px, rgb, rgba,
 };
 use lyra_audio::WasapiWavPlayer;
+use lyra_backend::v8_bridge::{self, V8RunRequest, V8RunSummary};
 use serde_json::{Value, json};
 use session::{output, root};
 use std::{fs, io::Write, path::PathBuf, sync::Arc, time::Duration};
@@ -16,8 +18,13 @@ const ICE: u32 = 0x78E6D0;
 const DIM: u32 = 0xA5AEC7;
 const LILAC: u32 = 0xBAAAFF;
 const COLORS: [u32; 7] = [ICE, LILAC, 0xF7AC83, 0x7CC8FF, 0xE59AB7, 0xF4D680, 0x90B4CD];
+const V8_PRESETS: [&str; 2] = ["opera_belico", "reggaeton_belico"];
+const V8_METERS: [&str; 5] = ["3/4", "6/8", "4/4", "5/8", "7/8"];
+const V8_KEYS: [&str; 6] = ["E Minor", "D Minor", "C Minor", "A Minor", "C Major", "G Major"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StudioMode {
+    V8Studio,
     Create,
     Mix,
     Export,
@@ -49,12 +56,7 @@ fn label(t: impl Into<SharedString>, color: u32) -> gpui::Div {
         .child(t.into())
 }
 fn panel() -> gpui::Div {
-    col()
-        .rounded_lg()
-        .bg(rgb(0x121622))
-        .border_1()
-        .border_color(rgb(0x22293B))
-        .p_4()
+    theme_m3::m3_card()
 }
 fn peaks(frames: &[[f32; 2]]) -> Vec<f32> {
     frames
@@ -87,6 +89,8 @@ enum Done {
     Voice(String),
     Plan(usize, f32),
     Applied(usize, f32),
+    V8Complete(V8RunSummary),
+    V8Approved(V8RunSummary),
 }
 struct LyraStudio {
     visual: Arc<viz::Data>,
@@ -122,6 +126,11 @@ struct LyraStudio {
     sketch_mode: bool,
     cursor: usize,
     select_all: bool,
+    v8_preset_idx: usize,
+    v8_meter_idx: usize,
+    v8_key_idx: usize,
+    v8_summary: Option<V8RunSummary>,
+    v8_runs: Vec<V8RunSummary>,
 }
 impl LyraStudio {
     fn new(cx: &mut Context<Self>) -> Self {
@@ -159,6 +168,11 @@ impl LyraStudio {
             sketch_mode: true,
             cursor: 0,
             select_all: false,
+            v8_preset_idx: 0,
+            v8_meter_idx: 0,
+            v8_key_idx: 0,
+            v8_summary: None,
+            v8_runs: v8_bridge::list_v8_runs(&root().join("exports/v8_runs")),
         };
         if let Ok(last) = std::env::var("LYRA_AUDITION")
             .or_else(|_| fs::read_to_string(root().join("exports/current.txt")))
@@ -246,6 +260,19 @@ impl LyraStudio {
  Ok(Done::Voice(t))=>{s.text.push_str(&t);s.cursor=s.text.chars().count();s.select_all=false;s.status_line="Review your transcript and save or send it.".into();}
  Ok(Done::Plan(i,db))=>{if s.enabled{s.proposal=Some((i,db));s.status_line="Review the level before applying it.".into();}}
  Ok(Done::Applied(i,db))=>{s.stems[i].db=db;s.sync();s.status_line="Level applied in REAPER and Lyra.".into();s.proposal=None;}
+ Ok(Done::V8Complete(summary))=>{
+  let score = summary.overall_score;
+  let passed = summary.passed;
+  s.v8_summary = Some(summary);
+  s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
+  s.mode = StudioMode::V8Studio;
+  s.status_line = format!("Lyra V8 complete (0 CU) · Score {score:.1}/100 · {}", if passed { "PASS" } else { "CHECK" }).into();
+ }
+ Ok(Done::V8Approved(summary))=>{
+  s.v8_summary = Some(summary);
+  s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
+  s.status_line = "Hook approved atomically in session_graph.json (Record Finisher unlocked).".into();
+ }
  }
  cx.notify()
  });
@@ -656,10 +683,16 @@ impl LyraStudio {
                     .items_center()
                     .gap(px(4.0))
                     .p(px(3.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(0x121622))
+                    .rounded(px(12.0))
+                    .bg(rgb(theme_m3::M3_SURFACE_1))
                     .border_1()
-                    .border_color(rgb(0x22293B))
+                    .border_color(rgb(theme_m3::M3_OUTLINE_SOFT))
+                    .child(self.mode_tab(
+                        "V8 Studio",
+                        StudioMode::V8Studio,
+                        mode == StudioMode::V8Studio,
+                        cx,
+                    ))
                     .child(self.mode_tab(
                         "Create",
                         StudioMode::Create,
@@ -810,6 +843,7 @@ impl LyraStudio {
                 .min_w_0()
                 .child(label(
                     match self.mode {
+                        StudioMode::V8Studio => "LYRA V8    /    MATERIAL 3 STUDIO (0 CU)",
                         StudioMode::Create => "CREATE    /    SESSION",
                         StudioMode::Mix => "MIX    /    LIVE",
                         StudioMode::Export => "EXPORT    /    STEREO MASTER",
@@ -908,6 +942,197 @@ impl LyraStudio {
             );
         }
         match self.mode {
+            StudioMode::V8Studio => {
+                let preset = V8_PRESETS[self.v8_preset_idx % V8_PRESETS.len()];
+                let meter = V8_METERS[self.v8_meter_idx % V8_METERS.len()];
+                let key = V8_KEYS[self.v8_key_idx % V8_KEYS.len()];
+                let ref_hint = self
+                    .paths
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Drop a reference WAV anywhere on the window");
+
+                let controls = theme_m3::m3_card()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .text_color(rgb(theme_m3::M3_TEXT))
+                                    .child("Unified V8 Dissector + Physical Acoustic Preview"),
+                            )
+                            .child(theme_m3::m3_chip(
+                                "0 CU Local · Zero REAPER Required",
+                                theme_m3::M3_SUCCESS,
+                                theme_m3::M3_OUTLINE,
+                            )),
+                    )
+                    .child(label(
+                        format!("Reference (analysis only): {ref_hint}"),
+                        theme_m3::M3_TEXT_MUTED,
+                    ))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(self.btn(
+                                &format!("Preset: {preset}"),
+                                "v8-preset",
+                                Some(theme_m3::M3_PRIMARY),
+                                cx,
+                                |s, _, cx| {
+                                    s.v8_preset_idx = (s.v8_preset_idx + 1) % V8_PRESETS.len();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.btn(
+                                &format!("Meter: {meter}"),
+                                "v8-meter",
+                                Some(theme_m3::M3_PRIMARY),
+                                cx,
+                                |s, _, cx| {
+                                    s.v8_meter_idx = (s.v8_meter_idx + 1) % V8_METERS.len();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.btn(
+                                &format!("Key: {key}"),
+                                "v8-key",
+                                Some(theme_m3::M3_PRIMARY),
+                                cx,
+                                |s, _, cx| {
+                                    s.v8_key_idx = (s.v8_key_idx + 1) % V8_KEYS.len();
+                                    cx.notify();
+                                },
+                            ))
+                            .when(!self.busy && !self.paths.is_empty(), |d| {
+                                d.child(self.btn(
+                                    "Run Lyra V8 Pipeline (0 CU)",
+                                    "v8-run",
+                                    Some(theme_m3::M3_SUCCESS),
+                                    cx,
+                                    |s, _, cx| {
+                                        let Some(ref_wav) = s.paths.first().cloned() else {
+                                            return;
+                                        };
+                                        let preset_s = V8_PRESETS[s.v8_preset_idx % V8_PRESETS.len()].to_string();
+                                        let meter_s = V8_METERS[s.v8_meter_idx % V8_METERS.len()].to_string();
+                                        let key_s = V8_KEYS[s.v8_key_idx % V8_KEYS.len()].to_string();
+                                        let title_s = if s.title.trim().is_empty() || s.title == "New session" {
+                                            "Lyra V8 Original".to_string()
+                                        } else {
+                                            s.title.clone()
+                                        };
+                                        let ns = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_nanos())
+                                            .unwrap_or(0);
+                                        let out_dir = root().join("exports/v8_runs").join(format!("v8_{ns}"));
+                                        let repo = root();
+                                        s.job("Running Lyra V8 Dissector + Recomposer + Preview Synth (0 CU)…", cx, move || {
+                                            let req = V8RunRequest {
+                                                reference_wav: ref_wav,
+                                                out_dir,
+                                                title: title_s,
+                                                preset_id: preset_s,
+                                                target_key: Some(key_s),
+                                                target_meter: Some(meter_s),
+                                                target_bpm: None,
+                                                max_preview_sec: Some(12.0),
+                                            };
+                                            Ok(Done::V8Complete(v8_bridge::run_v8_pipeline_offline(&repo, &req)?))
+                                        });
+                                    },
+                                ))
+                            }),
+                    );
+                v = v.child(controls);
+
+                if let Some(summary) = self.v8_summary.clone() {
+                    let mut axes_card = theme_m3::m3_card().child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .text_color(rgb(theme_m3::M3_TEXT))
+                                    .child(format!("6-Axis Hit Verifier · {}", summary.title)),
+                            )
+                            .child(theme_m3::m3_chip(
+                                format!(
+                                    "{} · {:.1}/100 · Lift {:.1} dB · Pocket {:.1} ms",
+                                    if summary.passed { "PASS" } else { "CHECK" },
+                                    summary.overall_score,
+                                    summary.macro_lift_db,
+                                    summary.inter_role_pocket_ms
+                                ),
+                                if summary.passed { theme_m3::M3_SUCCESS } else { theme_m3::M3_ERROR },
+                                theme_m3::M3_OUTLINE,
+                            )),
+                    );
+                    for (axis, sc) in &summary.axis_scores {
+                        axes_card = axes_card.child(theme_m3::m3_axis_meter(axis, *sc));
+                    }
+                    let gate_lbl = if summary.hook_approved_by_human {
+                        "Hook Approved (Record Finisher Unlocked)"
+                    } else {
+                        "Approve Hook Gate -> Unlock Record Finisher"
+                    };
+                    let run_dir_approve = summary.run_dir.clone();
+                    axes_card = axes_card.child(
+                        row()
+                            .when(summary.preview_wav.is_some() && !self.busy, |d| {
+                                let pwav = summary.preview_wav.clone().unwrap();
+                                d.child(self.btn(
+                                    "Audition V8 Preview (Native WASAPI)",
+                                    "v8-audition",
+                                    Some(theme_m3::M3_PRIMARY),
+                                    cx,
+                                    move |s, _, cx| {
+                                        s.run("open", vec![pwav.clone()], cx);
+                                    },
+                                ))
+                            })
+                            .when(!summary.hook_approved_by_human && !self.busy, |d| {
+                                d.child(self.btn(
+                                    gate_lbl,
+                                    "v8-approve",
+                                    Some(theme_m3::M3_WARNING),
+                                    cx,
+                                    move |s, _, cx| {
+                                        let dir = run_dir_approve.clone();
+                                        s.job("Approving V8 hook atomically…", cx, move || {
+                                            v8_bridge::approve_v8_hook_atomic(&dir)?;
+                                            Ok(Done::V8Approved(v8_bridge::load_v8_run_summary(&dir)?))
+                                        });
+                                    },
+                                ))
+                            })
+                            .when(summary.hook_approved_by_human, |d| {
+                                d.child(theme_m3::m3_chip(
+                                    "✓ Hook Approved",
+                                    theme_m3::M3_SUCCESS,
+                                    theme_m3::M3_SUCCESS,
+                                ))
+                            }),
+                    );
+                    v = v.child(axes_card);
+
+                    if !summary.sections.is_empty() {
+                        v = v.child(
+                            theme_m3::m3_card()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .text_color(rgb(theme_m3::M3_TEXT))
+                                        .child("Section Macro-Dynamic Arc (dB)"),
+                                )
+                                .child(theme_m3::m3_section_arc_bars(&summary.sections)),
+                        );
+                    }
+                }
+            }
             StudioMode::Create => {
                 let idx = self.selected;
 

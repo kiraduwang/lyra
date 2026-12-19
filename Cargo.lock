@@ -2950,6 +2950,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3011,6 +3012,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "lyra-audio",
+ "lyra-backend",
  "lyra-composer",
  "lyra-core",
  "lyra-reaper",

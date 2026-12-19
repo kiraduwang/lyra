@@ -5,6 +5,8 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+pub mod v8_bridge;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendMode {
     LocalCpuGguf,
