@@ -145,10 +145,15 @@ class SessionGraph:
         return path
 
     @classmethod
-    def load(cls, path: Path) -> "SessionGraph":
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    def from_dict(cls, data: dict[str, Any]) -> "SessionGraph":
+        raw = dict(data)
         raw.pop("beats_per_bar", None)
-        stems = [StemEntry(**s) for s in raw.pop("stems", [])]
+        stems = [StemEntry(**s) if isinstance(s, dict) else s for s in raw.pop("stems", [])]
         obj = cls(**raw, stems=stems)
         obj.validate()
         return obj
+
+    @classmethod
+    def load(cls, path: Path) -> "SessionGraph":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(raw)
