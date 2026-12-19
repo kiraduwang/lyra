@@ -500,6 +500,8 @@ def _midi_item_rpp(
     total_secs: float,
     preset: str | None = None,
     bpm: float = 120.0,
+    timing_owner: str = "midi_humanize",
+    beats_per_bar: float = 4.0,
 ) -> str:
     ticks_per_ms = (960.0 * max(40.0, float(bpm))) / 60000.0
     events: list[tuple[int, int, int, int]] = []
@@ -514,7 +516,9 @@ def _midi_item_rpp(
         vel = max(1, min(127, int(n["velocity"])))
         base_start = max(0, round(step * 240.0))
         jitter = 0
-        if preset == "sfz_piano":
+        if timing_owner != "midi_humanize":
+            pass
+        elif preset == "sfz_piano":
             if (step % 4.0) > 0.01:
                 jitter = _micro_ticks(idx, pitch, 6.0, ticks_per_ms)
         elif preset in _DRUM_PRESETS:
@@ -544,12 +548,12 @@ def _midi_item_rpp(
                 if val > prev_v:
                     cc11_ticks[t_cc] = val
 
+    bar_ticks = max(960, round(float(beats_per_bar) * 960))
     if preset == "sfz_piano" and piano_onsets:
-        bar_ticks = 4 * 960
-        groups: dict[int, int] = {}
+        groups: dict[tuple[int, int], int] = {}
         for t in piano_onsets:
             # Group by bar and quarter/half chord boundary (960 ticks)
-            bucket = (t // bar_ticks) * 4 + ((t % bar_ticks) // 960)
+            bucket = (t // bar_ticks, (t % bar_ticks) // 960)
             if bucket not in groups or t < groups[bucket]:
                 groups[bucket] = t
         pedal_ticks = sorted(set(groups.values()))
@@ -582,7 +586,7 @@ def _midi_item_rpp(
         delta = max(0, tick - prev)
         prev = tick
         lines.append(f"        E {delta} {status:02x} {d1:02x} {d2:02x}")
-    tail = max(0, bars * 4 * 960 - prev)
+    tail = max(0, bars * bar_ticks - prev)
     lines.append(f"        E {tail} b0 7b 00")
     lines.append("      >")
     lines.append("    >")
@@ -635,6 +639,8 @@ def _track_rpp_fx(
     total_secs: float,
     selected: bool = False,
     bpm: float = 120.0,
+    timing_owner: str = "midi_humanize",
+    beats_per_bar: float = 4.0,
 ) -> str:
     preset = trk["preset"]
     if preset in SFZ_PRESETS or trk.get("sfz_path"):
@@ -659,18 +665,30 @@ def _track_rpp_fx(
         "      BYPASS 0 0 0\n"
         f"{vst_block}\n"
         "    >\n"
-        f"{_midi_item_rpp(trk['notes'], bars, total_secs, preset=preset, bpm=bpm)}\n"
+        f"{_midi_item_rpp(trk['notes'], bars, total_secs, preset=preset, bpm=bpm, timing_owner=timing_owner, beats_per_bar=beats_per_bar)}\n"
         "  >"
     )
 
 
-def _render_reaper_stems(midi_tracks: list[dict], bpm: float, bars: int, workdir: Path) -> list[tuple[str, Path]]:
+def _render_reaper_stems(
+    midi_tracks: list[dict],
+    bpm: float,
+    bars: int,
+    workdir: Path,
+    *,
+    timesignature: str = "4/4",
+    timing_owner: str = "midi_humanize",
+) -> list[tuple[str, Path]]:
     """Render composed sfizz.vst3 / Vital.vst3 MIDI tracks into crisp individual stereo stems via REAPER."""
     if not midi_tracks:
         return []
+    import session_graph as sg
+
     midi_tracks = validate_and_clamp_midi_tracks(midi_tracks)
     reaper = find_reaper_exe()
-    bar_secs = 240.0 / bpm
+    ts_num, ts_den = sg.parse_timesignature(timesignature)
+    bpb = ts_num * (4.0 / ts_den)
+    bar_secs = sg.bar_duration_sec(bpm, timesignature)
     total_secs = bars * bar_secs + 1.5
     stems_dir = workdir / "vst3_stems"
     stems_dir.mkdir(parents=True, exist_ok=True)
@@ -691,7 +709,7 @@ def _render_reaper_stems(midi_tracks: list[dict], bpm: float, bars: int, workdir
         wav = stems_dir / f"{clean}.wav"
         rpp_lines = [
             '<REAPER_PROJECT 0.1 "7.86/win64" 0',
-            f"  TEMPO {bpm:.4f} 4 4",
+            f"  TEMPO {bpm:.4f} {ts_num} {ts_den}",
             f"  SAMPLERATE {SR} 1 0",
             f'  RENDER_FILE "{wav}"',
             '  RENDER_PATTERN ""',
@@ -702,7 +720,7 @@ def _render_reaper_stems(midi_tracks: list[dict], bpm: float, bars: int, workdir
             "  >",
         ]
         for trk in grp:
-            rpp_lines.append(_track_rpp_fx(trk, bars, total_secs, selected=False, bpm=bpm))
+            rpp_lines.append(_track_rpp_fx(trk, bars, total_secs, selected=False, bpm=bpm, timing_owner=timing_owner, beats_per_bar=bpb))
         rpp_lines.append(">\n")
 
         rpp_path = stems_dir / f"{clean}.rpp"
@@ -764,10 +782,12 @@ def _stretch_rubberband(x: np.ndarray, target_secs: float, shift_semitones: floa
 
 
 def _render_natural_stem_tracks(
-    stem_tracks: list[dict], bpm: float, bars: int, workdir: Path
+    stem_tracks: list[dict], bpm: float, bars: int, workdir: Path, *, timesignature: str = "4/4"
 ) -> tuple[list[tuple[str, Path]], list[dict]]:
     """Place intact natural isolated stem phrases (>= 0.5s, <= +/- 2st) with smooth fades."""
-    bar_secs = 240.0 / bpm
+    import session_graph as sg
+
+    bar_secs = sg.bar_duration_sec(bpm, timesignature)
     total_frames = round((bars * bar_secs + 1.5) * SR)
     out: list[tuple[str, Path]] = []
     cuts: list[dict] = []
@@ -941,11 +961,15 @@ def _render_transitions(
     bpm: float,
     bars: int,
     workdir: Path,
+    *,
+    timesignature: str = "4/4",
 ) -> tuple[str, Path] | None:
     """Render studio transition cues: reverse_swell (vocal/guitar tail), riser, and sub impact."""
     if not transitions:
         return None
-    bar_secs = 240.0 / bpm
+    import session_graph as sg
+
+    bar_secs = sg.bar_duration_sec(bpm, timesignature)
     total_frames = round((bars * bar_secs + 1.5) * SR)
     bus = np.zeros((total_frames, 2), dtype=np.float64)
     repo_root = Path(__file__).resolve().parents[2]
@@ -1065,12 +1089,16 @@ def _render_transitions(
     return ("Transitions", out_wav)
 
 
-def _apply_automation(buf: np.ndarray, automation: list[dict[str, Any]], bpm: float) -> np.ndarray:
+def _apply_automation(
+    buf: np.ndarray, automation: list[dict[str, Any]], bpm: float, *, timesignature: str = "4/4"
+) -> np.ndarray:
     """Apply time-varying gain_db (non-stacking, click-smoothed) and lowpass_hz filter sweeps."""
     if not automation or len(buf) == 0:
         return buf
+    import session_graph as sg
+
     out = buf.astype(np.float64, copy=True)
-    bar_secs = 240.0 / max(40.0, bpm)
+    bar_secs = sg.bar_duration_sec(max(40.0, bpm), timesignature)
     n_frames = len(out)
 
     gain_db_curve = np.zeros(n_frames, dtype=np.float64)
@@ -1494,6 +1522,8 @@ def _polish_mix_stems(
     stems: list[tuple[str, np.ndarray]],
     bpm: float,
     track_meta: dict[str, dict[str, Any]] | None = None,
+    *,
+    timesignature: str = "4/4",
 ) -> list[tuple[str, np.ndarray]]:
     """Post-REAPER studio mix bus polish: preset roles, per-track DAW FX, sidechain, unmasking, hall glue."""
     if not stems:
@@ -1541,7 +1571,7 @@ def _polish_mix_stems(
         buf = _apply_track_fx(buf, merged_fx, bpm=bpm, is_low_role=is_low)
         auto_list = list(t_meta.get("automation") or [])
         if auto_list:
-            buf = _apply_automation(buf, auto_list, bpm=bpm)
+            buf = _apply_automation(buf, auto_list, bpm=bpm, timesignature=timesignature)
         roles.append(
             {"low": is_low, "drum": is_drum, "bass": is_bass, "focal": is_focal, "fx": merged_fx}
         )
@@ -1610,15 +1640,23 @@ def _polish_mix_stems(
 
 def render_score_session(job: dict, folder: Path) -> list[Path]:
     """Permanent Lyra `op == 'score'` entrypoint."""
+    import session_graph as sg
+
     score = copy.deepcopy(job["score"])
     score["midi_tracks"] = validate_and_clamp_midi_tracks(score.get("midi_tracks", []))
     bpm = float(score["bpm"])
     bars = int(score["bars"])
-    bar_secs = 240.0 / bpm
+    ts = str(score.get("timesignature", job.get("timesignature", "4/4")))
+    owner = str(score.get("timing_owner", job.get("timing_owner", "midi_humanize")))
+    ts_num, ts_den = sg.parse_timesignature(ts)
+    bpb = ts_num * (4.0 / ts_den)
+    bar_secs = sg.bar_duration_sec(bpm, ts)
     total_secs = bars * bar_secs + 1.5
 
     job["title"] = score["title"]
     job["bpm"] = bpm
+    job["timesignature"] = ts
+    job["timing_owner"] = owner
     job["regions"] = [
         {
             "name": sec["name"],
@@ -1629,16 +1667,18 @@ def render_score_session(job: dict, folder: Path) -> list[Path]:
     ]
 
     # 1. Render all composed MIDI tracks via REAL REAPER sfizz.vst3 / Vital.vst3
-    vst3_stems = _render_reaper_stems(score.get("midi_tracks", []), bpm, bars, folder)
+    vst3_stems = _render_reaper_stems(
+        score.get("midi_tracks", []), bpm, bars, folder, timesignature=ts, timing_owner=owner
+    )
 
     # 2. Place intact natural isolated stem phrases
     natural_stems, cuts = _render_natural_stem_tracks(
-        score.get("stem_tracks", []), bpm, bars, folder
+        score.get("stem_tracks", []), bpm, bars, folder, timesignature=ts
     )
 
     # 2b. Render optional studio transition swells, risers, and impacts
     trans_stem = _render_transitions(
-        score.get("transitions", []), score.get("stem_tracks", []), bpm, bars, folder
+        score.get("transitions", []), score.get("stem_tracks", []), bpm, bars, folder, timesignature=ts
     )
 
     # Offset cut track indices so they align with the combined track list
@@ -1681,7 +1721,7 @@ def render_score_session(job: dict, folder: Path) -> list[Path]:
             "automation": [],
         }
 
-    polished_stems = _polish_mix_stems(raw_stems, bpm, track_meta=track_meta)
+    polished_stems = _polish_mix_stems(raw_stems, bpm, track_meta=track_meta, timesignature=ts)
     final_paths: list[Path] = []
     final_names: list[str] = []
     for name, buf in polished_stems:
@@ -1693,7 +1733,7 @@ def render_score_session(job: dict, folder: Path) -> list[Path]:
     # 4. Write the full editable REAPER project (`Lyra.rpp`) containing live sfizz.vst3 + stems
     rpp_lines = [
         '<REAPER_PROJECT 0.1 "7.86/win64" 0',
-        f"  TEMPO {bpm:.4f} 4 4",
+        f"  TEMPO {bpm:.4f} {ts_num} {ts_den}",
         "  SAMPLERATE 48000 1 0",
         '  RENDER_FILE "Reaper render"',
         f"  RENDER_RANGE 0 0 {total_secs:.4f} 18 1000",
@@ -1704,7 +1744,7 @@ def render_score_session(job: dict, folder: Path) -> list[Path]:
     for i, r in enumerate(job["regions"]):
         rpp_lines.append(f'  MARKER {i+1} {r["start"]:.4f} "{r["name"]}" 0 0 1 B')
     for trk in score.get("midi_tracks", []):
-        rpp_lines.append(_track_rpp_fx(trk, bars, total_secs, selected=False, bpm=bpm))
+        rpp_lines.append(_track_rpp_fx(trk, bars, total_secs, selected=False, bpm=bpm, timing_owner=owner, beats_per_bar=bpb))
     for name, wav in natural_stems:
         rpp_lines.extend(
             [

@@ -106,8 +106,9 @@ def _run_astra_turn(prompt: str, log_path: Path, timeout_secs: int = 360) -> Non
         raise RuntimeError(f"Astra exec failed ({res.returncode}); inspect {log_path}")
 
 
-def _build_default_mix_plan(bpm: float, duration_secs: float) -> dict[str, Any]:
-    bar_secs = 240.0 / max(40.0, bpm)
+def _build_default_mix_plan(bpm: float, duration_secs: float, beats_per_bar: float = 4.0) -> dict[str, Any]:
+    beats_per_bar = float(beats_per_bar)
+    bar_secs = (beats_per_bar * 60.0) / max(40.0, bpm)
     bars = max(8, int(round(duration_secs / bar_secs)))
     intro_end = round(bars * 0.16, 2)
     drop_bar = round(bars * 0.42, 2)
@@ -1284,8 +1285,13 @@ def _finish_intact(takes, args, plan, work_dir, title, bpm, key):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="LYRAV6 headless production pipeline")
+    parser = argparse.ArgumentParser(description="LYRAV7 headless production pipeline")
     parser.add_argument("--version", action="version", version=hit_critic.PIPELINE_VERSION)
+    parser.add_argument("--timesig", default="4/4", help="Time signature, e.g. 3/4, 6/8, 4/4")
+    parser.add_argument("--timing-owner", choices=("raw_audio", "performance_transfer", "midi_humanize"), default="raw_audio", help="Single timing authority for V7")
+    parser.add_argument("--stage", choices=("hook_forge", "record_finisher"), default="hook_forge", help="Pipeline stage; record_finisher requires --hook-approved-by-human")
+    parser.add_argument("--hook-approved-by-human", action="store_true", help="Explicit human approval gate required to unlock record_finisher")
+    parser.add_argument("--performance-branch", choices=("none", "tone_only", "stem_timing", "rearticulate"), default="none", help="Optional V7 performance branch before Record Finisher/PEP")
     parser.add_argument(
         "--brief",
         default="Radio-ready dark pop rock and Mozart Dies Irae orchestral anthem combining Taylor Swift anthemic chorus hooks, The Weeknd synth groove, and Persona heavy guitar riffs with soaring choir + lead vocals over the full band.",
@@ -1419,6 +1425,20 @@ def main(argv: list[str] | None = None) -> int:
         from lyra_v6_tools import selection_cli
         return selection_cli(argv[1:])
     args = parser.parse_args(argv)
+    import session_graph as sg
+    session = sg.SessionGraph(
+        song_id=re.sub(r"[^a-zA-Z0-9_-]+", "_", str(args.title)).strip("_") or "lyra_session",
+        genre_lane=str(args.genre_lane),
+        nominal_bpm=float(args.bpm),
+        timesignature=str(args.timesig),
+        keyscale=str(args.key),
+        stage=str(args.stage),
+        hook_approved_by_human=bool(args.hook_approved_by_human),
+        timing_owner=str(args.timing_owner),
+        performance_branch=str(args.performance_branch),
+    )
+    session.validate()
+    args.beats_per_bar = session.beats_per_bar
     if args.director_plan:
         from lyra_v6_tools import run_director_plan
         with colab_ace_client.remote_gpu_permission(allow_remote_gpu=False):
@@ -1664,7 +1684,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.ace_backend in ("colab-lego", "colab-cover") and not (args.reuse_raw and args.reuse_raw.is_file()):
         print(f"=== Phase 2 (Setup B Sample-First): Building Ripped Skeleton + {args.ace_backend} ===", flush=True)
         root_pc_init, mode_init = theory_arranger.parse_key_root(key)
-        skel_bars = max(8, int(round(dur / (240.0 / max(40.0, bpm)))))
+        skel_bpb = float(getattr(args, 'beats_per_bar', 4.0))
+        skel_bars = max(8, int(round(dur / ((skel_bpb * 60.0) / max(40.0, bpm)))))
         skel_theory = _apply_reference_blueprint(
             {
                 "root_pc": root_pc_init,
@@ -1887,7 +1908,10 @@ def main(argv: list[str] | None = None) -> int:
             add_real_orchestra=bool(args.auto_sfz_sketch and not args.no_real_orchestra),
             fuse_ripped=args.fuse_ripped,
         )
-    mix_plan = theory_arranger.apply_producer_video_arrangement(_build_default_mix_plan(bpm, dur), theory)
+    mix_plan = theory_arranger.apply_producer_video_arrangement(
+        _build_default_mix_plan(bpm, dur, beats_per_bar=float(theory.get("beats_per_bar", 4.0))),
+        theory,
+    )
     loop_logs: list[dict[str, Any]] = []
     best_score = -1.0
     best_state: tuple[Path, dict[str, Path], dict[str, Any], dict[str, Any], dict[str, Any]] | None = None

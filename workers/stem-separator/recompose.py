@@ -12,11 +12,12 @@ def band(x,f,kind='highpass',order=4):
 def bank(d):
     return json.loads((Path(d)/'analysis.json').read_text())
 
-def phrase(d,part,bar,count,bpm,shift,engine,alternates=()):
+def phrase(d,part,bar,count,bpm,shift,engine,alternates=(),beats_per_bar=4,target_beat_times_sec=None):
     m=bank(d)
-    a=m['phase']+bar*4
-    t=np.rint(np.array(m['beats'][a:a+count*4+1])*SR).astype(int)
-    if len(t)!=count*4+1: raise ValueError('Source exhausted')
+    bpb=int(beats_per_bar)
+    a=m['phase']+bar*bpb
+    t=np.rint(np.array(m['beats'][a:a+count*bpb+1])*SR).astype(int)
+    if len(t)!=count*bpb+1: raise ValueError('Source exhausted')
     path=Path(d)/(part+'.wav')
     start,stop=t[0],t[-1]
     for lo,hi in alternates:
@@ -30,7 +31,12 @@ def phrase(d,part,bar,count,bpm,shift,engine,alternates=()):
     x,r=sf.read(path,start=start,stop=stop,dtype='float32')
     if r!=SR or x.shape!=(t[-1]-t[0],2): raise ValueError('Misaligned stem')
     pitch=shift-m['cents']/100
-    target=np.rint(np.arange(len(t))*SR*60/bpm).astype(int)
+    if target_beat_times_sec is not None:
+        tb=np.asarray(target_beat_times_sec,dtype=float)
+        if len(tb)!=len(t): raise ValueError('target_beat_times_sec length mismatch')
+        target=np.rint((tb-tb[0])*SR).astype(int)
+    else:
+        target=np.rint(np.arange(len(t))*SR*60/bpm).astype(int)
     z=np.zeros((target[-1],2),'f')
     # Continuous harmonic bed. Offset changes are crossfaded around each beat.
     percussive=np.zeros_like(x)
@@ -174,10 +180,22 @@ def arrange(job,folder):
     assert 60<=bpm<=210 and 1<=len(dirs)<=12
     maps=[bank(d) for d in dirs]
     (folder/'analysis.json').write_text(json.dumps(maps))
-    step=lambda bars: round(bars*240*SR/bpm)
+    bpb_f=float(job.get('beats_per_bar',4))
+    if not bpb_f.is_integer() or bpb_f<=0: raise ValueError('Invalid source-grid beats_per_bar')
+    bpb=int(bpb_f)
+    anchors=job.get('target_beat_times_sec')
     total=score['sections'][-1][1]
+    if anchors is not None:
+        anchors=np.asarray(anchors,dtype=float)
+        if anchors.ndim!=1 or len(anchors)<total*bpb+1 or not np.isfinite(anchors).all() or np.any(np.diff(anchors)<=0):
+            raise ValueError('Invalid beat anchors')
+        anchors=anchors-anchors[0]
+    def step(bar):
+        if anchors is None:
+            return round(bar*bpb*60*SR/bpm)
+        return round(float(np.interp(bar*bpb,np.arange(len(anchors)),anchors))*SR)
     assert 4<=total<=200 and step(total)<=600*SR
-    job['regions']=[dict(name=name,start=a*240/bpm,end=b*240/bpm) for a,b,name in score['sections']]
+    job['regions']=[dict(name=name,start=step(a)/SR,end=step(b)/SR) for a,b,name in score['sections']]
     job['cuts']=[]
     cache={}
     lanes={}
@@ -186,9 +204,10 @@ def arrange(job,folder):
         bus=np.zeros((step(total),2),'f')
         for at,src,n,db in events:
             assert 0<=at<at+n<=total and 0<=src and -60<=db<=0
-            key=src,n
+            key=(src,n,at) if anchors is not None else (src,n)
             if key not in cache:
-                x,t=phrase(dirs[idx],part,src,n,bpm,shift,engine,score.get('cascade',{}).get(name,[]))
+                target=None if anchors is None else anchors[at*bpb:(at+n)*bpb+1]
+                x,t=phrase(dirs[idx],part,src,n,bpm,shift,engine,score.get('cascade',{}).get(name,[]),beats_per_bar=bpb,target_beat_times_sec=target)
                 ref=np.percentile(envelope(x)[::441],90)
                 if ref<.0005: raise ValueError('Silent phrase')
                 cache[key]=(x/ref,t)
@@ -213,7 +232,8 @@ def arrange(job,folder):
         lanes[name]=high
     job['cuts'].sort(key=lambda c:c['start'])
     (folder/'compatibility.json').write_text(json.dumps(compatibility(job['cuts'],maps,bpm)))
-    for name in score.get('lock',[]): lanes[name]=tighten(lanes[name],bpm)
+    if job.get('timing_owner','raw_audio')=='performance_transfer':
+        for name in score.get('lock',[]): lanes[name]=tighten(lanes[name],bpm)
     measurements={}
     for key,target,low,high,depth in score['duck']:
         x=lanes[target]
@@ -233,9 +253,10 @@ def arrange(job,folder):
     out=[]
     for name,x in lanes.items():
         x[:4410]*=np.linspace(0,1,4410)[:,None]
-        x[-step(1):]*=np.linspace(1,0,step(1))[:,None]**1.6
+        fade_len=max(1,step(total)-step(total-1))
+        x[-fade_len:]*=np.linspace(1,0,fade_len)[:,None]**1.6
         x[:]=.78*x+.22*x.mean(1,keepdims=True)
-        if name in score.get('lock',[]): x=polish(x,bpm)
+        if job.get('timing_owner','raw_audio')=='performance_transfer' and name in score.get('lock',[]): x=polish(x,bpm)
         if not np.isfinite(x).all(): raise ValueError('Nonfinite mix')
         # Six decibels of mix headroom before monitor and REAPER summation.
         x*=.5

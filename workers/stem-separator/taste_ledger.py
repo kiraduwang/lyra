@@ -39,7 +39,9 @@ def auto_record_selection(winner_run, runner_up_runs, genre_lane, knob_arm, righ
         seen = {row.get("sha256") for row in old}
         queued = {row.get("sha256") for row in pending}
         rows = []
-        for manifest in [winner_run, *runner_up_runs]:
+        # A failed presence gate may leave the entire batch rejected.
+        manifests = list(runner_up_runs) if winner_run is None else [winner_run, *runner_up_runs]
+        for manifest in manifests:
             manifest = Path(manifest).resolve()
             run = json.loads(manifest.read_text(encoding="utf-8"))
             audio = Path(run["audio_path"]).resolve()
@@ -47,7 +49,7 @@ def auto_record_selection(winner_run, runner_up_runs, genre_lane, knob_arm, righ
                 raise ValueError("Expected a Lyra run manifest")
             if not audio.is_relative_to(manifest.parent):
                 raise ValueError("Expected audio in the immutable run folder")
-            winner = manifest == Path(winner_run).resolve()
+            winner = winner_run is not None and manifest == Path(winner_run).resolve()
             if winner and run["verdict"] != "PASS":
                 raise ValueError("Winner must pass PEP")
             with audio.open("rb") as stream:
@@ -73,7 +75,7 @@ def auto_record_selection(winner_run, runner_up_runs, genre_lane, knob_arm, righ
         lock.rmdir()
 
 
-def harvest_golden_bars(wav_path, start_bar, end_bar, bpm, out_dir):
+def harvest_golden_bars(wav_path, start_bar, end_bar, bpm, out_dir, beats_per_bar=4.0):
     import hashlib
     import math
     import soundfile as sf
@@ -83,8 +85,10 @@ def harvest_golden_bars(wav_path, start_bar, end_bar, bpm, out_dir):
         raise ValueError("Use zero-based half-open bars")
     if not math.isfinite(bpm) or bpm <= 0:
         raise ValueError("Invalid BPM")
+    if not math.isfinite(beats_per_bar) or beats_per_bar <= 0:
+        raise ValueError("Invalid beats_per_bar")
     with sf.SoundFile(wav_path) as src:
-        start, end = (round(bar * 240 / bpm * src.samplerate) for bar in (start_bar, end_bar))
+        start, end = (round(bar * float(beats_per_bar) * 60.0 / bpm * src.samplerate) for bar in (start_bar, end_bar))
         if not 0 <= start < end <= len(src):
             raise ValueError("Bar range exceeds audio")
         src.seek(start)

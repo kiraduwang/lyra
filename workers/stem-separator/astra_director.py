@@ -10,6 +10,7 @@ MODEL = "gpt-6.3-astra"
 TOKEN_CAP = 250_000
 LAYERS = {
     "COMPOSITION": {"patch_midi_bars", "propose_repaint_range"},
+    "PERFORMANCE": {"adjust_cover_strength", "swap_rhythm_overdub", "set_timing_owner", "adjust_choir_fusion_carve"},
     "RENDER_MIX": {"adjust_stem_eq_gain"},
 }
 ACTIONS = sorted(set.union(*LAYERS.values()) | {"harvest_golden_bars", "accept"})
@@ -47,12 +48,15 @@ def build_cached_prefix(rules, bar_map, reference):
     return (_text({"rules": rules, "schema": SCHEMA, "bar_map": bar_map}), anchor)
 
 
-def build_listening_packet(prefix, candidate, midi_summary, alerts, song_key):
+def build_listening_packet(prefix, candidate, midi_summary, alerts, song_key, performance_deltas=None):
+    payload = {"midi": midi_summary, "alerts": alerts}
+    if performance_deltas is not None:
+        payload["performance_deltas"] = performance_deltas
     return dict(model=MODEL, reasoning={"effort": "medium"}, instructions="",
                 store=False, prompt_cache_key=song_key,
                 prompt_cache_options={"mode": "explicit"},
                 input=[{"role": "user", "content": [*prefix, _audio(candidate),
-                       _text({"midi": midi_summary, "alerts": alerts})]}],
+                       _text(payload)]}],
                 text={"format": {"type": "json_schema", "name": "director_action",
                                  "strict": True, "schema": SCHEMA}})
 
@@ -97,16 +101,25 @@ def run_local_revision(baseline, *, prepare, verify, render, gate, direct, max_r
     report = gate(baseline)
     if not report["passed"]:
         raise ValueError("Baseline failed PEP")
-    best, action = baseline, direct(baseline, report)
-    score = action["score"]
     from colab_ace_client import remote_gpu_permission
     with remote_gpu_permission(allow_remote_gpu=False):
+        best, action = baseline, direct(baseline, report)
+        score = action["score"]
         return _try_local_rounds(best, action, score, breaker, prepare, verify, render, gate, direct, max_rounds)
+
+
+LOCAL_ACTIONS = {
+    "patch_midi_bars",
+    "adjust_stem_eq_gain",
+    "swap_rhythm_overdub",
+    "set_timing_owner",
+    "adjust_choir_fusion_carve",
+}
 
 
 def _try_local_rounds(best, action, score, breaker, prepare, verify, render, gate, direct, max_rounds):
     for _ in range(max_rounds):
-        if action["action"] not in {"patch_midi_bars", "adjust_stem_eq_gain"}:
+        if action["action"] not in LOCAL_ACTIONS:
             break
         try:
             draft = prepare(best, action)

@@ -58,5 +58,14 @@ exports/runs/
 /exports/sample_vault/
 /exports/taste_ledger.jsonl
 /exports/pending_centroid_updates.json
+/exports/performance_metrics.jsonl
+
+# Local media, archives & notebook checkpoints
+*.wav
+*.mp3
+*.opus
+*.flac
+*.zip
+.ipynb_checkpoints/
 /exports/.selection.lock/
 *.npz

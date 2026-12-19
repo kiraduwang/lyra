@@ -29,8 +29,8 @@ def _read_audio_44k(path: Path) -> np.ndarray:
     elif data.shape[1] > 2:
         data = data[:, :2]
     if sr != SR and len(data) > 64:
-        new_n = max(64, round(len(data) * SR / sr))
-        data = signal.resample(data, new_n, axis=0).astype("float32")
+        g = math.gcd(int(SR), int(sr))
+        data = signal.resample_poly(data, int(SR) // g, int(sr) // g, axis=0).astype("float32")
     return np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float64)
 
 
@@ -68,6 +68,7 @@ def run_audio_regression_gate(
     master_wav: Path, target_lufs: float = -9.5,
     intro_end_sec: float | None = None, climax_start_sec: float | None = None,
     onset_error_ms: float | None = None, section_end_sec: float | None = None,
+    excerpt_mode: bool = False,
 ) -> dict[str, Any]:
     """Measure the delivered stereo file. Default to the first and last quarters."""
     failures = []
@@ -112,9 +113,9 @@ def run_audio_regression_gate(
             failures.append("lufs")
         if tp > -1.0:
             failures.append("true_peak")
-        if peak - intro < 2.5:
+        if not excerpt_mode and peak - intro < 2.5:
             failures.append("lift_db")
-        if w1 <= w0:
+        if not excerpt_mode and w1 <= w0:
             failures.append("side_mid")
         if onset_error_ms is not None:
             if not math.isfinite(onset_error_ms) or abs(onset_error_ms) >= 20.0:
@@ -545,9 +546,12 @@ def translation_advisories(wav_path):
 def enforce_publish_gate(master_wav, target_lufs=-9.5, intro_end_sec=None, climax_start_sec=None,
                          onset_error_ms=None, *, beat_grid_verified=False, automation_verified=False,
                          soul_report=None, advisories=(), reference_audio=None, stem_wavs=None,
-                         section_end_sec=None, extra_failures=()):
-    result = run_audio_regression_gate(master_wav, target_lufs, intro_end_sec, climax_start_sec,
-                                       onset_error_ms, section_end_sec)
+                         section_end_sec=None, extra_failures=(), excerpt_mode=False):
+    result = run_audio_regression_gate(
+        master_wav, target_lufs, intro_end_sec, climax_start_sec,
+        onset_error_ms, section_end_sec,
+        **({"excerpt_mode": True} if excerpt_mode else {}),
+    )
     failures = result["failures"] + list(extra_failures)
     if soul_report is not None and (soul_report.get("hard_failure") or not soul_report.get("passed")):
         failures.append("soul_repair_exhausted_unverified_midi")

@@ -1,6 +1,7 @@
 """Shared v6 entry points for selection and local REAPER revisions."""
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import tempfile
@@ -92,14 +93,26 @@ def selection_cli(argv=None):
     parser.add_argument("--rights-cleared", action="store_true")
     parser.add_argument("--golden-bars", nargs=2, type=int)
     parser.add_argument("--bpm", type=float)
+    parser.add_argument("--reject-all", action="store_true")
+    parser.add_argument("--beats-per-bar", type=float, default=4.0)
     args = parser.parse_args(argv)
-    if args.golden_bars and (not args.rights_cleared or not args.bpm):
-        parser.error("Golden-bar harvest requires --rights-cleared and --bpm")
-    rows = auto_record_selection(args.winner, args.rejected, args.genre_lane, args.knob_arm,
+    if args.reject_all and args.golden_bars:
+        parser.error("--reject-all forbids --golden-bars")
+    if not math.isfinite(args.beats_per_bar) or args.beats_per_bar <= 0:
+        parser.error("--beats-per-bar must be finite and positive")
+    if args.golden_bars and (
+        not args.rights_cleared or args.bpm is None
+        or not math.isfinite(args.bpm) or args.bpm <= 0
+    ):
+        parser.error("Golden-bar harvest requires --rights-cleared and positive --bpm")
+    winner = None if args.reject_all else args.winner
+    rejected = [args.winner, *args.rejected] if args.reject_all else args.rejected
+    rows = auto_record_selection(winner, rejected, args.genre_lane, args.knob_arm,
                                  rights_cleared=args.rights_cleared)
     if args.golden_bars:
         manifest = json.loads(args.winner.read_text(encoding="utf-8"))
         root = args.winner.resolve().parents[2]
-        print(harvest_golden_bars(manifest["audio_path"], *args.golden_bars, args.bpm, root/"sample_vault"))
+        harvest_kw = {"beats_per_bar": args.beats_per_bar} if args.beats_per_bar != 4.0 else {}
+        print(harvest_golden_bars(manifest["audio_path"], *args.golden_bars, args.bpm, root/"sample_vault", **harvest_kw))
     print(f"Recorded {len(rows)} new selections")
     return 0
