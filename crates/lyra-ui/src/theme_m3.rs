@@ -9,9 +9,7 @@ use gpui::{Div, SharedString, div, prelude::*, px, rgb};
 use lyra_backend::v8_bridge::V8SectionArc;
 
 // M3 Dark Tonal Surfaces
-#[allow(dead_code)]
 pub const M3_BG: u32 = 0x0D0F14;
-#[allow(dead_code)]
 pub const M3_SURFACE: u32 = 0x12151C;
 pub const M3_SURFACE_1: u32 = 0x181C25;
 pub const M3_SURFACE_2: u32 = 0x1F2430;
@@ -21,7 +19,6 @@ pub const M3_OUTLINE_SOFT: u32 = 0x262C3A;
 
 // M3 Semantic Accents
 pub const M3_PRIMARY: u32 = 0xA8C7FA;
-#[allow(dead_code)]
 pub const M3_ON_PRIMARY: u32 = 0x062E6F;
 pub const M3_PRIMARY_CONTAINER: u32 = 0x1B3A6B;
 pub const M3_SUCCESS: u32 = 0x7DD9A0;
@@ -29,6 +26,53 @@ pub const M3_WARNING: u32 = 0xFCD34D;
 pub const M3_ERROR: u32 = 0xF2B8B5;
 pub const M3_TEXT: u32 = 0xE6E9F2;
 pub const M3_TEXT_MUTED: u32 = 0x9AA3B8;
+
+pub fn m3_headline() -> Div {
+    m3_body()
+        .text_size(px(24.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+}
+pub fn m3_title() -> Div {
+    m3_body()
+        .text_size(px(16.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+}
+pub fn m3_body() -> Div {
+    div().text_size(px(14.)).text_color(rgb(M3_TEXT))
+}
+pub fn m3_caption() -> Div {
+    div().text_size(px(12.)).text_color(rgb(M3_TEXT_MUTED))
+}
+
+pub fn m3_button(accent: Option<u32>) -> Div {
+    let (bg, fg, border) = match accent {
+        Some(M3_PRIMARY) => (M3_PRIMARY, M3_ON_PRIMARY, M3_PRIMARY),
+        Some(color) => (color, M3_BG, color),
+        None => (M3_SURFACE_2, M3_TEXT, M3_OUTLINE),
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(34.))
+        .px_3()
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(border))
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .hover(move |s| {
+            if accent.is_some() {
+                s.bg(rgb(0xD3E3FD)).border_color(rgb(0xD3E3FD))
+            } else {
+                s.bg(rgb(M3_SURFACE_3)).border_color(rgb(M3_PRIMARY))
+            }
+        })
+}
 
 /// Elevated Material 3 tonal card container.
 pub fn m3_card() -> Div {
@@ -67,30 +111,37 @@ pub fn m3_axis_meter(name: &str, score: f64) -> Div {
     } else {
         M3_ERROR
     };
-    let bar_w = (clamped * 2.2).max(4.0);
     div()
         .flex()
         .items_center()
         .gap_3()
         .child(
             div()
-                .w(px(160.))
+                .w(px(150.))
+                .truncate()
                 .text_size(px(12.))
                 .text_color(rgb(M3_TEXT_MUTED))
                 .child(name.to_string()),
         )
         .child(
             div()
-                .w(px(220.))
+                .flex_1()
                 .h(px(10.))
                 .rounded_full()
                 .bg(rgb(M3_SURFACE_3))
                 .overflow_hidden()
-                .child(div().w(px(bar_w)).h(px(10.)).rounded_full().bg(rgb(bar_color))),
+                .child(
+                    div()
+                        .w(gpui::relative(clamped / 100.))
+                        .h(px(10.))
+                        .rounded_full()
+                        .bg(rgb(bar_color)),
+                ),
         )
         .child(
             div()
-                .w(px(46.))
+                .w(px(32.))
+                .text_right()
                 .text_size(px(12.))
                 .text_color(rgb(M3_TEXT))
                 .child(format!("{clamped:.0}")),
@@ -99,7 +150,7 @@ pub fn m3_axis_meter(name: &str, score: f64) -> Div {
 
 /// Material 3 Section Macro-Dynamic Arc bar chart.
 pub fn m3_section_arc_bars(sections: &[V8SectionArc]) -> Div {
-    let mut row = div().flex().items_end().gap_2().h(px(96.)).pt_2();
+    let mut row = div().flex().items_end().gap_2().h(px(122.)).pt_2();
     for s in sections {
         let norm = ((s.target_gain_db + 6.0) / 10.0).clamp(0.15, 1.0) as f32;
         let h_px = (norm * 68.0).max(12.0);
@@ -113,6 +164,7 @@ pub fn m3_section_arc_bars(sections: &[V8SectionArc]) -> Div {
         row = row.child(
             div()
                 .flex_1()
+                .min_w(px(68.))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -123,8 +175,11 @@ pub fn m3_section_arc_bars(sections: &[V8SectionArc]) -> Div {
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(M3_TEXT_MUTED))
-                        .child(format!("{} ({:+.1})", s.label, s.target_gain_db)),
-                ),
+                        .truncate()
+                        .max_w_full()
+                        .child(s.label.clone()),
+                )
+                .child(m3_caption().child(format!("{:+.1}", s.target_gain_db))),
         );
     }
     row

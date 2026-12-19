@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod session;
 mod theme_m3;
+mod v8_view;
 mod viz;
 use gpui::{
     App, Bounds, Context, ExternalPaths, FocusHandle, Image, ImageFormat, KeyDownEvent,
@@ -12,15 +13,18 @@ use lyra_backend::v8_bridge::{self, V8RunRequest, V8RunSummary};
 use serde_json::{Value, json};
 use session::{output, root};
 use std::{fs, io::Write, path::PathBuf, sync::Arc, time::Duration};
+use theme_m3::*;
 const LYRA_LOGO_PNG: &[u8] = include_bytes!("../assets/lyra-logo.png");
 const WAVE_BARS: usize = 160;
-const ICE: u32 = 0x78E6D0;
-const DIM: u32 = 0xA5AEC7;
+const ICE: u32 = M3_PRIMARY;
+const DIM: u32 = M3_TEXT_MUTED;
 const LILAC: u32 = 0xBAAAFF;
 const COLORS: [u32; 7] = [ICE, LILAC, 0xF7AC83, 0x7CC8FF, 0xE59AB7, 0xF4D680, 0x90B4CD];
 const V8_PRESETS: [&str; 2] = ["opera_belico", "reggaeton_belico"];
 const V8_METERS: [&str; 5] = ["3/4", "6/8", "4/4", "5/8", "7/8"];
-const V8_KEYS: [&str; 6] = ["E Minor", "D Minor", "C Minor", "A Minor", "C Major", "G Major"];
+const V8_KEYS: [&str; 6] = [
+    "E Minor", "D Minor", "C Minor", "A Minor", "C Major", "G Major",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StudioMode {
@@ -89,6 +93,7 @@ enum Done {
     Voice(String),
     Plan(usize, f32),
     Applied(usize, f32),
+    Preview(Vec<Vec<[f32; 2]>>, u32, PathBuf),
     V8Complete(V8RunSummary),
     V8Approved(V8RunSummary),
 }
@@ -129,6 +134,8 @@ struct LyraStudio {
     v8_preset_idx: usize,
     v8_meter_idx: usize,
     v8_key_idx: usize,
+    preview: Option<WasapiWavPlayer>,
+    v8_scroll: gpui::ScrollHandle,
     v8_summary: Option<V8RunSummary>,
     v8_runs: Vec<V8RunSummary>,
 }
@@ -138,7 +145,7 @@ impl LyraStudio {
             visual: Default::default(),
             scope: Default::default(),
             visible: true,
-            mode: StudioMode::Create,
+            mode: StudioMode::V8Studio,
             playing: false,
             loop_on: false,
             tick_running: false,
@@ -171,6 +178,8 @@ impl LyraStudio {
             v8_preset_idx: 0,
             v8_meter_idx: 0,
             v8_key_idx: 0,
+            preview: None,
+            v8_scroll: gpui::ScrollHandle::new(),
             v8_summary: None,
             v8_runs: v8_bridge::list_v8_runs(&root().join("exports/v8_runs")),
         };
@@ -220,14 +229,29 @@ impl LyraStudio {
  let short_err:String=detail.lines().next().unwrap_or("").chars().take(70).collect();
  s.status_line=if short_err.is_empty(){friendly.into()}else{format!("{friendly}: {short_err}").into()};
  }
+ Ok(Done::Preview(data, rate, dir))=>{
+ if s.mode == StudioMode::V8Studio && s.v8_summary.as_ref().is_some_and(|run|run.run_dir==dir) {
+ match WasapiWavPlayer::from_tracks(data,rate){
+ Ok(player)=>{
+ if let Some(p)=&s.player {p.set_playing(false);}
+ player.set_loop(s.loop_on);
+ s.preview=Some(player);
+ s.playing=false;
+ s.toggle_play(cx);
+ }
+ Err(_)=>s.status_line="Could not start WASAPI preview.".into(),
+ }
+ } else {s.status_line="Preview cancelled.".into();}
+ }
  Ok(Done::Loaded(bank,mix))=>{
+ s.stop_preview();
  let tracks=bank.names.iter().zip(&bank.pcm).map(|(name,data)|StemChannel{name:name.clone(),db:0.,solo:false,mute:false,peaks:peaks(data)}).collect();
  s.player=None;
  match WasapiWavPlayer::comparison(bank.pcm,bank.rate,bank.reference,bank.visual.bpm){
  Ok(p)=>{s.visual=bank.visual;s.scope=viz::Scope::default();p.set_loop(s.loop_on);s.player=Some(p);s.playing=false;s.stems=tracks;s.selected=0;s.blueprint.clear();s.notes=bank.notes;s.dir=bank.dir;s.paths=bank.paths;s.title=bank.title;s.mark=None;s.text.clear();s.cursor=0;s.select_all=false;s.proposal=None;s.show_notes=false;
  if let Ok(data)=fs::read(s.dir.join("mix.json"))&& let Ok(saved)=serde_json::from_slice::<Vec<(f32,bool,bool)>>(&data){for (t,(db,solo,mute)) in s.stems.iter_mut().zip(saved){t.db=db.clamp(-60.,6.);t.solo=solo;t.mute=mute}}
  s.sync();
- s.mode=if mix{StudioMode::Mix}else{StudioMode::Create};
+ if mix {s.mode=StudioMode::Mix;} else if s.mode!=StudioMode::V8Studio {s.mode=StudioMode::Create;} else {s.show_v8_run(None);}
  s.status_line="Ready   ·   Click to seek. Right-click to mark a passage.".into();
  s.parent=None;
  if let Ok(raw)=fs::read(s.dir.join("take.json"))
@@ -263,13 +287,15 @@ impl LyraStudio {
  Ok(Done::V8Complete(summary))=>{
   let score = summary.overall_score;
   let passed = summary.passed;
-  s.v8_summary = Some(summary);
+  s.show_v8_run(Some(summary));
   s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
   s.mode = StudioMode::V8Studio;
   s.status_line = format!("Lyra V8 complete (0 CU) · Score {score:.1}/100 · {}", if passed { "PASS" } else { "CHECK" }).into();
  }
  Ok(Done::V8Approved(summary))=>{
-  s.v8_summary = Some(summary);
+  if s.v8_summary.as_ref().is_some_and(|run|run.run_dir==summary.run_dir) {
+      s.v8_summary = Some(summary);
+  }
   s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
   s.status_line = "Hook approved atomically in session_graph.json (Record Finisher unlocked).".into();
  }
@@ -312,9 +338,13 @@ impl LyraStudio {
         self.parent = None;
         self.show_notes = false;
         self.selected = 0;
-        self.mode = StudioMode::Create;
+        self.show_v8_run(None);
+        if self.mode != StudioMode::V8Studio {
+            self.mode = StudioMode::Create;
+        }
         let _ = fs::remove_file(root().join("exports/current.txt"));
-        self.status_line = "Session cleared. Drop audio/zip or click Enable Astra -> Compose song.".into();
+        self.status_line =
+            "Session cleared. Drop audio/zip or click Enable Astra -> Compose song.".into();
     }
     fn run(&mut self, op: &'static str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() || paths.len() > 24 {
@@ -483,12 +513,18 @@ impl LyraStudio {
         if paid {
             self.requests += 1
         }
-        self.job("Composing original song with Astra 6.3 + REAPER…", cx, move || {
-            session::compose_song(paid, brief, sketch_mode, anchor, before)
-        })
+        self.job(
+            "Composing original song with Astra 6.3 + REAPER…",
+            cx,
+            move || session::compose_song(paid, brief, sketch_mode, anchor, before),
+        )
     }
     fn revise_song(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !self.enabled || self.proposal.is_some() || !self.dir.join("score.json").is_file() {
+        if self.busy
+            || !self.enabled
+            || self.proposal.is_some()
+            || !self.dir.join("score.json").is_file()
+        {
             return;
         }
         if self.paid && self.requests >= 10 {
@@ -551,21 +587,8 @@ impl LyraStudio {
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         let id: SharedString = id.into();
-        div()
+        m3_button(accent)
             .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(32.))
-            .px_3()
-            .flex_shrink_0()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(rgb(accent.unwrap_or(0x22293B)))
-            .text_color(rgb(if accent.is_some() { 0x101421 } else { 0xE8EBF7 }))
-            .hover(move |d| d.bg(rgb(if accent.is_some() { 0xCBF4EE } else { 0x36415C })))
-            .text_size(px(13.))
-            .font_weight(gpui::FontWeight::MEDIUM)
             .child(name.into())
             .on_click(cx.listener(move |s, _, w, cx| {
                 f(s, w, cx);
@@ -589,12 +612,13 @@ impl LyraStudio {
                             studio.tick_running = false;
                             return false;
                         }
-                        if let Some(p) = &mut studio.player {
+                        if studio.preview.is_none()
+                            && let Some(p) = &mut studio.player
+                        {
                             studio.scope.poll(p)
                         }
                         let still_playing = studio
-                            .player
-                            .as_ref()
+                            .transport()
                             .map(|p| {
                                 let playing = p.is_playing();
                                 if playing {
@@ -625,14 +649,14 @@ impl LyraStudio {
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        let Some(ref p) = self.player else {
+        let Some(p) = self.transport() else {
             self.playing = false;
             self.status_line = "No audio file loaded".into();
             cx.notify();
             return;
         };
+        p.set_playing(!self.playing);
         self.playing = !self.playing;
-        p.set_playing(self.playing);
         self.status_line = if self.playing {
             "Playing".into()
         } else {
@@ -644,86 +668,59 @@ impl LyraStudio {
         cx.notify();
     }
 
-    fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode = self.mode;
-        div()
-            .h(px(40.0))
+    fn transport(&self) -> Option<&WasapiWavPlayer> {
+        self.preview.as_ref().or(self.player.as_ref())
+    }
+
+    fn stop_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.playing = false;
+            self.status_line = "Preview closed".into();
+        }
+    }
+
+    fn render_titlebar(&self) -> gpui::Div {
+        row()
+            .h(px(44.))
+            .flex_shrink_0()
             .w_full()
-            .bg(rgb(0x0D1018))
+            .bg(rgb(M3_SURFACE))
             .border_b_1()
-            .border_color(rgb(0x22293B))
-            .px(px(14.0))
-            .flex()
-            .items_center()
-            .justify_between()
+            .border_color(rgb(M3_OUTLINE_SOFT))
+            .pl_4()
+            .pr_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         img(self.logo_img.clone())
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(5.0))
+                            .size(px(24.))
+                            .rounded_md()
                             .object_fit(ObjectFit::Cover),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xF8FAFC))
-                            .child("LYRA"),
-                    ),
+                    .child(m3_title().child("Lyra"))
+                    .child(div().mx_2().w(px(1.)).h(px(18.)).bg(rgb(M3_OUTLINE)))
+                    .child(m3_body().truncate().child(self.title.clone())),
             )
+            .child(m3_chip("0 CU Local", M3_SUCCESS, M3_OUTLINE))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .p(px(3.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(theme_m3::M3_SURFACE_1))
-                    .border_1()
-                    .border_color(rgb(theme_m3::M3_OUTLINE_SOFT))
-                    .child(self.mode_tab(
-                        "V8 Studio",
-                        StudioMode::V8Studio,
-                        mode == StudioMode::V8Studio,
-                        cx,
-                    ))
-                    .child(self.mode_tab(
-                        "Create",
-                        StudioMode::Create,
-                        mode == StudioMode::Create,
-                        cx,
-                    ))
-                    .child(self.mode_tab("Mix", StudioMode::Mix, mode == StudioMode::Mix, cx))
-                    .child(self.mode_tab(
-                        "Export",
-                        StudioMode::Export,
-                        mode == StudioMode::Export,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
+                row()
+                    .gap_1()
                     .child(
                         div()
                             .id("win-min")
-                            .w(px(32.0))
-                            .h(px(26.0))
+                            .w(px(38.0))
+                            .h(px(32.0))
                             .rounded(px(6.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgb(0xCBD5E1))
-                            .hover(|s| s.bg(rgb(0x1E2538)).text_color(rgb(0xFFFFFF)))
+                            .text_color(rgb(M3_TEXT))
+                            .hover(|s| s.bg(rgb(M3_SURFACE_3)).text_color(rgb(0xFFFFFF)))
                             .cursor_pointer()
                             .window_control_area(WindowControlArea::Min)
                             .child("—")
@@ -732,15 +729,15 @@ impl LyraStudio {
                     .child(
                         div()
                             .id("win-max")
-                            .w(px(32.0))
-                            .h(px(26.0))
+                            .w(px(38.0))
+                            .h(px(32.0))
                             .rounded(px(6.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgb(0xCBD5E1))
-                            .hover(|s| s.bg(rgb(0x1E2538)).text_color(rgb(0xFFFFFF)))
+                            .text_color(rgb(M3_TEXT))
+                            .hover(|s| s.bg(rgb(M3_SURFACE_3)).text_color(rgb(0xFFFFFF)))
                             .cursor_pointer()
                             .window_control_area(WindowControlArea::Max)
                             .child("☐")
@@ -749,14 +746,14 @@ impl LyraStudio {
                     .child(
                         div()
                             .id("win-close")
-                            .w(px(32.0))
-                            .h(px(26.0))
+                            .w(px(38.0))
+                            .h(px(32.0))
                             .rounded(px(6.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgb(0xCBD5E1))
+                            .text_color(rgb(M3_TEXT))
                             .hover(|s| s.bg(rgb(0xF43F5E)).text_color(rgb(0xFFFFFF)))
                             .cursor_pointer()
                             .window_control_area(WindowControlArea::Close)
@@ -766,46 +763,72 @@ impl LyraStudio {
             )
     }
 
-    fn mode_tab(
-        &self,
-        label: &'static str,
-        target: StudioMode,
-        active: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id(SharedString::from(format!("tab-{label}")))
-            .px(px(16.0))
-            .py(px(4.0))
-            .rounded(px(7.0))
-            .bg(if active {
-                rgb(0x22293B)
-            } else {
-                rgba(0x00000000)
-            })
-            .text_color(if active { rgb(0xFFFFFF) } else { rgb(0x94A3B8) })
-            .text_xs()
-            .font_weight(if active {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })
-            .cursor_pointer()
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.mode = target;
-                cx.notify();
-            }))
+    fn navigation_rail(&self, cx: &Context<Self>) -> gpui::Div {
+        let mut rail = col()
+            .w(px(84.))
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .pt_5()
+            .gap_4()
+            .bg(rgb(M3_SURFACE))
+            .border_r_1()
+            .border_color(rgb(M3_OUTLINE_SOFT));
+        for (target, icon, name) in [
+            (StudioMode::V8Studio, "\u{E9D9}", "V8 Studio"),
+            (StudioMode::Create, "\u{E710}", "Create"),
+            (StudioMode::Mix, "\u{E9E9}", "Mix"),
+            (StudioMode::Export, "\u{E896}", "Export"),
+        ] {
+            let active = self.mode == target;
+            rail = rail.child(
+                col()
+                    .id(name)
+                    .w(px(76.))
+                    .items_center()
+                    .gap_1()
+                    .py_1()
+                    .rounded_xl()
+                    .cursor_pointer()
+                    .text_color(rgb(if active { M3_PRIMARY } else { M3_TEXT_MUTED }))
+                    .hover(|d| d.bg(rgb(M3_SURFACE_2)).text_color(rgb(M3_PRIMARY)))
+                    .child(
+                        row()
+                            .justify_center()
+                            .w(px(56.))
+                            .h(px(32.))
+                            .rounded_full()
+                            .when(active, |d| d.bg(rgb(M3_PRIMARY_CONTAINER)))
+                            .font_family("Segoe MDL2 Assets")
+                            .text_size(px(18.))
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(name),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.mode != target {
+                            s.stop_preview();
+                            s.mode = target;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        rail
     }
 
     fn render_level_bar(&self, label: &'static str, level: f32) -> impl IntoElement {
         let pct = level.clamp(0.0, 1.0);
         let fill_color = if pct > 0.85 {
-            rgb(0xF43F5E)
+            rgb(M3_ERROR)
         } else if pct > 0.60 {
-            rgb(0xFBBF24)
+            rgb(M3_WARNING)
         } else {
-            rgb(0x38BDF8)
+            rgb(M3_PRIMARY)
         };
         div()
             .flex()
@@ -815,35 +838,42 @@ impl LyraStudio {
                 div()
                     .w(px(14.0))
                     .text_xs()
-                    .text_color(rgb(0x94A3B8))
+                    .text_color(rgb(M3_TEXT_MUTED))
                     .child(label),
             )
             .child(
                 div()
                     .flex_1()
                     .h(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x0B0D14))
+                    .rounded_full()
+                    .bg(rgb(M3_SURFACE_2))
                     .border_1()
-                    .border_color(rgb(0x1E2538))
+                    .border_color(rgb(M3_SURFACE_3))
+                    .hover(|d| d.border_color(rgb(M3_OUTLINE)))
                     .overflow_hidden()
-                    .child(div().h_full().w(gpui::relative(pct)).bg(fill_color)),
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(pct))
+                            .rounded_full()
+                            .bg(fill_color),
+                    ),
             )
     }
 
     fn stage(&self, cx: &Context<Self>) -> gpui::Div {
-        let p = self.player.as_ref();
+        let p = self.transport();
         let pos = p.map_or(0., |p| p.progress());
         let (now, end) = p.map_or((0., 0.), |p| p.position_secs());
         let (l, r) = p.map_or((0., 0.), |p| p.live_levels());
-        let mut head = row().child(
+        let mut head = row().flex_wrap().child(
             col()
                 .gap_1()
                 .flex_1()
                 .min_w_0()
                 .child(label(
                     match self.mode {
-                        StudioMode::V8Studio => "LYRA V8    /    MATERIAL 3 STUDIO (0 CU)",
+                        StudioMode::V8Studio => "V8 Studio",
                         StudioMode::Create => "CREATE    /    SESSION",
                         StudioMode::Mix => "MIX    /    LIVE",
                         StudioMode::Export => "EXPORT    /    STEREO MASTER",
@@ -855,7 +885,14 @@ impl LyraStudio {
                         .text_size(px(26.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .truncate()
-                        .child(self.title.clone()),
+                        .child(if self.mode == StudioMode::V8Studio {
+                            self.v8_summary.as_ref().map_or_else(
+                                || "Reference workspace".to_string(),
+                                |r| r.title.clone(),
+                            )
+                        } else {
+                            self.title.clone()
+                        }),
                 ),
         );
         if !self.busy {
@@ -875,9 +912,12 @@ impl LyraStudio {
                 s.status_line = "Choose files together to open a new session.".into();
             }));
             if !self.paths.is_empty() {
-                head = head.child(self.btn("Clear session", "clear_session", None, cx, |s, _, _| {
-                    s.clear_session();
-                }));
+                head =
+                    head.child(
+                        self.btn("Clear session", "clear_session", None, cx, |s, _, _| {
+                            s.clear_session();
+                        }),
+                    );
             }
             if let Some(parent) = self.parent.clone() {
                 head =
@@ -905,7 +945,7 @@ impl LyraStudio {
                 }));
             }
         }
-        if let Some(p) = &self.player {
+        if let Some(p) = self.transport() {
             let bpm = f64::from_bits(p.bpm.load(std::sync::atomic::Ordering::Acquire));
             head = head
                 .child(label(
@@ -924,7 +964,7 @@ impl LyraStudio {
                 .bg(rgb(0x21283c))
                 .child(div().bg(rgb(ICE)).h_full().w(gpui::relative(pos))),
         );
-        if self.paths.is_empty() {
+        if self.paths.is_empty() && self.mode != StudioMode::V8Studio {
             return v.child(
                 panel()
                     .flex_1()
@@ -943,194 +983,9 @@ impl LyraStudio {
         }
         match self.mode {
             StudioMode::V8Studio => {
-                let preset = V8_PRESETS[self.v8_preset_idx % V8_PRESETS.len()];
-                let meter = V8_METERS[self.v8_meter_idx % V8_METERS.len()];
-                let key = V8_KEYS[self.v8_key_idx % V8_KEYS.len()];
-                let ref_hint = self
-                    .paths
-                    .first()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Drop a reference WAV anywhere on the window");
-
-                let controls = theme_m3::m3_card()
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .text_color(rgb(theme_m3::M3_TEXT))
-                                    .child("Unified V8 Dissector + Physical Acoustic Preview"),
-                            )
-                            .child(theme_m3::m3_chip(
-                                "0 CU Local · Zero REAPER Required",
-                                theme_m3::M3_SUCCESS,
-                                theme_m3::M3_OUTLINE,
-                            )),
-                    )
-                    .child(label(
-                        format!("Reference (analysis only): {ref_hint}"),
-                        theme_m3::M3_TEXT_MUTED,
-                    ))
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(self.btn(
-                                &format!("Preset: {preset}"),
-                                "v8-preset",
-                                Some(theme_m3::M3_PRIMARY),
-                                cx,
-                                |s, _, cx| {
-                                    s.v8_preset_idx = (s.v8_preset_idx + 1) % V8_PRESETS.len();
-                                    cx.notify();
-                                },
-                            ))
-                            .child(self.btn(
-                                &format!("Meter: {meter}"),
-                                "v8-meter",
-                                Some(theme_m3::M3_PRIMARY),
-                                cx,
-                                |s, _, cx| {
-                                    s.v8_meter_idx = (s.v8_meter_idx + 1) % V8_METERS.len();
-                                    cx.notify();
-                                },
-                            ))
-                            .child(self.btn(
-                                &format!("Key: {key}"),
-                                "v8-key",
-                                Some(theme_m3::M3_PRIMARY),
-                                cx,
-                                |s, _, cx| {
-                                    s.v8_key_idx = (s.v8_key_idx + 1) % V8_KEYS.len();
-                                    cx.notify();
-                                },
-                            ))
-                            .when(!self.busy && !self.paths.is_empty(), |d| {
-                                d.child(self.btn(
-                                    "Run Lyra V8 Pipeline (0 CU)",
-                                    "v8-run",
-                                    Some(theme_m3::M3_SUCCESS),
-                                    cx,
-                                    |s, _, cx| {
-                                        let Some(ref_wav) = s.paths.first().cloned() else {
-                                            return;
-                                        };
-                                        let preset_s = V8_PRESETS[s.v8_preset_idx % V8_PRESETS.len()].to_string();
-                                        let meter_s = V8_METERS[s.v8_meter_idx % V8_METERS.len()].to_string();
-                                        let key_s = V8_KEYS[s.v8_key_idx % V8_KEYS.len()].to_string();
-                                        let title_s = if s.title.trim().is_empty() || s.title == "New session" {
-                                            "Lyra V8 Original".to_string()
-                                        } else {
-                                            s.title.clone()
-                                        };
-                                        let ns = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_nanos())
-                                            .unwrap_or(0);
-                                        let out_dir = root().join("exports/v8_runs").join(format!("v8_{ns}"));
-                                        let repo = root();
-                                        s.job("Running Lyra V8 Dissector + Recomposer + Preview Synth (0 CU)…", cx, move || {
-                                            let req = V8RunRequest {
-                                                reference_wav: ref_wav,
-                                                out_dir,
-                                                title: title_s,
-                                                preset_id: preset_s,
-                                                target_key: Some(key_s),
-                                                target_meter: Some(meter_s),
-                                                target_bpm: None,
-                                                max_preview_sec: Some(12.0),
-                                            };
-                                            Ok(Done::V8Complete(v8_bridge::run_v8_pipeline_offline(&repo, &req)?))
-                                        });
-                                    },
-                                ))
-                            }),
-                    );
-                v = v.child(controls);
-
-                if let Some(summary) = self.v8_summary.clone() {
-                    let mut axes_card = theme_m3::m3_card().child(
-                        row()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .text_color(rgb(theme_m3::M3_TEXT))
-                                    .child(format!("6-Axis Hit Verifier · {}", summary.title)),
-                            )
-                            .child(theme_m3::m3_chip(
-                                format!(
-                                    "{} · {:.1}/100 · Lift {:.1} dB · Pocket {:.1} ms",
-                                    if summary.passed { "PASS" } else { "CHECK" },
-                                    summary.overall_score,
-                                    summary.macro_lift_db,
-                                    summary.inter_role_pocket_ms
-                                ),
-                                if summary.passed { theme_m3::M3_SUCCESS } else { theme_m3::M3_ERROR },
-                                theme_m3::M3_OUTLINE,
-                            )),
-                    );
-                    for (axis, sc) in &summary.axis_scores {
-                        axes_card = axes_card.child(theme_m3::m3_axis_meter(axis, *sc));
-                    }
-                    let gate_lbl = if summary.hook_approved_by_human {
-                        "Hook Approved (Record Finisher Unlocked)"
-                    } else {
-                        "Approve Hook Gate -> Unlock Record Finisher"
-                    };
-                    let run_dir_approve = summary.run_dir.clone();
-                    axes_card = axes_card.child(
-                        row()
-                            .when(summary.preview_wav.is_some() && !self.busy, |d| {
-                                let pwav = summary.preview_wav.clone().unwrap();
-                                d.child(self.btn(
-                                    "Audition V8 Preview (Native WASAPI)",
-                                    "v8-audition",
-                                    Some(theme_m3::M3_PRIMARY),
-                                    cx,
-                                    move |s, _, cx| {
-                                        s.run("open", vec![pwav.clone()], cx);
-                                    },
-                                ))
-                            })
-                            .when(!summary.hook_approved_by_human && !self.busy, |d| {
-                                d.child(self.btn(
-                                    gate_lbl,
-                                    "v8-approve",
-                                    Some(theme_m3::M3_WARNING),
-                                    cx,
-                                    move |s, _, cx| {
-                                        let dir = run_dir_approve.clone();
-                                        s.job("Approving V8 hook atomically…", cx, move || {
-                                            v8_bridge::approve_v8_hook_atomic(&dir)?;
-                                            Ok(Done::V8Approved(v8_bridge::load_v8_run_summary(&dir)?))
-                                        });
-                                    },
-                                ))
-                            })
-                            .when(summary.hook_approved_by_human, |d| {
-                                d.child(theme_m3::m3_chip(
-                                    "✓ Hook Approved",
-                                    theme_m3::M3_SUCCESS,
-                                    theme_m3::M3_SUCCESS,
-                                ))
-                            }),
-                    );
-                    v = v.child(axes_card);
-
-                    if !summary.sections.is_empty() {
-                        v = v.child(
-                            theme_m3::m3_card()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .text_color(rgb(theme_m3::M3_TEXT))
-                                        .child("Section Macro-Dynamic Arc (dB)"),
-                                )
-                                .child(theme_m3::m3_section_arc_bars(&summary.sections)),
-                        );
-                    }
+                v = v.child(self.v8_workspace(cx));
+                if p.is_none() {
+                    return v;
                 }
             }
             StudioMode::Create => {
@@ -1443,15 +1298,18 @@ impl LyraStudio {
                 }
                 if self.enabled && self.mark.is_none() {
                     if !self.paths.is_empty() {
-                        action = action
-                            .child(
-                                self.btn("Mix level", "level", None, cx, |s, _, cx| s.send(false, cx)),
-                            )
-                            .child(
-                                self.btn("Compose take", "send", Some(LILAC), cx, |s, _, cx| {
-                                    s.compose_take(cx)
-                                }),
-                            );
+                        action =
+                            action
+                                .child(self.btn("Mix level", "level", None, cx, |s, _, cx| {
+                                    s.send(false, cx)
+                                }))
+                                .child(self.btn(
+                                    "Compose take",
+                                    "send",
+                                    Some(LILAC),
+                                    cx,
+                                    |s, _, cx| s.compose_take(cx),
+                                ));
                     }
                     action = action
                         .child(self.btn(
@@ -1545,7 +1403,11 @@ impl LyraStudio {
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .text_color(rgb(if self.text.is_empty() { DIM } else { 0xffffff }))
+                                    .text_color(rgb(if self.text.is_empty() {
+                                        DIM
+                                    } else {
+                                        0xffffff
+                                    }))
                                     .whitespace_normal()
                                     .child(display),
                             ),
@@ -1574,7 +1436,7 @@ impl LyraStudio {
             )
         }
         let mut bar = row();
-        if let Some(p) = &self.player {
+        if let Some(p) = self.transport() {
             let (a, b) = p.position_secs();
             bar = bar
                 .child(self.btn(
@@ -1595,7 +1457,7 @@ impl LyraStudio {
                     cx,
                     |s, _, _| {
                         s.loop_on = !s.loop_on;
-                        if let Some(p) = &s.player {
+                        if let Some(p) = s.transport() {
                             p.set_loop(s.loop_on)
                         }
                     },
@@ -1604,6 +1466,13 @@ impl LyraStudio {
                     format!("{}  /  {}", format_mm_ss(a), format_mm_ss(b)),
                     DIM,
                 ))
+        }
+        if self.preview.is_some() {
+            bar = bar.child(
+                self.btn("Close preview", "close-preview", None, cx, |s, _, _| {
+                    s.stop_preview()
+                }),
+            );
         }
         dock.child(
             bar.child(div().flex_1()).child(
@@ -1617,8 +1486,8 @@ impl Render for LyraStudio {
         col()
             .gap_0()
             .size_full()
-            .bg(rgb(0x0B0D14))
-            .text_color(rgb(0xF4F6FF))
+            .bg(rgb(M3_BG))
+            .text_color(rgb(M3_TEXT))
             .font_family("Segoe UI")
             .track_focus(&self.focus)
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
@@ -1748,23 +1617,34 @@ impl Render for LyraStudio {
                 s.cursor = s.cursor.min(s.text.chars().count());
                 cx.notify()
             }))
-            .child(self.render_titlebar(cx))
+            .child(self.render_titlebar())
             .child(
-                col()
+                div()
+                    .flex()
                     .flex_1()
                     .min_h_0()
-                    .px_6()
-                    .py_4()
-                    .gap_3()
+                    .child(self.navigation_rail(cx))
                     .child(
-                        div()
-                            .id("viewport")
+                        col()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .child(self.stage(cx)),
-                    )
-                    .child(self.dock(w, cx)),
+                            .min_w_0()
+                            .px_6()
+                            .py_4()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id(("viewport", self.mode as usize))
+                                    .when(self.mode == StudioMode::V8Studio, |d| {
+                                        d.track_scroll(&self.v8_scroll)
+                                    })
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(self.stage(cx)),
+                            )
+                            .child(self.dock(w, cx)),
+                    ),
             )
     }
 }
