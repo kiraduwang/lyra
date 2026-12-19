@@ -103,9 +103,108 @@ pub fn load(dir: &Path) -> Result<Session> {
         notes,
     })
 }
-pub fn worker(job: Value) -> Result<PathBuf> {
+#[derive(Debug, PartialEq)]
+pub enum AudioFormat {
+    Direct,
+    Decode,
+}
+
+pub fn audio_format(path: &Path) -> Option<AudioFormat> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "wav" | "mp3" | "flac" | "ogg" | "opus" | "m4a" | "aiff" | "aif" => {
+            Some(AudioFormat::Direct)
+        }
+        "aac" | "wma" | "webm" | "mp4" => Some(AudioFormat::Decode),
+        _ => None,
+    }
+}
+
+// The worker only accepts eight suffixes. Stage the remaining containers as
+// float WAV, retaining the source stem name and the worker's size/time limits.
+struct StagedAudio(Vec<PathBuf>);
+
+impl Drop for StagedAudio {
+    fn drop(&mut self) {
+        for wav in &self.0 {
+            let _ = fs::remove_file(wav);
+            if let Some(dir) = wav.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+impl StagedAudio {
+    fn prepare(&mut self, job: &mut Value, ffmpeg: &Path) -> Result<()> {
+        let paths = job["paths"].as_array_mut().context("Missing audio paths")?;
+        for (index, entry) in paths.iter_mut().enumerate() {
+            let source = Path::new(entry.as_str().context("Invalid path")?);
+            if audio_format(source).context("Unsupported audio format")? == AudioFormat::Direct {
+                continue;
+            }
+            ensure!(
+                source.is_file() && source.metadata()?.len() <= 1 << 30,
+                "Invalid or oversized audio file"
+            );
+            let dir = std::env::temp_dir().join(format!(
+                "lyra-{}-{}-{index}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+            let wav = dir
+                .join(source.file_name().context("Missing filename")?)
+                .with_extension("wav");
+            fs::create_dir(&dir)?;
+            self.0.push(wav.clone());
+            let status = Command::new(ffmpeg)
+                .creation_flags(0x08000000)
+                .args([
+                    "-nostdin",
+                    "-n",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                ])
+                .arg(source)
+                .args([
+                    "-map",
+                    "0:a:0",
+                    "-vn",
+                    "-t",
+                    "601",
+                    "-ac",
+                    "2",
+                    "-af",
+                    "aresample=44100:filter_size=64",
+                    "-c:a",
+                    "pcm_f32le",
+                ])
+                .arg(&wav)
+                .status()
+                .context("Could not start FFmpeg")?;
+            ensure!(status.success(), "Could not decode the audio stream");
+            *entry = json!(wav);
+        }
+        Ok(())
+    }
+}
+
+pub fn worker(mut job: Value) -> Result<PathBuf> {
     let rt = runtime();
+    let bin = rt.join("ffmpeg");
+    let mut staged = StagedAudio(Vec::new());
+    if job["op"] == "import" {
+        staged.prepare(&mut job, &bin.join("ffmpeg.exe"))?;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let search = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?;
     let mut child = Command::new(rt.join("splitter-venv/Scripts/python.exe"))
+        .env("PATH", search)
         .arg(root().join("workers/stem-separator/studio.py"))
         .env("LYRA_MODELS", rt.join("models"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -125,105 +224,6 @@ pub fn worker(job: Value) -> Result<PathBuf> {
         job["out"].as_str().context("Missing destination")?,
     ))
 }
-pub fn voice() -> Result<String> {
-    let rt = runtime();
-    let dir = output();
-    fs::create_dir_all(&dir)?;
-    let file = dir.join("voice.wav");
-    lyra_audio::record_note(&file)?;
-    let model = rt.join("models/whisper/base.en.pt");
-    ensure!(model.is_file(), "No offline model");
-    let res = Command::new(rt.join("splitter-venv/Scripts/python.exe"))
-        .creation_flags(0x08000000)
-        .env("HTTPS_PROXY", "http://127.0.0.1:1")
-        .env("PYTHONUTF8", "1")
-        .arg(rt.join("splitter/listen.py"))
-        .arg("--models")
-        .arg(model.parent().unwrap())
-        .arg("--input")
-        .arg(file)
-        .output()?;
-    ensure!(res.status.success(), "No transcript");
-    let value: Value = serde_json::from_slice(&res.stdout)?;
-    Ok(value["text"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .context("No speech")?
-        .to_owned())
-}
-
-pub fn plan(
-    paid: bool,
-    blueprint: bool,
-    text: String,
-    names: Vec<String>,
-    notes: Vec<Value>,
-    guard: &mut lyra_core::SpendGuard,
-) -> Result<super::Done> {
-    use lyra_composer::*;
-
-    let prefix = build_cached_prefix(
-        &json!({"track_data":names,"feedback_data":notes.iter().rev().take(12).collect::<Vec<_>>()}),
-        &Default::default(),
-    );
-    let request = if blueprint {
-        format!("Write a full Composition Blueprint for this brief. {text}")
-    } else {
-        format!(
-            "For this mix propose exactly one global level change. Return ONLY JSON like {{\"tool\":\"set_stem_vibe\",\"args\":{{\"stem\":\"exact track name\",\"volume_db\":-3,\"pan\":0,\"tilt_eq\":0,\"bar_range\":null}}}}. Do not claim any edits. User request: {text}"
-        )
-    };
-    let r = tokio::runtime::Runtime::new()?.block_on(async {
-        if !paid {
-            return subscription(&prefix, &request)
-                .await
-                .map(|summary| ComposerTurnResult {
-                    summary,
-                    estimated_cost_usd: 0.,
-                });
-        }
-        let key = lyra_core::SecretVault::load_openai_key()?.context("Missing credential")?;
-        let mut client = ComposerClient::new(DEFAULT_MODEL_ID)?;
-        client.gate = ComposerGate::Active;
-        client
-            .send_producer_prompt(&key, &prefix, &request, "medium", guard)
-            .await
-    })?;
-    if blueprint {
-        return Ok(super::Done::Blueprint(r.summary));
-    }
-    let call: MusicalToolCall = serde_json::from_str(r.summary.trim())?;
-    validate_tool_call(&call)?;
-    if let MusicalToolCall::SetStemVibe {
-        stem,
-        volume_db,
-        pan: 0.,
-        tilt_eq: 0.,
-        bar_range: None,
-    } = call
-    {
-        let i = names
-            .iter()
-            .position(|n| n == &stem)
-            .context("Unknown stem")?;
-        ensure!(
-            names.iter().filter(|v| *v == &stem).count() == 1 && volume_db <= 6.,
-            "Ambiguous or excessive level"
-        );
-        return Ok(super::Done::Plan(i, volume_db));
-    }
-    anyhow::bail!("Unsupported edit")
-}
-pub fn apply(index: usize, name: String, db: f32) -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let mut bridge = lyra_reaper::ReaperMcpClient::spawn_stdio().await?;
-        bridge.initialize().await?;
-        let r = bridge.set_level(index, &name, db).await;
-        bridge.shutdown().await;
-        r
-    })
-}
-
 async fn subscription(prefix: &str, request: &str) -> Result<String> {
     use std::time::Duration;
     use tokio::{io::AsyncWriteExt, process::Command as AsyncCommand, time::timeout};
@@ -388,56 +388,12 @@ Use 1 to 64 such edits, in order. Track numbers start at 1. Time is absolute sec
 
 pub fn load_default_anchor() -> Option<Value> {
     let p = root().join("exports/stems/louis_guiabern/reference_blueprint.json");
-    fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    fs::read(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-pub fn set_anchor(path: PathBuf) -> Result<Value> {
-    let dir = worker(json!({"op": "anchor", "out": output(), "path": path}))?;
-    let bp_bytes = fs::read(dir.join("reference_blueprint.json"))?;
-    let bp: Value = serde_json::from_slice(&bp_bytes)?;
-    if let Some(slug) = bp["slug"].as_str() {
-        let stem_dir = root().join("exports/stems").join(slug);
-        if stem_dir.is_dir() {
-            let _ = fs::write(stem_dir.join("reference_blueprint.json"), &bp_bytes);
-        }
-    }
-    Ok(bp)
-}
-
-fn collect_stem_crate() -> Value {
-    let stems_dir = root().join("exports/stems");
-    let cat_path = stems_dir.join("catalog.json");
-    if let Ok(bytes) = fs::read(&cat_path)
-        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
-    {
-        return v;
-    }
-    let mut entries = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(&stems_dir) {
-        for entry in read_dir.flatten() {
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let slug = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let mut wavs = Vec::new();
-            if let Ok(sub) = fs::read_dir(&p) {
-                for f in sub.flatten() {
-                    let fp = f.path();
-                    if fp.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-                        wavs.push(format!("exports/stems/{slug}/{}", f.file_name().to_string_lossy()));
-                    }
-                }
-            }
-            wavs.sort();
-            if !wavs.is_empty() {
-                entries.push(json!({"slug": slug, "stems": wavs}));
-            }
-        }
-    }
-    Value::Array(entries)
-}
-
+#[cfg(test)]
 pub fn extract_json_object(raw: &str) -> Result<Value> {
     let cleaned = raw.trim();
     let slice = match (cleaned.find('{'), cleaned.rfind('}')) {
@@ -449,192 +405,6 @@ pub fn extract_json_object(raw: &str) -> Result<Value> {
         serde_json::from_value(val.clone()).context("Score schema mismatch")?;
     lyra_reaper::score_render::validate_score_project(&parsed)?;
     Ok(val)
-}
-
-async fn run_composer_prompt(
-    paid: bool,
-    prefix: &str,
-    request: &str,
-    effort: &str,
-    max_usd: f64,
-) -> Result<String> {
-    use lyra_composer::*;
-    if !paid {
-        return subscription(prefix, request).await;
-    }
-    let key = lyra_core::SecretVault::load_openai_key()?.context("Missing API credential")?;
-    let mut client = ComposerClient::new(DEFAULT_MODEL_ID)?;
-    client.gate = ComposerGate::Active;
-    Ok(client
-        .send_producer_prompt(
-            &key,
-            prefix,
-            request,
-            effort,
-            &mut lyra_core::SpendGuard::new(max_usd),
-        )
-        .await?
-        .summary)
-}
-
-fn compact_anchor(anchor: &Option<Value>) -> Value {
-    match anchor {
-        Some(a) => json!({
-            "slug": a["slug"],
-            "estimated_key": a["estimated_key"],
-            "estimated_bpm": a["estimated_bpm"],
-            "total_bars": a["total_bars"],
-            "tochka_bar": a["tochka_bar"],
-            "drop_bars": a["drop_bars"],
-            "sections": a["sections"],
-        }),
-        None => Value::Null,
-    }
-}
-
-fn compact_stem_crate(raw: &Value) -> Value {
-    let stems_dir = root().join("exports/stems");
-    let Some(arr) = raw.as_array() else {
-        return raw.clone();
-    };
-    let items: Vec<Value> = arr
-        .iter()
-        .map(|entry| {
-            let slug = entry["slug"].as_str().unwrap_or_default();
-            let mut wav_paths = Vec::new();
-            if !slug.is_empty()
-                && let Ok(sub) = fs::read_dir(stems_dir.join(slug))
-            {
-                for f in sub.flatten() {
-                    let fp = f.path();
-                    if fp.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-                        wav_paths.push(format!(
-                            "exports/stems/{slug}/{}",
-                            f.file_name().to_string_lossy()
-                        ));
-                    }
-                }
-                wav_paths.sort();
-            }
-            if entry.get("active_categories").is_some() {
-                json!({
-                    "slug": slug,
-                    "estimated_key": entry["estimated_key"],
-                    "estimated_bpm": entry["estimated_bpm"],
-                    "active_categories": entry["active_categories"],
-                    "top_windows_secs": entry["top_windows_secs"],
-                    "wav_paths": wav_paths,
-                })
-            } else {
-                entry.clone()
-            }
-        })
-        .collect();
-    Value::Array(items)
-}
-
-pub fn compose_song(
-    paid: bool,
-    brief: String,
-    sketch_mode: bool,
-    anchor: Option<Value>,
-    before: Option<String>,
-) -> Result<super::Done> {
-    use lyra_composer::*;
-    let stem_crate = compact_stem_crate(&collect_stem_crate());
-    let anchor_compact = compact_anchor(&anchor);
-    let prefix = build_cached_prefix(
-        &json!({
-            "reference_anchor": anchor_compact,
-            "stem_crate": stem_crate
-        }),
-        &Default::default(),
-    );
-    let anchor_slug = anchor
-        .as_ref()
-        .and_then(|a| a["slug"].as_str())
-        .unwrap_or("none");
-    let scope_desc = if sketch_mode {
-        "focused 16-24 bar (~24-32s) studio proof sketch ScoreProject JSON with \"sketch_mode\": true and \"bars\" in 16..=24"
-    } else {
-        "complete original 32-64 bar ScoreProject JSON with \"sketch_mode\": false and \"bars\" in 32..=64"
-    };
-    let request = format!(
-        "Compose a {scope_desc} inspired by reference_anchor ({anchor_slug}) — inherit its human section pacing, drop bars, and tochka climax timing while writing 100% original motif, harmony, and counterpoint. Output ONLY raw JSON (no Markdown fences, no prose). Schema keys: title (sleek, non-cringe), bpm (number, e.g. 160.0), bars (integer), key (e.g. \"Dm\"), sketch_mode (boolean), reference_anchor (string or null), sections ([{{\"name\",\"start_bar\",\"end_bar\"}}]), midi_tracks ([{{\"name\",\"bus\"(optional, use \"Drums\" on Kick/Snare/Hats),\"preset\",\"gain_db\",\"pan\",\"notes\":[{{\"step\",\"pitch\",\"duration_steps\",\"velocity\"}}]}}]), stem_tracks ([{{\"name\",\"source_wav\",\"gain_db\",\"pan\",\"placements\":[{{\"at_bar\",\"source_start_secs\",\"duration_secs\",\"pitch_semitones\",\"gain_db\",\"target_rms_db\",\"fade_in_secs\",\"fade_out_secs\",\"reverse\"(optional bool)}}]}}]). Strict rules: use REAL acoustic sfizz presets ONLY (sfz_piano, sfz_strings, sfz_violin_spic, sfz_viola, sfz_cello, sfz_cello_spic, sfz_contrabass, sfz_brass, sfz_trombone, sfz_trumpet, sfz_tuba, sfz_timpani, sfz_harp, sfz_organ, sfz_bass, sfz_drums_full — NEVER lead_pluck or synth beep leads), use ONLY intact ripped vocal/instrumental stems from stem_crate with duration_secs >= 0.5 and abs(pitch_semitones) <= 2.0 harmonized to your chords. User brief: {}",
-        serde_json::to_string(&brief)?
-    );
-
-    let text = tokio::runtime::Runtime::new()?
-        .block_on(run_composer_prompt(paid, &prefix, &request, "medium", 0.08))?;
-
-    let _ = fs::write(root().join("exports/last_astra_raw.txt"), text.as_bytes());
-    let score = extract_json_object(&text)?;
-    let _ = fs::write(
-        root().join("exports/astra_score.json"),
-        serde_json::to_vec_pretty(&score)?,
-    );
-    let mut job = json!({
-        "op": "score",
-        "out": output(),
-        "score": score,
-        "master": true,
-        "target": -14
-    });
-    if let Some(prev) = before.filter(|s| !s.is_empty()) {
-        job["before"] = Value::String(prev);
-    }
-    let dir = worker(job)?;
-    Ok(super::Done::Loaded(load(&dir)?, false))
-}
-
-pub fn revise_song(
-    paid: bool,
-    brief: String,
-    current_dir: PathBuf,
-    notes: Vec<Value>,
-    anchor: Option<Value>,
-    before: Option<String>,
-) -> Result<super::Done> {
-    use lyra_composer::*;
-    let current_score: Value = serde_json::from_slice(&fs::read(current_dir.join("score.json"))?)
-        .context("Missing score.json in active session")?;
-    let stem_crate = compact_stem_crate(&collect_stem_crate());
-    let anchor_compact = compact_anchor(&anchor);
-    let prefix = build_cached_prefix(
-        &json!({
-            "current_score": current_score,
-            "feedback_notes": notes,
-            "reference_anchor": anchor_compact,
-            "stem_crate": stem_crate
-        }),
-        &Default::default(),
-    );
-    let request = format!(
-        "Surgically revise ONLY the Rework bars/weak spots of current_score while preserving every Keep bar/section unchanged. Keep all valid acoustic sfizz presets and intact stem phrase rules (duration_secs >= 0.5, abs(pitch_semitones) <= 2.0, never synth beep leads). Output ONLY the complete updated raw ScoreProject JSON object (no Markdown fences, no prose). User brief: {}",
-        serde_json::to_string(&brief)?
-    );
-
-    let text = tokio::runtime::Runtime::new()?
-        .block_on(run_composer_prompt(paid, &prefix, &request, "medium", 0.08))?;
-
-    let _ = fs::write(root().join("exports/last_astra_raw.txt"), text.as_bytes());
-    let score = extract_json_object(&text)?;
-    let _ = fs::write(
-        root().join("exports/astra_score.json"),
-        serde_json::to_vec_pretty(&score)?,
-    );
-    let mut job = json!({
-        "op": "score",
-        "out": output(),
-        "score": score,
-        "master": true,
-        "target": -14
-    });
-    if let Some(prev) = before.filter(|s| !s.is_empty()) {
-        job["before"] = Value::String(prev);
-    }
-    let dir = worker(job)?;
-    Ok(super::Done::Loaded(load(&dir)?, false))
 }
 
 pub fn import_stem_zip(zip_path: PathBuf) -> Result<String> {
@@ -672,6 +442,19 @@ pub fn import_stem_zip(zip_path: PathBuf) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_import_formats() {
+        for ext in [
+            "wav", "MP3", "flac", "ogg", "opus", "m4a", "aiff", "aif", "AAC", "wma", "webm", "mp4",
+        ] {
+            assert!(audio_format(Path::new(&format!("song.{ext}"))).is_some());
+        }
+        assert_eq!(
+            audio_format(Path::new("clip.Mp4")),
+            Some(AudioFormat::Decode)
+        );
+        assert_eq!(audio_format(Path::new("song.mp3.exe")), None);
+    }
     #[test]
     fn reject_invalid_scores() {
         let mut v = json!({"edits":[{"track":1,"at":1,"source":0,"seconds":2,"db":-3}]});

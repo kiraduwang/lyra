@@ -34,7 +34,7 @@ ROLE_BANDS: dict[str, tuple[float, float]] = {
 
 
 def read_wav_stereo(path: Path) -> tuple[np.ndarray, int]:
-    """Read PCM/float stereo WAV into float64 (N, 2) without requiring soundfile."""
+    """Read any audio file (WAV, MP3, FLAC, OPUS, M4A, OGG, AIFF...) into float64 stereo (N, 2)."""
     path = Path(path)
     try:
         import soundfile as sf  # type: ignore
@@ -43,8 +43,24 @@ def read_wav_stereo(path: Path) -> tuple[np.ndarray, int]:
         if data.shape[1] == 1:
             data = np.column_stack([data[:, 0], data[:, 0]])
         return data[:, :2], int(sr)
-    except (ImportError, AttributeError):
+    except Exception:
         pass
+
+    # Fallback: decode any non-WAV/compressed format via local ffmpeg to 48 kHz float32 stereo
+    import shutil
+    import subprocess
+
+    ff = shutil.which("ffmpeg")
+    if ff:
+        res = subprocess.run(
+            [ff, "-v", "error", "-i", str(path), "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", "48000", "pipe:1"],
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        if res.returncode == 0 and len(res.stdout) >= 8:
+            arr = np.frombuffer(res.stdout, dtype="<f4").reshape(-1, 2).astype(np.float64)
+            return arr, 48000
 
     raw = path.read_bytes()
     pos = 12

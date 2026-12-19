@@ -4,23 +4,22 @@ mod theme_m3;
 mod v8_view;
 mod viz;
 use gpui::{
-    App, Bounds, Context, ExternalPaths, FocusHandle, Image, ImageFormat, KeyDownEvent,
-    MouseButton, ObjectFit, SharedString, Window, WindowBounds, WindowControlArea, WindowOptions,
-    div, img, prelude::*, px, rgb, rgba,
+    App, Bounds, Context, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, SharedString,
+    Window, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
 };
 use lyra_audio::WasapiWavPlayer;
 use lyra_backend::v8_bridge::{self, V8RunRequest, V8RunSummary};
 use serde_json::{Value, json};
 use session::{output, root};
-use std::{fs, io::Write, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use theme_m3::*;
-const LYRA_LOGO_PNG: &[u8] = include_bytes!("../assets/lyra-logo.png");
 const WAVE_BARS: usize = 160;
 const ICE: u32 = M3_PRIMARY;
 const DIM: u32 = M3_TEXT_MUTED;
 const LILAC: u32 = 0xBAAAFF;
-const COLORS: [u32; 7] = [ICE, LILAC, 0xF7AC83, 0x7CC8FF, 0xE59AB7, 0xF4D680, 0x90B4CD];
-const V8_PRESETS: [&str; 2] = ["opera_belico", "reggaeton_belico"];
+const COLORS: [u32; 7] = [
+    ICE, 0x3B82F6, 0x8B5CF6, 0x14B8A6, 0xE59AB7, 0xF4D680, 0x90B4CD,
+];
 const V8_METERS: [&str; 5] = ["3/4", "6/8", "4/4", "5/8", "7/8"];
 const V8_KEYS: [&str; 6] = [
     "E Minor", "D Minor", "C Minor", "A Minor", "C Major", "G Major",
@@ -28,10 +27,8 @@ const V8_KEYS: [&str; 6] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StudioMode {
-    V8Studio,
-    Create,
-    Mix,
-    Export,
+    Studio,
+    MixExport,
 }
 #[derive(Clone)]
 struct StemChannel {
@@ -39,7 +36,6 @@ struct StemChannel {
     db: f32,
     solo: bool,
     mute: bool,
-    peaks: Vec<f32>,
 }
 fn format_mm_ss(s: f32) -> String {
     format!("{:02}:{:02}", s as usize / 60, s as usize % 60)
@@ -58,9 +54,6 @@ fn label(t: impl Into<SharedString>, color: u32) -> gpui::Div {
         .text_size(px(13.))
         .text_color(rgb(color))
         .child(t.into())
-}
-fn panel() -> gpui::Div {
-    theme_m3::m3_card()
 }
 fn peaks(frames: &[[f32; 2]]) -> Vec<f32> {
     frames
@@ -85,14 +78,9 @@ fn gains(stems: &[StemChannel]) -> Vec<f32> {
         .collect()
 }
 enum Done {
-    Anchor(Value),
-    Blueprint(String),
     Imported(String, Option<Value>),
     Loaded(session::Session, bool),
     Message(String),
-    Voice(String),
-    Plan(usize, f32),
-    Applied(usize, f32),
     Preview(Vec<Vec<[f32; 2]>>, u32, PathBuf),
     V8Complete(V8RunSummary),
     V8Approved(V8RunSummary),
@@ -105,7 +93,6 @@ struct LyraStudio {
     playing: bool,
     loop_on: bool,
     tick_running: bool,
-    logo_img: Arc<Image>,
     player: Option<WasapiWavPlayer>,
     stems: Vec<StemChannel>,
     title: String,
@@ -119,23 +106,20 @@ struct LyraStudio {
     keep: bool,
     focus: FocusHandle,
     text: String,
-    enabled: bool,
-    proposal: Option<(usize, f32)>,
+    ace: v8_view::AceSettings,
+    details: bool,
+    analysis: bool,
     club: bool,
     show_notes: bool,
-    paid: bool,
-    requests: u32,
-    blueprint: String,
     parent: Option<PathBuf>,
     anchor: Option<Value>,
-    sketch_mode: bool,
+
     cursor: usize,
     select_all: bool,
-    v8_preset_idx: usize,
     v8_meter_idx: usize,
     v8_key_idx: usize,
     preview: Option<WasapiWavPlayer>,
-    v8_scroll: gpui::ScrollHandle,
+    score: v8_view::Score,
     v8_summary: Option<V8RunSummary>,
     v8_runs: Vec<V8RunSummary>,
 }
@@ -145,11 +129,10 @@ impl LyraStudio {
             visual: Default::default(),
             scope: Default::default(),
             visible: true,
-            mode: StudioMode::V8Studio,
+            mode: StudioMode::Studio,
             playing: false,
             loop_on: false,
             tick_running: false,
-            logo_img: Arc::new(Image::from_bytes(ImageFormat::Png, LYRA_LOGO_PNG.to_vec())),
             player: None,
             stems: vec![],
             title: "New session".into(),
@@ -163,23 +146,20 @@ impl LyraStudio {
             keep: false,
             focus: cx.focus_handle(),
             text: String::new(),
-            enabled: false,
-            proposal: None,
+            ace: Default::default(),
+            details: false,
+            analysis: false,
             club: false,
             show_notes: false,
-            paid: false,
-            requests: 0,
-            blueprint: String::new(),
             parent: None,
             anchor: session::load_default_anchor(),
-            sketch_mode: true,
+
             cursor: 0,
             select_all: false,
-            v8_preset_idx: 0,
             v8_meter_idx: 0,
             v8_key_idx: 0,
             preview: None,
-            v8_scroll: gpui::ScrollHandle::new(),
+            score: Default::default(),
             v8_summary: None,
             v8_runs: v8_bridge::list_v8_runs(&root().join("exports/v8_runs")),
         };
@@ -207,102 +187,174 @@ impl LyraStudio {
         self.busy = true;
         self.status_line = msg.to_owned().into();
         cx.notify();
-        cx.spawn(async move|this,cx|{
- let result=cx.background_executor().spawn(async move{task()}).await;
- let _=this.update(cx,|s,cx|{
- s.busy=false;
- match result{
- Err(err)=>{
- let detail=format!("{err:#}");
- let _=fs::write(root().join("exports/last_error.log"),format!("{detail}\n"));
- let friendly=match s.status_line.as_ref(){
- "Listening for 10 seconds, then transcribing locally…"=>"Check the microphone and offline Whisper model.",
- "Extracting reference blueprint…"=>"Could not analyze that reference track. Choose a clean WAV, OPUS, FLAC, or MP3.",
- "Composing original song with Astra 6.3 + REAPER…"=>"Compose failed",
- "Revising score with Astra 6.3 + REAPER…"=>"Revise failed",
- "Importing stem pack zip…"=>"Import zip failed",
- "Composing with Astra 6.3…"=>"No new take. Check sign-in and the brief.",
- "Asking Astra…"=>"Check ChatGPT sign-in or API provider.",
- "Sending level to REAPER…"=>"Check the REAPER bridge and matching track name.",
- "Mastering…"=>"Check the mix for silence, short audio or a failed peak check.",
- _=>"Load failed"};
- let short_err:String=detail.lines().next().unwrap_or("").chars().take(70).collect();
- s.status_line=if short_err.is_empty(){friendly.into()}else{format!("{friendly}: {short_err}").into()};
- }
- Ok(Done::Preview(data, rate, dir))=>{
- if s.mode == StudioMode::V8Studio && s.v8_summary.as_ref().is_some_and(|run|run.run_dir==dir) {
- match WasapiWavPlayer::from_tracks(data,rate){
- Ok(player)=>{
- if let Some(p)=&s.player {p.set_playing(false);}
- player.set_loop(s.loop_on);
- s.preview=Some(player);
- s.playing=false;
- s.toggle_play(cx);
- }
- Err(_)=>s.status_line="Could not start WASAPI preview.".into(),
- }
- } else {s.status_line="Preview cancelled.".into();}
- }
- Ok(Done::Loaded(bank,mix))=>{
- s.stop_preview();
- let tracks=bank.names.iter().zip(&bank.pcm).map(|(name,data)|StemChannel{name:name.clone(),db:0.,solo:false,mute:false,peaks:peaks(data)}).collect();
- s.player=None;
- match WasapiWavPlayer::comparison(bank.pcm,bank.rate,bank.reference,bank.visual.bpm){
- Ok(p)=>{s.visual=bank.visual;s.scope=viz::Scope::default();p.set_loop(s.loop_on);s.player=Some(p);s.playing=false;s.stems=tracks;s.selected=0;s.blueprint.clear();s.notes=bank.notes;s.dir=bank.dir;s.paths=bank.paths;s.title=bank.title;s.mark=None;s.text.clear();s.cursor=0;s.select_all=false;s.proposal=None;s.show_notes=false;
- if let Ok(data)=fs::read(s.dir.join("mix.json"))&& let Ok(saved)=serde_json::from_slice::<Vec<(f32,bool,bool)>>(&data){for (t,(db,solo,mute)) in s.stems.iter_mut().zip(saved){t.db=db.clamp(-60.,6.);t.solo=solo;t.mute=mute}}
- s.sync();
- if mix {s.mode=StudioMode::Mix;} else if s.mode!=StudioMode::V8Studio {s.mode=StudioMode::Create;} else {s.show_v8_run(None);}
- s.status_line="Ready   ·   Click to seek. Right-click to mark a passage.".into();
- s.parent=None;
- if let Ok(raw)=fs::read(s.dir.join("take.json"))
- && let Ok(take)=serde_json::from_slice::<Value>(&raw){
- if let Some(parent)=take["parent"].as_str().filter(|v|v.strip_prefix("session-").is_some_and(|id|id.parse::<u128>().is_ok())){
- s.parent=Some(root().join("exports").join(parent));
- }
- s.blueprint=take["score"]["blueprint"].as_str().unwrap_or_default().to_owned();
- s.status_line=take["score"]["summary"].as_str().unwrap_or("New take ready. Press Play.").chars().take(115).collect::<String>().into();
- if let (Some(p),Some(start))=(&s.player,take["range"][0].as_f64()){p.seek_fraction(start as f32/p.position_secs().1)}
- }
- if std::env::var_os("LYRA_AUDITION").is_none() && let Some(n)=s.dir.file_name(){let _=fs::write(root().join("exports/current.txt"),n.to_string_lossy().as_bytes());}
- }
- Err(_)=>s.status_line="Could not start WASAPI.".into()}
- }
- Ok(Done::Anchor(bp))=>{
-  let slug=bp["slug"].as_str().unwrap_or("reference").to_owned();
-  let key=bp["estimated_key"].as_str().unwrap_or("").to_owned();
-  let bpm=bp["estimated_bpm"].as_f64().unwrap_or(0.);
-  let bars=bp["total_bars"].as_u64().unwrap_or(0);
-  s.anchor=Some(bp);
-  s.status_line=format!("Anchor locked: {slug} · {key} · {bpm:.0} BPM · {bars} bars").into();
- }
- Ok(Done::Imported(msg,bp))=>{
-  if let Some(a)=bp{s.anchor=Some(a)}
-  s.status_line=msg.into();
- }
- Ok(Done::Blueprint(t))=>{if s.enabled{s.blueprint=t;s.status_line="Blueprint ready. Review the plan above.".into()}}
- Ok(Done::Message(t))=>s.status_line=t.into(),
- Ok(Done::Voice(t))=>{s.text.push_str(&t);s.cursor=s.text.chars().count();s.select_all=false;s.status_line="Review your transcript and save or send it.".into();}
- Ok(Done::Plan(i,db))=>{if s.enabled{s.proposal=Some((i,db));s.status_line="Review the level before applying it.".into();}}
- Ok(Done::Applied(i,db))=>{s.stems[i].db=db;s.sync();s.status_line="Level applied in REAPER and Lyra.".into();s.proposal=None;}
- Ok(Done::V8Complete(summary))=>{
-  let score = summary.overall_score;
-  let passed = summary.passed;
-  s.show_v8_run(Some(summary));
-  s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
-  s.mode = StudioMode::V8Studio;
-  s.status_line = format!("Lyra V8 complete (0 CU) · Score {score:.1}/100 · {}", if passed { "PASS" } else { "CHECK" }).into();
- }
- Ok(Done::V8Approved(summary))=>{
-  if s.v8_summary.as_ref().is_some_and(|run|run.run_dir==summary.run_dir) {
-      s.v8_summary = Some(summary);
-  }
-  s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
-  s.status_line = "Hook approved atomically in session_graph.json (Record Finisher unlocked).".into();
- }
- }
- cx.notify()
- });
- }).detach()
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { task() }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match result {
+                    Err(err) => {
+                        let detail = format!("{err:#}");
+                        let _ =
+                            fs::write(root().join("exports/last_error.log"), format!("{detail}\n"));
+                        let friendly = match s.status_line.as_ref() {
+                            "Importing stem pack zip…" => "Import zip failed",
+                            "Mastering…" => {
+                                "Check the mix for silence, short audio or a failed peak check."
+                            }
+                            _ => "Load failed",
+                        };
+                        let short_err: String = detail
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(70)
+                            .collect();
+                        s.status_line = if short_err.is_empty() {
+                            friendly.into()
+                        } else {
+                            format!("{friendly}: {short_err}").into()
+                        };
+                    }
+                    Ok(Done::Preview(data, rate, dir)) => {
+                        if s.mode == StudioMode::Studio
+                            && s.v8_summary.as_ref().is_some_and(|run| run.run_dir == dir)
+                        {
+                            match WasapiWavPlayer::from_tracks(data, rate) {
+                                Ok(player) => {
+                                    if let Some(p) = &s.player {
+                                        p.set_playing(false);
+                                    }
+                                    player.set_loop(s.loop_on);
+                                    s.preview = Some(player);
+                                    s.playing = false;
+                                    s.toggle_play(cx);
+                                }
+                                Err(_) => s.status_line = "Could not start WASAPI preview.".into(),
+                            }
+                        } else {
+                            s.status_line = "Preview cancelled.".into();
+                        }
+                    }
+                    Ok(Done::Loaded(bank, mix)) => {
+                        s.stop_preview();
+                        let tracks = bank
+                            .names
+                            .iter()
+                            .map(|name| StemChannel {
+                                name: name.clone(),
+                                db: 0.,
+                                solo: false,
+                                mute: false,
+                            })
+                            .collect();
+                        s.player = None;
+                        match WasapiWavPlayer::comparison(
+                            bank.pcm,
+                            bank.rate,
+                            bank.reference,
+                            bank.visual.bpm,
+                        ) {
+                            Ok(p) => {
+                                s.visual = bank.visual;
+                                s.scope = viz::Scope::default();
+                                p.set_loop(s.loop_on);
+                                s.player = Some(p);
+                                s.playing = false;
+                                s.stems = tracks;
+                                s.selected = 0;
+                                s.notes = bank.notes;
+                                s.dir = bank.dir;
+                                s.paths = bank.paths;
+                                s.title = bank.title;
+                                s.mark = None;
+                                s.show_notes = false;
+                                if let Ok(data) = fs::read(s.dir.join("mix.json"))
+                                    && let Ok(saved) =
+                                        serde_json::from_slice::<Vec<(f32, bool, bool)>>(&data)
+                                {
+                                    for (t, (db, solo, mute)) in s.stems.iter_mut().zip(saved) {
+                                        t.db = db.clamp(-60., 6.);
+                                        t.solo = solo;
+                                        t.mute = mute
+                                    }
+                                }
+                                s.sync();
+                                s.show_v8_run(None);
+                                if mix {
+                                    s.mode = StudioMode::MixExport;
+                                }
+                                s.status_line = "Audio ready.".into();
+                                s.parent = None;
+                                if let Ok(raw) = fs::read(s.dir.join("take.json"))
+                                    && let Ok(take) = serde_json::from_slice::<Value>(&raw)
+                                {
+                                    if let Some(parent) = take["parent"].as_str().filter(|v| {
+                                        v.strip_prefix("session-")
+                                            .is_some_and(|id| id.parse::<u128>().is_ok())
+                                    }) {
+                                        s.parent = Some(root().join("exports").join(parent));
+                                    }
+
+                                    s.status_line = take["score"]["summary"]
+                                        .as_str()
+                                        .unwrap_or("New take ready. Press Play.")
+                                        .chars()
+                                        .take(115)
+                                        .collect::<String>()
+                                        .into();
+                                    if let (Some(p), Some(start)) =
+                                        (&s.player, take["range"][0].as_f64())
+                                    {
+                                        p.seek_fraction(start as f32 / p.position_secs().1)
+                                    }
+                                }
+                                if std::env::var_os("LYRA_AUDITION").is_none()
+                                    && let Some(n) = s.dir.file_name()
+                                {
+                                    let _ = fs::write(
+                                        root().join("exports/current.txt"),
+                                        n.to_string_lossy().as_bytes(),
+                                    );
+                                }
+                            }
+                            Err(_) => s.status_line = "Could not start WASAPI.".into(),
+                        }
+                    }
+                    Ok(Done::Imported(msg, bp)) => {
+                        if let Some(a) = bp {
+                            s.anchor = Some(a)
+                        }
+                        s.status_line = msg.into();
+                    }
+                    Ok(Done::Message(t)) => s.status_line = t.into(),
+                    Ok(Done::V8Complete(summary)) => {
+                        let score = summary.overall_score;
+                        let passed = summary.passed;
+                        s.show_v8_run(Some(summary));
+                        s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
+                        s.mode = StudioMode::Studio;
+                        s.status_line = format!(
+                            "Lyra V8 complete (0 CU) · Score {score:.1}/100 · {}",
+                            if passed { "PASS" } else { "CHECK" }
+                        )
+                        .into();
+                    }
+                    Ok(Done::V8Approved(summary)) => {
+                        if s.v8_summary
+                            .as_ref()
+                            .is_some_and(|run| run.run_dir == summary.run_dir)
+                        {
+                            s.v8_summary = Some(summary);
+                        }
+                        s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
+                        s.status_line = "Hook approved.".into();
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach()
     }
     fn sync(&self) {
         if let Some(p) = &self.player {
@@ -333,18 +385,14 @@ impl LyraStudio {
         self.text.clear();
         self.cursor = 0;
         self.select_all = false;
-        self.proposal = None;
-        self.blueprint.clear();
+
         self.parent = None;
         self.show_notes = false;
         self.selected = 0;
         self.show_v8_run(None);
-        if self.mode != StudioMode::V8Studio {
-            self.mode = StudioMode::Create;
-        }
+        self.mode = StudioMode::Studio;
         let _ = fs::remove_file(root().join("exports/current.txt"));
-        self.status_line =
-            "Session cleared. Drop audio/zip or click Enable Astra -> Compose song.".into();
+        self.status_line = "Session cleared. Drop audio or open a file.".into();
     }
     fn run(&mut self, op: &'static str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() || paths.len() > 24 {
@@ -364,17 +412,16 @@ impl LyraStudio {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let job = json!({"op":op,"names":metadata["names"],"bpm":metadata["bpm"],"regions":metadata["regions"].as_array().cloned().unwrap_or_default(),"paths":paths,"out":output(),"title":if op=="arrange"{"Vesper II   ·   138 BPM   /   D minor"}else if op=="split"{&self.title}else{&title},"gains":gains(&self.stems),"target":if self.club{-9}else{-14}});
+        let job = json!({"op":op,"names":metadata["names"],"bpm":metadata["bpm"],"regions":metadata["regions"].as_array().cloned().unwrap_or_default(),"paths":paths,"out":output(),"title":if op=="split"{&self.title}else{&title},"gains":gains(&self.stems),"target":if self.club{-9}else{-14}});
         self.job(
             match op {
                 "export" => "Mastering…",
-                "arrange" => "Isolating both tracks and arranging the 138 BPM version…",
                 "split" => "Separating six stems and Ghost Air locally…",
                 _ => "Loading audio…",
             },
             cx,
             move || {
-                let dir = session::worker(job)?;
+                let dir = process_audio(job)?;
                 if op == "export" {
                     let m: Value = serde_json::from_slice(&fs::read(dir.join("meter.json"))?)?;
                     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
@@ -388,50 +435,7 @@ impl LyraStudio {
             },
         )
     }
-    fn replay(&mut self, cx: &mut Context<Self>) {
-        if let Some((a, b)) = self.mark
-            && let Some(p) = &self.player
-        {
-            p.audition(
-                a as f32 / WAVE_BARS as f32,
-                (b + 1) as f32 / WAVE_BARS as f32,
-            );
-            self.playing = true;
-            self.ensure_playback_tick(cx);
-        }
-    }
-    fn range(&self) -> (f32, f32) {
-        let (a, b) = self.mark.unwrap_or((0, WAVE_BARS - 1));
-        let step = self.player.as_ref().map_or(0., |p| p.position_secs().1) / WAVE_BARS as f32;
-        (a as f32 * step, (b + 1) as f32 * step)
-    }
-    fn save(&mut self) {
-        if self.busy || self.paths.is_empty() {
-            return;
-        }
-        if self.mark.is_none() && self.text.trim().is_empty() {
-            self.status_line = "Select a passage or write a note.".into();
-            return;
-        }
-        let (a, b) = self.range();
-        let v = json!({"track":self.stems[self.selected].name,"from":a,"to":b,"decision":if self.keep{"Keep"}else{"Rework"},"note":self.text.trim()});
-        if fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(self.dir.join("notes.jsonl"))
-            .and_then(|mut f| writeln!(f, "{v}"))
-            .is_ok()
-        {
-            self.notes.push(v);
-            self.text.clear();
-            self.cursor = 0;
-            self.select_all = false;
-            self.mark = None;
-            self.status_line = "Saved locally. Open Notes to revisit the passage.".into()
-        } else {
-            self.status_line = "Could not save note.".into()
-        }
-    }
+
     fn insert_text(&mut self, ins: &str) {
         let clean: String = ins.chars().filter(|c| !c.is_control()).collect();
         if self.select_all {
@@ -448,136 +452,7 @@ impl LyraStudio {
         self.text.insert_str(byte_idx, &trimmed);
         self.cursor = idx + added;
     }
-    fn compose_take(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !self.enabled || self.proposal.is_some() || self.paths.is_empty() {
-            return;
-        }
-        if self.mark.is_some() && self.keep {
-            self.status_line = "Save this Keep note or select Rework to compose here.".into();
-            return;
-        }
-        if self.paid && self.requests >= 10 {
-            self.status_line = "Paid request limit reached.".into();
-            return;
-        }
-        let Some(player) = &self.player else { return };
-        let duration = player.position_secs().1;
-        let selected = self.range();
-        let tracks:Vec<_>=self.stems.iter().enumerate().map(|(i,t)|{
-            let energy=t.peaks.iter().map(|v|(v*100.).round() as i32).collect::<Vec<_>>();
-            json!({"number":i+1,"label":t.name,"energy":energy,"db":t.db,"mute":t.mute,"solo":t.solo})
-        }).collect();
-        let mix = self
-            .stems
-            .iter()
-            .map(|t| (t.db, t.solo, t.mute))
-            .collect::<Vec<_>>();
-        let job = json!({"op":"compose","out":output(),"title":self.title,"paths":self.paths,
-            "names":self.stems.iter().map(|t|&t.name).collect::<Vec<_>>(),"parent":self.dir.file_name().unwrap().to_string_lossy(),
-            "facts":{"title":self.title,"duration":duration,"tracks":tracks,"focus_track":self.selected+1},
-            "range":selected,"notes":self.notes,"mix":mix});
-        let brief = if self.text.trim().is_empty() {
-            "Fuse these parts into a fresh take. Give the lead and answer room, build a contrasting breakdown, and transform the returning hook. Prioritize saved Rework feedback.".to_owned()
-        } else {
-            self.text.clone()
-        };
-        let paid = self.paid;
-        if paid {
-            self.requests += 1
-        }
-        self.job("Composing with Astra 6.3…", cx, move || {
-            session::compose(job, paid, brief)
-        })
-    }
-    fn compose_song(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !self.enabled || self.proposal.is_some() {
-            return;
-        }
-        if self.paid && self.requests >= 10 {
-            self.status_line = "Paid request limit reached.".into();
-            return;
-        }
-        let before = self
-            .dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| s.starts_with("session-"));
-        let anchor = self.anchor.clone();
-        let brief = if self.text.trim().is_empty() {
-            "Compose a new original battle/epic song fusing our ripped vocal and instrumental stems in exports/stems with real acoustic sfizz.vst3 orchestra and studio drums, anchored to the pacing and climax of our reference track.".to_owned()
-        } else {
-            self.text.clone()
-        };
-        let sketch_mode = self.sketch_mode;
-        let paid = self.paid;
-        if paid {
-            self.requests += 1
-        }
-        self.job(
-            "Composing original song with Astra 6.3 + REAPER…",
-            cx,
-            move || session::compose_song(paid, brief, sketch_mode, anchor, before),
-        )
-    }
-    fn revise_song(&mut self, cx: &mut Context<Self>) {
-        if self.busy
-            || !self.enabled
-            || self.proposal.is_some()
-            || !self.dir.join("score.json").is_file()
-        {
-            return;
-        }
-        if self.paid && self.requests >= 10 {
-            self.status_line = "Paid request limit reached.".into();
-            return;
-        }
-        let before = self
-            .dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| s.starts_with("session-"));
-        let current_dir = self.dir.clone();
-        let notes = self.notes.clone();
-        let anchor = self.anchor.clone();
-        let brief = if self.text.trim().is_empty() {
-            "Fix the weakest 3 passages and saved Rework feedback while preserving Keep bars unchanged.".to_owned()
-        } else {
-            self.text.clone()
-        };
-        let paid = self.paid;
-        if paid {
-            self.requests += 1
-        }
-        self.job("Revising score with Astra 6.3 + REAPER…", cx, move || {
-            session::revise_song(paid, brief, current_dir, notes, anchor, before)
-        })
-    }
-    fn send(&mut self, blueprint: bool, cx: &mut Context<Self>) {
-        if self.busy || !self.enabled || self.paths.is_empty() {
-            return;
-        }
-        if self.text.trim().is_empty() || (self.paid && self.requests >= 10) {
-            self.status_line = "Enter a brief. Maximum ten requests per session.".into();
-            return;
-        }
-        if self.paid {
-            self.requests += 1;
-        }
-        let paid = self.paid;
-        let text = self.text.clone();
-        let names = self.stems.iter().map(|s| s.name.clone()).collect();
-        let notes = self.notes.clone();
-        self.job("Asking Astra…", cx, move || {
-            session::plan(
-                paid,
-                blueprint,
-                text,
-                names,
-                notes,
-                &mut lyra_core::SpendGuard::new(0.02),
-            )
-        })
-    }
+
     fn btn(
         &self,
         name: impl Into<SharedString>,
@@ -679,224 +554,191 @@ impl LyraStudio {
         }
     }
 
-    fn render_titlebar(&self) -> gpui::Div {
+    fn render_titlebar(&self, cx: &Context<Self>) -> gpui::Div {
+        let p = self.transport();
+        let (now, end) = p.map_or((0., 0.), |p| p.position_secs());
+        let (l, r) = p
+            .filter(|_| self.playing)
+            .map_or((0., 0.), |p| p.live_levels());
+        let mut modes = row().gap_0().p(px(2.)).bg(rgb(LCD)).rounded_md();
+        for (mode, name) in [
+            (StudioMode::Studio, "Studio"),
+            (StudioMode::MixExport, "Mix & Export"),
+        ] {
+            modes = modes.child(self.btn(
+                name,
+                name,
+                (mode == self.mode).then_some(ICE),
+                cx,
+                move |s, _, _| {
+                    if s.mode != mode {
+                        s.stop_preview();
+                        s.mode = mode;
+                    }
+                },
+            ));
+        }
+        let left = row()
+            .flex_1()
+            .gap_1()
+            .child(modes)
+            .child(self.btn("■", "stop", None, cx, |s, _, _| {
+                if let Some(p) = s.transport() {
+                    p.set_playing(false);
+                    p.seek_fraction(0.);
+                    s.playing = false;
+                    s.status_line = "Stopped".into();
+                } else {
+                    s.status_line = "Open audio to use transport".into();
+                }
+            }))
+            .child(self.btn(
+                "▶",
+                "play",
+                self.playing.then_some(M3_SUCCESS),
+                cx,
+                |s, _, cx| s.toggle_play(cx),
+            ))
+            .child(
+                self.btn("↻", "loop", self.loop_on.then_some(ICE), cx, |s, _, _| {
+                    s.loop_on = !s.loop_on;
+                    for p in s.player.iter().chain(&s.preview) {
+                        p.set_loop(s.loop_on);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            );
+        let lcd = row()
+            .bg(rgb(LCD))
+            .border_1()
+            .border_color(rgb(0x2B3140))
+            .rounded_lg()
+            .px_4()
+            .py_1()
+            .child(
+                label(
+                    format!("{} / {}", format_mm_ss(now), format_mm_ss(end)),
+                    M3_TEXT,
+                )
+                .font_family("Consolas"),
+            )
+            .child(self.btn(
+                V8_METERS[self.v8_meter_idx],
+                "meter",
+                None,
+                cx,
+                |s, _, _| {
+                    s.invalidate_review();
+                    s.v8_meter_idx = (s.v8_meter_idx + 1) % V8_METERS.len();
+                },
+            ))
+            .child(
+                self.btn(V8_KEYS[self.v8_key_idx], "key", None, cx, |s, _, _| {
+                    s.invalidate_review();
+                    s.v8_key_idx = (s.v8_key_idx + 1) % V8_KEYS.len();
+                }),
+            )
+            .child(label(self.engine_name(), ICE));
         row()
-            .h(px(44.))
+            .h(px(48.))
             .flex_shrink_0()
             .w_full()
             .bg(rgb(M3_SURFACE))
             .border_b_1()
             .border_color(rgb(M3_OUTLINE_SOFT))
-            .pl_4()
-            .pr_2()
+            .px_2()
+            .child(left.h_full())
+            .child(lcd)
             .child(
                 row()
                     .flex_1()
-                    .min_w_0()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        img(self.logo_img.clone())
-                            .size(px(24.))
-                            .rounded_md()
-                            .object_fit(ObjectFit::Cover),
-                    )
-                    .child(m3_title().child("Lyra"))
-                    .child(div().mx_2().w(px(1.)).h(px(18.)).bg(rgb(M3_OUTLINE)))
-                    .child(m3_body().truncate().child(self.title.clone())),
-            )
-            .child(m3_chip("0 CU Local", M3_SUCCESS, M3_OUTLINE))
-            .child(
-                row()
-                    .gap_1()
                     .child(
                         div()
-                            .id("win-min")
-                            .w(px(38.0))
-                            .h(px(32.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(rgb(M3_TEXT))
-                            .hover(|s| s.bg(rgb(M3_SURFACE_3)).text_color(rgb(0xFFFFFF)))
-                            .cursor_pointer()
-                            .window_control_area(WindowControlArea::Min)
-                            .child("—")
-                            .on_click(|_, window, _| window.minimize_window()),
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
                     )
                     .child(
-                        div()
-                            .id("win-max")
-                            .w(px(38.0))
-                            .h(px(32.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(rgb(M3_TEXT))
-                            .hover(|s| s.bg(rgb(M3_SURFACE_3)).text_color(rgb(0xFFFFFF)))
-                            .cursor_pointer()
-                            .window_control_area(WindowControlArea::Max)
-                            .child("☐")
-                            .on_click(|_, window, _| window.zoom_window()),
+                        col()
+                            .gap_0()
+                            .w(px(145.))
+                            .child(led("L", l))
+                            .child(led("R", r)),
                     )
-                    .child(
-                        div()
-                            .id("win-close")
-                            .w(px(38.0))
-                            .h(px(32.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(rgb(M3_TEXT))
-                            .hover(|s| s.bg(rgb(0xF43F5E)).text_color(rgb(0xFFFFFF)))
-                            .cursor_pointer()
-                            .window_control_area(WindowControlArea::Close)
-                            .child("✕")
-                            .on_click(|_, window, _| window.remove_window()),
-                    ),
-            )
-    }
-
-    fn navigation_rail(&self, cx: &Context<Self>) -> gpui::Div {
-        let mut rail = col()
-            .w(px(84.))
-            .h_full()
-            .flex_shrink_0()
-            .items_center()
-            .pt_5()
-            .gap_4()
-            .bg(rgb(M3_SURFACE))
-            .border_r_1()
-            .border_color(rgb(M3_OUTLINE_SOFT));
-        for (target, icon, name) in [
-            (StudioMode::V8Studio, "\u{E9D9}", "V8 Studio"),
-            (StudioMode::Create, "\u{E710}", "Create"),
-            (StudioMode::Mix, "\u{E9E9}", "Mix"),
-            (StudioMode::Export, "\u{E896}", "Export"),
-        ] {
-            let active = self.mode == target;
-            rail = rail.child(
-                col()
-                    .id(name)
-                    .w(px(76.))
-                    .items_center()
-                    .gap_1()
-                    .py_1()
-                    .rounded_xl()
-                    .cursor_pointer()
-                    .text_color(rgb(if active { M3_PRIMARY } else { M3_TEXT_MUTED }))
-                    .hover(|d| d.bg(rgb(M3_SURFACE_2)).text_color(rgb(M3_PRIMARY)))
                     .child(
                         row()
-                            .justify_center()
-                            .w(px(56.))
-                            .h(px(32.))
-                            .rounded_full()
-                            .when(active, |d| d.bg(rgb(M3_PRIMARY_CONTAINER)))
-                            .font_family("Segoe MDL2 Assets")
-                            .text_size(px(18.))
-                            .child(icon),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(name),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.mode != target {
-                            s.stop_preview();
-                            s.mode = target;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        rail
-    }
-
-    fn render_level_bar(&self, label: &'static str, level: f32) -> impl IntoElement {
-        let pct = level.clamp(0.0, 1.0);
-        let fill_color = if pct > 0.85 {
-            rgb(M3_ERROR)
-        } else if pct > 0.60 {
-            rgb(M3_WARNING)
-        } else {
-            rgb(M3_PRIMARY)
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .w(px(14.0))
-                    .text_xs()
-                    .text_color(rgb(M3_TEXT_MUTED))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .h(px(8.0))
-                    .rounded_full()
-                    .bg(rgb(M3_SURFACE_2))
-                    .border_1()
-                    .border_color(rgb(M3_SURFACE_3))
-                    .hover(|d| d.border_color(rgb(M3_OUTLINE)))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(pct))
-                            .rounded_full()
-                            .bg(fill_color),
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("win-min")
+                                    .w(px(38.0))
+                                    .h(px(32.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(M3_TEXT))
+                                    .hover(|s| s.bg(rgb(M3_SURFACE_3)).text_color(rgb(0xFFFFFF)))
+                                    .cursor_pointer()
+                                    .window_control_area(WindowControlArea::Min)
+                                    .child("—")
+                                    .on_click(|_, window, _| window.minimize_window()),
+                            )
+                            .child(
+                                div()
+                                    .id("win-max")
+                                    .w(px(38.0))
+                                    .h(px(32.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(M3_TEXT))
+                                    .hover(|s| s.bg(rgb(M3_SURFACE_3)).text_color(rgb(0xFFFFFF)))
+                                    .cursor_pointer()
+                                    .window_control_area(WindowControlArea::Max)
+                                    .child("☐")
+                                    .on_click(|_, window, _| window.zoom_window()),
+                            )
+                            .child(
+                                div()
+                                    .id("win-close")
+                                    .w(px(38.0))
+                                    .h(px(32.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(M3_TEXT))
+                                    .hover(|s| s.bg(rgb(0xF43F5E)).text_color(rgb(0xFFFFFF)))
+                                    .cursor_pointer()
+                                    .window_control_area(WindowControlArea::Close)
+                                    .child("✕")
+                                    .on_click(|_, window, _| window.remove_window()),
+                            ),
                     ),
             )
     }
 
-    fn stage(&self, cx: &Context<Self>) -> gpui::Div {
-        let p = self.transport();
-        let pos = p.map_or(0., |p| p.progress());
-        let (now, end) = p.map_or((0., 0.), |p| p.position_secs());
-        let (l, r) = p.map_or((0., 0.), |p| p.live_levels());
-        let mut head = row().flex_wrap().child(
-            col()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
-                .child(label(
-                    match self.mode {
-                        StudioMode::V8Studio => "V8 Studio",
-                        StudioMode::Create => "CREATE    /    SESSION",
-                        StudioMode::Mix => "MIX    /    LIVE",
-                        StudioMode::Export => "EXPORT    /    STEREO MASTER",
-                    },
-                    ICE,
-                ))
-                .child(
-                    div()
-                        .text_size(px(26.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(if self.mode == StudioMode::V8Studio {
-                            self.v8_summary.as_ref().map_or_else(
-                                || "Reference workspace".to_string(),
-                                |r| r.title.clone(),
-                            )
-                        } else {
-                            self.title.clone()
-                        }),
-                ),
-        );
+    fn toolbar(&self, cx: &Context<Self>) -> gpui::Div {
+        let mut head = row()
+            .flex_shrink_0()
+            .px_3()
+            .h(px(40.))
+            .bg(rgb(M3_SURFACE_1))
+            .child(label("LYRA  V8", ICE).font_weight(gpui::FontWeight::BOLD))
+            .child(m3_body().truncate().flex_1().child(self.title.clone()));
         if !self.busy {
-            head = head.child(self.btn("Open audio", "open", None, cx, |s, _, cx| {
+            head = head.child(self.btn("Open audio", "open", None, cx, |_, _, cx| {
                 let pick = cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: true,
                     directories: false,
@@ -909,7 +751,6 @@ impl LyraStudio {
                     }
                 })
                 .detach();
-                s.status_line = "Choose files together to open a new session.".into();
             }));
             if !self.paths.is_empty() {
                 head =
@@ -930,559 +771,386 @@ impl LyraStudio {
                         }),
                     )
             }
-            if self.paths.len() == 2 && self.mode == StudioMode::Create && !self.enabled {
-                head = head.child(self.btn(
-                    "Vesper preset   ·   138 BPM",
-                    "fuse",
-                    Some(ICE),
-                    cx,
-                    |s, _, cx| s.run("arrange", s.paths.clone(), cx),
-                ));
-            }
-            if self.paths.len() == 1 && self.mode == StudioMode::Create {
+            if self.paths.len() == 1 && self.mode == StudioMode::MixExport {
                 head = head.child(self.btn("Split stems", "split", Some(ICE), cx, |s, _, cx| {
                     s.run("split", s.paths.clone(), cx)
                 }));
             }
         }
-        if let Some(p) = self.transport() {
-            let bpm = f64::from_bits(p.bpm.load(std::sync::atomic::Ordering::Acquire));
-            head = head
-                .child(label(
-                    if bpm > 0. {
-                        format!("{bpm:.0} BPM   /   1.00×")
-                    } else {
-                        "1.00×".into()
-                    },
-                    ICE,
-                ))
-                .child(label(format!("{now:06.2}  /  {end:06.2} s"), DIM).font_family("Consolas"));
-        }
-        let mut v = col().flex_1().min_h_0().gap_2().child(head).child(
-            div()
-                .h(px(2.))
-                .bg(rgb(0x21283c))
-                .child(div().bg(rgb(ICE)).h_full().w(gpui::relative(pos))),
-        );
-        if self.paths.is_empty() && self.mode != StudioMode::V8Studio {
-            return v.child(
-                panel()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(div().text_2xl().child("Start with your recordings"))
-                    .child(label(
-                        "Drop audio here or use Open audio. Select several files together to mix.",
-                        DIM,
-                    ))
-                    .child(label(
-                        "WAV    FLAC    MP3    M4A    OGG    OPUS    AIFF",
-                        ICE,
-                    )),
-            );
-        }
-        match self.mode {
-            StudioMode::V8Studio => {
-                v = v.child(self.v8_workspace(cx));
-                if p.is_none() {
-                    return v;
-                }
-            }
-            StudioMode::Create => {
-                let idx = self.selected;
 
-                let color = COLORS[idx % 7];
-                let mut lanes = row().flex_wrap();
-                for (i, s) in self.stems.iter().enumerate() {
-                    let name = s.name.chars().take(18).collect::<String>();
-                    lanes = lanes.child(self.btn(
-                        name,
-                        format!("lane{i}"),
-                        (i == idx).then_some(color),
-                        cx,
-                        move |s, _, _| s.selected = i,
-                    ))
-                }
-                let wave = self.waveform(cx, pos, end);
-                let mut card = panel().child(lanes).child(wave).child(
-                    row()
-                        .justify_between()
-                        .child(label(format_mm_ss(now), color))
-                        .child(label(
-                            "Click to seek    /    Right-click the start and end to leave feedback",
-                            DIM,
-                        ))
-                        .child(label(format_mm_ss(end), DIM)),
-                );
-                if !self.notes.is_empty() {
-                    card = card.child(self.btn(
-                        format!("Notes   {}", self.notes.len()),
-                        "notes",
-                        None,
-                        cx,
-                        |s, _, _| s.show_notes = !s.show_notes,
-                    ));
-                    if self.show_notes {
-                        for (i, n) in self.notes.iter().enumerate().rev() {
-                            let a = n["from"].as_f64().unwrap_or_default() as f32;
-                            let b = n["to"].as_f64().unwrap_or_default() as f32;
-                            let keep = n["decision"] == "Keep";
-                            let desc = format!(
-                                "{} – {}     {}     {}",
-                                format_mm_ss(a),
-                                format_mm_ss(b),
-                                n["decision"].as_str().unwrap_or(""),
-                                n["note"].as_str().unwrap_or("")
-                            );
-                            card = card.child(self.btn(
-                                desc,
-                                format!("note{i}"),
-                                None,
-                                cx,
-                                move |s, _, _| {
-                                    if let Some(p) = &s.player {
-                                        p.seek_fraction(a / end);
-                                        s.mark = Some((
-                                            (a / end * WAVE_BARS as f32).round() as usize,
-                                            ((b / end * WAVE_BARS as f32).round() as usize)
-                                                .saturating_sub(1),
-                                        ));
-                                        s.keep = keep;
-                                        s.show_notes = false
-                                    }
-                                },
-                            ))
-                        }
-                    }
-                }
-                v = v.child(card).child(self.graphs(now, pos, cx));
-                if !self.blueprint.is_empty() {
-                    v = v.child(
-                        panel()
-                            .child(
-                                row()
-                                    .child(label("COMPOSITION BLUEPRINT", LILAC))
-                                    .child(self.btn("Copy", "copy", None, cx, |s, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            s.blueprint.clone(),
-                                        ))
-                                    }))
-                                    .child(self.btn("Close", "closeplan", None, cx, |s, _, _| {
-                                        s.blueprint.clear()
-                                    })),
-                            )
-                            .child(div().text_sm().child(self.blueprint.clone())),
-                    );
-                }
-            }
-            StudioMode::Mix => {
-                let mut mixer = col();
-                for (i, t) in self.stems.iter().enumerate() {
-                    let color = COLORS[i % 7];
-                    let mut strip = row()
-                        .bg(rgb(0x121622))
-                        .p_2()
-                        .rounded_md()
-                        .child(label(t.name.clone(), color).truncate().w(px(184.)))
-                        .child(div().flex_1().min_w_0().child(viz::plot(
-                            self.visual.stems[i].clone(),
-                            -1.,
-                            if t.mute { 0x344055 } else { color },
-                            30.,
-                            0.,
-                            None,
-                        )));
-                    for (j, cap) in ["Solo", "Mute", "−"].into_iter().enumerate() {
-                        strip = strip.child(self.btn(
-                            cap,
-                            format!("m{i}-{j}"),
-                            match j {
-                                0 if t.solo => Some(ICE),
-                                1 if t.mute => Some(0xff9a88),
-                                _ => None,
-                            },
-                            cx,
-                            move |s, _, _| {
-                                let ch = &mut s.stems[i];
-                                match j {
-                                    0 => {
-                                        ch.solo = !ch.solo;
-                                        if ch.solo {
-                                            ch.mute = false
-                                        }
-                                    }
-                                    1 => {
-                                        ch.mute = !ch.mute;
-                                        if ch.mute {
-                                            ch.solo = false
-                                        }
-                                    }
-                                    _ => ch.db = (ch.db - 1.).max(-60.),
-                                }
-                                s.sync()
-                            },
-                        ));
-                    }
-                    mixer = mixer.child(
-                        strip
-                            .child(label(format!("{:+.1} dB", t.db), DIM).w(px(64.)))
-                            .child(self.btn("+", format!("plus{i}"), None, cx, move |s, _, _| {
-                                s.stems[i].db = (s.stems[i].db + 1.).min(6.);
-                                s.sync()
-                            })),
-                    );
-                }
-                v = v.child(
-                    mixer.relative().child(
-                        div()
-                            .absolute()
-                            .left(px(200.))
-                            .right(px(286.))
-                            .h_full()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(gpui::relative(pos))
-                                    .w(px(1.5))
-                                    .h_full()
-                                    .bg(rgb(0xffffff)),
-                            ),
-                    ),
-                )
-            }
-            StudioMode::Export => {
-                v=v.child(panel().gap_4().child(div().text_xl().child("24-bit WAV    /    48 kHz"))
- .child(label("Exports the current mix including Solo, Mute and gain. Each render creates a new folder.",DIM))
- .child(row().child(self.btn("Streaming    −14 LUFS","stream",(!self.club).then_some(ICE),cx,|s,_,_|s.club=false))
- .child(self.btn("Club    −9 LUFS","club",self.club.then_some(ICE),cx,|s,_,_|s.club=true)))
- .child(label("Measured after export    ·    −1.0 dBTP ceiling",DIM))
- .when(!self.busy,|d|d.child(self.btn("Export WAV + REAPER project","export",Some(LILAC),cx,|s,_,cx|s.run("export",s.paths.clone(),cx)))));
-            }
-        }
-        v.child(
-            row().child(
-                col()
-                    .flex_1()
-                    .child(self.render_level_bar("L", l))
-                    .child(self.render_level_bar("R", r)),
-            ),
-        )
-    }
-    fn dock(&self, w: &Window, cx: &Context<Self>) -> gpui::Div {
-        let mut dock = col().flex_shrink_0().gap_2();
-        if self.mode == StudioMode::Create {
-            let mut action = row().flex_wrap();
-            if let Some((i, db)) = self.proposal {
-                action = action
-                    .child(label(
-                        format!("{}      {db:+.1} dB", self.stems[i].name),
-                        ICE,
-                    ))
-                    .child(self.btn("Dismiss", "dismiss", None, cx, |s, _, _| s.proposal = None))
-                    .child(self.btn(
-                        "Apply to REAPER",
-                        "apply",
-                        Some(ICE),
-                        cx,
-                        move |s, _, cx| {
-                            if s.enabled {
-                                let name = s.stems[i].name.clone();
-                                s.job("Sending level to REAPER…", cx, move || {
-                                    session::apply(i, name, db)?;
-                                    Ok(Done::Applied(i, db))
-                                })
-                            }
-                        },
-                    ));
-            } else if !self.busy {
-                if self.mark.is_some() {
-                    let (a, b) = self.range();
-                    action = action
-                        .child(label(
-                            format!("{} – {}", format_mm_ss(a), format_mm_ss(b)),
-                            LILAC,
-                        ))
-                        .child(
-                            self.btn("Keep", "keep", self.keep.then_some(ICE), cx, |s, _, _| {
-                                s.keep = true
-                            }),
-                        )
-                        .child(self.btn(
-                            "Rework",
-                            "change",
-                            (!self.keep).then_some(LILAC),
-                            cx,
-                            |s, _, _| s.keep = false,
-                        ))
-                        .child(
-                            self.btn("Hear range", "hear", Some(ICE), cx, |s, _, cx| s.replay(cx)),
-                        )
-                        .child(self.btn("Clear range", "clear", None, cx, |s, _, _| s.mark = None));
-                } else {
-                    action = action
-                        .child(self.btn(
-                            if self.enabled { "Astra on" } else { "Enable Astra" },
-                            "api",
-                            self.enabled.then_some(LILAC),
-                            cx,
-                            |s, _, _| {
-                                s.enabled = !s.enabled;
-                                s.status_line = if s.enabled {
-                                    "Compose shares labels, stem catalog, anchor, notes and your brief. Audio stays local."
-                                } else {
-                                    "Local mode"
-                                }
-                                .into()
-                            },
-                        ))
-                        .child(self.btn(
-                            if self.paid { "Paid API" } else { "ChatGPT plan" },
-                            "provider",
-                            None,
-                            cx,
-                            |s, _, _| {
-                                s.paid = !s.paid;
-                                s.enabled = false;
-                                s.status_line = if s.paid {
-                                    "Paid API selected. Enable to use your vault key."
-                                } else {
-                                    "Uses your ChatGPT allowance. No API key needed."
-                                }
-                                .into()
-                            },
-                        ))
-                        .child(self.btn(
-                            match self.anchor.as_ref().and_then(|a| a["slug"].as_str()) {
-                                Some(slug) => format!("Anchor: {slug}"),
-                                None => "Reference song".to_string(),
-                            },
-                            "anchor",
-                            self.anchor.as_ref().map(|_| ICE),
-                            cx,
-                            |_s, _, cx| {
-                                let pick = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: None,
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    if let Ok(Ok(Some(mut paths))) = pick.await
-                                        && let Some(p) = paths.pop()
-                                    {
-                                        let _ = this.update(cx, |s, cx| {
-                                            s.job("Extracting reference blueprint…", cx, move || {
-                                                Ok(Done::Anchor(session::set_anchor(p)?))
-                                            })
-                                        });
-                                    }
-                                })
-                                .detach();
-                            },
-                        ));
-                }
-                action = action.child(div().flex_1());
-                if !self.paths.is_empty() {
-                    action = action
-                        .child(self.btn("Voice note  ·  10s", "mic", None, cx, |s, _, cx| {
-                            if s.playing {
-                                s.toggle_play(cx)
-                            }
-                            s.job(
-                                "Listening for 10 seconds, then transcribing locally…",
-                                cx,
-                                || Ok(Done::Voice(session::voice()?)),
-                            )
-                        }))
-                        .child(self.btn("Save note", "save", Some(ICE), cx, |s, _, _| s.save()));
-                }
-                if self.enabled && self.mark.is_none() {
-                    if !self.paths.is_empty() {
-                        action =
-                            action
-                                .child(self.btn("Mix level", "level", None, cx, |s, _, cx| {
-                                    s.send(false, cx)
-                                }))
-                                .child(self.btn(
-                                    "Compose take",
-                                    "send",
-                                    Some(LILAC),
-                                    cx,
-                                    |s, _, cx| s.compose_take(cx),
-                                ));
-                    }
-                    action = action
-                        .child(self.btn(
-                            if self.sketch_mode {
-                                "30s Sketch"
-                            } else {
-                                "Full Song"
-                            },
-                            "sketch_mode",
-                            self.sketch_mode.then_some(ICE),
-                            cx,
-                            |s, _, _| {
-                                s.sketch_mode = !s.sketch_mode;
-                                s.status_line = if s.sketch_mode {
-                                    "Sketch mode: 16–24 bar studio proof before full expansion."
-                                } else {
-                                    "Full Song mode: 32–64 bar complete arrangement."
-                                }
-                                .into()
-                            },
-                        ))
-                        .when(self.dir.join("score.json").is_file(), |d| {
-                            d.child(self.btn(
-                                "Revise score",
-                                "revise_score",
-                                Some(LILAC),
-                                cx,
-                                |s, _, cx| s.revise_song(cx),
-                            ))
-                        })
-                        .child(self.btn(
-                            "Compose song",
-                            "compose_song",
-                            Some(ICE),
-                            cx,
-                            |s, _, cx| s.compose_song(cx),
-                        ));
-                }
-            }
-            if self.enabled
-                && self.mark.is_some()
-                && !self.keep
-                && !self.busy
-                && self.proposal.is_none()
-            {
-                action = action.child(self.btn(
-                    "Rework range",
-                    "revise",
-                    Some(LILAC),
-                    cx,
-                    |s, _, cx| s.compose_take(cx),
-                ));
-            }
-            let focused = self.focus.is_focused(w);
-            let display = if self.text.is_empty() {
-                if focused {
-                    "▏ Describe a change or leave feedback…".to_string()
-                } else {
-                    "Describe a change or leave feedback…".to_string()
-                }
-            } else if focused {
-                let c = self.cursor.min(self.text.chars().count());
-                let b = char_to_byte(&self.text, c);
-                format!("{}▏{}", &self.text[..b], &self.text[b..])
-            } else {
-                self.text.clone()
-            };
-            dock = dock.child(action).child(
-                row()
-                    .id("input")
-                    .border_1()
-                    .border_color(rgb(if focused { ICE } else { 0x30394A }))
-                    .rounded_md()
-                    .bg(rgb(if self.select_all { 0x1D2842 } else { 0x121622 }))
-                    .px_3()
-                    .py_2()
-                    .cursor_text()
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.select_all = false;
-                        s.cursor = s.text.chars().count();
-                        w.focus(&s.focus, cx);
-                        cx.notify()
-                    }))
-                    .child(
-                        div()
-                            .id("input-scroll")
-                            .flex_1()
-                            .min_w_0()
-                            .max_h(px(96.))
-                            .overflow_y_scroll()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(rgb(if self.text.is_empty() {
-                                        DIM
-                                    } else {
-                                        0xffffff
-                                    }))
-                                    .whitespace_normal()
-                                    .child(display),
-                            ),
-                    )
-                    .when(!self.text.is_empty() && !self.busy, |d| {
-                        d.child(
-                            div()
-                                .id("clear-prompt-text")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .text_color(rgb(DIM))
-                                .hover(|s| s.bg(rgb(0x22293B)).text_color(rgb(0xffffff)))
-                                .child("✕")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.text.clear();
-                                    s.cursor = 0;
-                                    s.select_all = false;
-                                    w.focus(&s.focus, cx);
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-        }
-        let mut bar = row();
-        if let Some(p) = self.transport() {
-            let (a, b) = p.position_secs();
-            bar = bar
-                .child(self.btn(
-                    if self.playing {
-                        "Ⅱ   Pause"
-                    } else {
-                        "▶   Play"
-                    },
-                    "play",
-                    Some(ICE),
-                    cx,
-                    |s, _, cx| s.toggle_play(cx),
-                ))
-                .child(self.btn(
-                    "Loop",
-                    "loop",
-                    self.loop_on.then_some(LILAC),
-                    cx,
-                    |s, _, _| {
-                        s.loop_on = !s.loop_on;
-                        if let Some(p) = s.transport() {
-                            p.set_loop(s.loop_on)
-                        }
-                    },
-                ))
-                .child(label(
-                    format!("{}  /  {}", format_mm_ss(a), format_mm_ss(b)),
-                    DIM,
-                ))
+        if self.visual.bpm > 0. {
+            head = head.child(label(format!("{:.1} BPM", self.visual.bpm), DIM));
         }
         if self.preview.is_some() {
-            bar = bar.child(
+            head = head.child(
                 self.btn("Close preview", "close-preview", None, cx, |s, _, _| {
                     s.stop_preview()
                 }),
             );
         }
-        dock.child(
-            bar.child(div().flex_1()).child(
-                label(self.status_line.clone(), if self.busy { ICE } else { DIM }).truncate(),
-            ),
+        head
+    }
+    fn track(&self, i: usize, name: &str, color: u32, gain: f32, cx: &Context<Self>) -> gpui::Div {
+        let t = &self.stems[i];
+        let pos = self.player.as_ref().map_or(0., |p| p.progress());
+        let bars = self.visual.stems[i].clone();
+        let peak = bars
+            .get((pos * bars.len() as f32) as usize)
+            .map_or(0., |[lo, hi]| hi.max(-lo));
+        let level = if self.playing && self.preview.is_none() {
+            (peak * gain).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let mut buttons = row().gap_1();
+        for (j, cap) in ["M", "S", "−", "+"].into_iter().enumerate() {
+            if j == 3 {
+                buttons = buttons.child(
+                    m3_caption()
+                        .w(px(43.))
+                        .text_center()
+                        .child(format!("{:+.0} dB", t.db)),
+                );
+            }
+            buttons = buttons.child(self.btn(
+                cap,
+                format!("ch-{i}-{j}"),
+                match j {
+                    0 if t.mute => Some(M3_ERROR),
+                    1 if t.solo => Some(M3_WARNING),
+                    _ => None,
+                },
+                cx,
+                move |s, _, _| {
+                    let ch = &mut s.stems[i];
+                    match j {
+                        0 => {
+                            ch.mute = !ch.mute;
+                            if ch.mute {
+                                ch.solo = false;
+                            }
+                        }
+                        1 => {
+                            ch.solo = !ch.solo;
+                            if ch.solo {
+                                ch.mute = false;
+                            }
+                        }
+                        2 => ch.db = (ch.db - 1.).max(-60.),
+                        _ => ch.db = (ch.db + 1.).min(6.),
+                    }
+                    s.sync()
+                },
+            ));
+        }
+        let head = header(name, color).child(buttons).child(
+            div()
+                .h(px(3.))
+                .bg(rgb(LCD))
+                .child(div().h_full().w(gpui::relative(level)).bg(rgb(M3_SUCCESS))),
+        );
+        let tint = if gain == 0. { 0x536076 } else { color };
+        lane(
+            head,
+            region(&t.name, tint).flex_1().child(viz::plot(
+                bars,
+                if self.preview.is_none() { pos } else { -1. },
+                tint,
+                47.,
+                0.,
+                None,
+            )),
         )
     }
+    fn arrangement(&self, cx: &Context<Self>) -> gpui::Div {
+        let studio = self.mode == StudioMode::Studio;
+        let run = self.v8_summary.as_ref().filter(|_| studio);
+        let (now, end) = self.player.as_ref().map_or((0., 0.), |p| p.position_secs());
+        let pos = self.player.as_ref().map_or(0., |p| p.progress());
+        let beats = [3., 3., 4., 2.5, 3.5][self.v8_meter_idx];
+        let bars = run
+            .and_then(|r| r.sections.iter().map(|s| s.end_bar).max())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| {
+                if self.visual.bpm > 0. {
+                    (end * self.visual.bpm as f32 / 60. / beats).ceil().max(1.) as u32
+                } else {
+                    16
+                }
+            });
+        let mut ruler = row().flex_1().gap_0().h_full().overflow_hidden();
+        let step = bars.div_ceil(16).next_power_of_two();
+        for n in (0..bars).step_by(step as usize) {
+            ruler = ruler.child(
+                m3_caption()
+                    .w(gpui::relative(step.min(bars - n) as f32 / bars as f32))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(rgb(M3_OUTLINE))
+                    .pl_1()
+                    .child((n + 1).to_string()),
+            );
+        }
+        let mut body = col().gap_0().child(
+            row()
+                .gap_0()
+                .bg(rgb(HEADER))
+                .h(px(23.))
+                .child(m3_caption().pl_3().w(px(210.)).child(if studio {
+                    "ARRANGEMENT"
+                } else {
+                    "TRACKS"
+                }))
+                .child(ruler),
+        );
+        if self.stems.is_empty() && run.is_none() {
+            return body.flex_1().child(
+                col()
+                    .flex_1()
+                    .min_h(px(100.))
+                    .justify_center()
+                    .items_center()
+                    .child(label("↓", ICE).text_size(px(32.)))
+                    .child(m3_title().child("Drop any audio file: WAV, MP3, FLAC, OPUS, M4A, OGG…"))
+                    .child(
+                        m3_caption()
+                            .child("Open a reference or drop several recordings to mix together"),
+                    ),
+            );
+        }
+        let levels = gains(&self.stems);
+        for (i, t) in self.stems.iter().enumerate() {
+            body = body.child(self.track(
+                i,
+                if studio && i == 0 {
+                    "Reference"
+                } else {
+                    &t.name
+                },
+                COLORS[i % 7],
+                levels[i],
+                cx,
+            ));
+        }
+        if studio {
+            body = body.child(self.score_lanes(run, bars));
+        }
+        if !studio && !self.stems.is_empty() && self.analysis {
+            body = body
+                .child(self.waveform(cx, pos, end))
+                .child(self.graphs(now, pos, cx));
+        }
+        body
+    }
+    fn dock(&self, cx: &Context<Self>) -> gpui::Div {
+        let mut d = col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .flex_shrink_0()
+            .bg(rgb(M3_SURFACE_1))
+            .border_t_1()
+            .border_color(rgb(M3_OUTLINE_SOFT));
+        if self.mode == StudioMode::Studio {
+            d = d.child(self.v8_workspace(cx));
+        } else if !self.stems.is_empty() {
+            d = d.child(
+                row()
+                    .flex_wrap()
+                    .child(self.btn(
+                        "Waveform & analysis",
+                        "analysis",
+                        self.analysis.then_some(ICE),
+                        cx,
+                        |s, _, _| s.analysis = !s.analysis,
+                    ))
+                    .child(m3_caption().child("24-bit WAV  ·  48 kHz  ·  −1 dBTP ceiling"))
+                    .child(div().flex_1())
+                    .child(self.btn(
+                        "−14 LUFS",
+                        "stream",
+                        (!self.club).then_some(ICE),
+                        cx,
+                        |s, _, _| s.club = false,
+                    ))
+                    .child(self.btn(
+                        "−9 LUFS",
+                        "club",
+                        self.club.then_some(ICE),
+                        cx,
+                        |s, _, _| s.club = true,
+                    ))
+                    .when(!self.busy, |d| {
+                        d.child(self.btn(
+                            "Export WAV + REAPER project",
+                            "export",
+                            Some(LILAC),
+                            cx,
+                            |s, _, cx| s.run("export", s.paths.clone(), cx),
+                        ))
+                    }),
+            );
+        }
+        d.child(label(self.status_line.clone(), if self.busy { ICE } else { DIM }).truncate())
+    }
+}
+fn header(name: &str, color: u32) -> gpui::Div {
+    col()
+        .gap_1()
+        .justify_center()
+        .flex_shrink_0()
+        .h_full()
+        .w(px(210.))
+        .px_2()
+        .bg(rgb(HEADER))
+        .border_l_4()
+        .border_color(rgb(color))
+        .child(
+            label(name.to_owned(), M3_TEXT)
+                .truncate()
+                .font_weight(gpui::FontWeight::SEMIBOLD),
+        )
+}
+fn lane(head: gpui::Div, content: gpui::Div) -> gpui::Div {
+    row()
+        .h(px(80.))
+        .flex_shrink_0()
+        .gap_0()
+        .border_b_1()
+        .border_color(rgb(0x2A2F3A))
+        .child(head)
+        .child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .border_l_1()
+                .border_color(rgb(0x2A2F3A))
+                .px_1()
+                .h_full()
+                .child(content),
+        )
+}
+fn region(name: &str, color: u32) -> gpui::Div {
+    col()
+        .gap_0()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded_md()
+        .bg(rgba((color << 8) | 0x39))
+        .child(
+            label(name.to_owned(), LCD)
+                .truncate()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(12.))
+                .px_2()
+                .h(px(20.))
+                .bg(rgb(color)),
+        )
+}
+fn led(name: &'static str, peak: f32) -> gpui::Div {
+    let db = 20. * peak.max(0.001).log10();
+    let mut strip = row()
+        .gap(px(2.))
+        .child(m3_caption().text_size(px(10.)).w(px(10.)).child(name));
+    for i in 0..24 {
+        let threshold = (i - 23) as f32 * 2.;
+        let color = if threshold >= -2. {
+            M3_ERROR
+        } else if threshold >= -10. {
+            M3_WARNING
+        } else {
+            M3_SUCCESS
+        };
+        strip = strip.child(
+            div()
+                .flex_1()
+                .rounded(px(1.))
+                .h(px(6.))
+                .bg(rgba((color << 8) | if db >= threshold { 255 } else { 35 })),
+        );
+    }
+    strip
+}
+
+// Probe unrecognized suffixes through the bundled decoder. Restrict its input
+// to the supplied stream so a playlist cannot pull in external resources.
+fn process_audio(mut job: Value) -> anyhow::Result<PathBuf> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            if let Some(dir) = self.0.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+    let mut staged = Vec::new();
+    if job["op"] == "import" {
+        for entry in job["paths"].as_array_mut().into_iter().flatten() {
+            let path = PathBuf::from(entry.as_str().unwrap_or_default());
+            if session::audio_format(&path).is_some() {
+                continue;
+            }
+            anyhow::ensure!(
+                path.is_file() && path.metadata()?.len() <= 1 << 30,
+                "Invalid or oversized audio file"
+            );
+            let dir = std::env::temp_dir().join(format!(
+                "lyra-probe-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos(),
+                staged.len()
+            ));
+            let wav = dir
+                .join(
+                    path.file_name()
+                        .ok_or_else(|| anyhow::anyhow!("Missing filename"))?,
+                )
+                .with_extension("wav");
+            fs::create_dir(&dir)?;
+            staged.push(Scratch(wav.clone()));
+            let status = Command::new(session::runtime().join("ffmpeg/ffmpeg.exe"))
+                .creation_flags(0x08000000)
+                .stdin(fs::File::open(&path)?)
+                .args([
+                    "-nostdin",
+                    "-n",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-protocol_whitelist",
+                    "pipe",
+                    "-i",
+                    "pipe:0",
+                    "-map",
+                    "0:a:0",
+                    "-vn",
+                    "-t",
+                    "601",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "44100",
+                    "-c:a",
+                    "pcm_f32le",
+                ])
+                .arg(&wav)
+                .status()?;
+            anyhow::ensure!(
+                status.success(),
+                "Could not decode audio in {}",
+                path.display()
+            );
+            *entry = json!(wav);
+        }
+    }
+    session::worker(job)
 }
 impl Render for LyraStudio {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         col()
             .gap_0()
             .size_full()
@@ -1510,10 +1178,11 @@ impl Render for LyraStudio {
                 }
             }))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if s.mode != StudioMode::Create || s.busy {
+                if s.mode != StudioMode::Studio || s.busy {
                     return;
                 }
                 let k = &e.keystroke;
+                let previous = s.text.clone();
                 let char_len = s.text.chars().count();
                 s.cursor = s.cursor.min(char_len);
                 match k.key.as_str() {
@@ -1590,17 +1259,7 @@ impl Render for LyraStudio {
                             s.text.replace_range(a..b, "");
                         }
                     }
-                    "enter" => {
-                        if s.mark.is_some() || !s.enabled {
-                            if !s.paths.is_empty() {
-                                s.save()
-                            }
-                        } else if s.paths.is_empty() {
-                            s.compose_song(cx)
-                        } else {
-                            s.compose_take(cx)
-                        }
-                    }
+                    "enter" => s.primary_action(cx),
                     "escape" => {
                         s.select_all = false;
                         s.mark = None;
@@ -1614,41 +1273,30 @@ impl Render for LyraStudio {
                     }
                     _ => {}
                 }
+                if previous != s.text {
+                    s.invalidate_review();
+                }
                 s.cursor = s.cursor.min(s.text.chars().count());
                 cx.notify()
             }))
-            .child(self.render_titlebar())
+            .child(self.render_titlebar(cx))
+            .child(self.toolbar(cx))
             .child(
                 div()
+                    .id(("arrangement", self.mode as usize))
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(self.navigation_rail(cx))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .px_6()
-                            .py_4()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .id(("viewport", self.mode as usize))
-                                    .when(self.mode == StudioMode::V8Studio, |d| {
-                                        d.track_scroll(&self.v8_scroll)
-                                    })
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .child(self.stage(cx)),
-                            )
-                            .child(self.dock(w, cx)),
-                    ),
+                    .overflow_y_scroll()
+                    .child(self.arrangement(cx).flex_shrink_0()),
             )
+            .when(self.mode == StudioMode::Studio, |d| {
+                d.child(self.recent(cx))
+            })
+            .child(self.dock(cx))
     }
 }
-
 fn main() {
     if let Some(file) = std::env::args_os()
         .nth(1)
@@ -1668,6 +1316,7 @@ fn main() {
         let bounds = Bounds::centered(None, gpui::size(px(1160.0), px(860.0)), cx);
         cx.open_window(
             WindowOptions {
+                window_min_size: Some(gpui::size(px(1020.), px(620.))),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("Lyra".into()),
@@ -1686,7 +1335,9 @@ fn main() {
                         cx.notify()
                     })
                     .detach();
-                    LyraStudio::new(cx)
+                    let studio = LyraStudio::new(cx);
+                    window.focus(&studio.focus, cx);
+                    studio
                 })
             },
         )
@@ -1751,7 +1402,6 @@ mod tests {
             db: 0.,
             solo: false,
             mute: false,
-            peaks: vec![],
         };
         let mut stems = vec![ch.clone(), ch];
         stems[0].solo = true;
