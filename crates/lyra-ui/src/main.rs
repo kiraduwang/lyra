@@ -8,7 +8,7 @@ use gpui::{
     Window, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
 };
 use lyra_audio::WasapiWavPlayer;
-use lyra_backend::v8_bridge::{self, V8RunRequest, V8RunSummary};
+use lyra_backend::v8_bridge::{self, V8ColabRequest, V8RunRequest, V8RunSummary};
 use serde_json::{Value, json};
 use session::{output, root};
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};

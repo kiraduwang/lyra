@@ -285,6 +285,81 @@ class TestLyraV8Offline(unittest.TestCase):
             for rel in manifest["artifacts"].values():
                 self.assertTrue((out_d / rel).is_file(), msg=f"Missing artifact {rel}")
 
+    def test_11_colab_ace_dispatch_and_cleanroom_mocked(self):
+        from unittest.mock import patch
+        import colab_ace_client as cac
+        import lyra_v8_pipeline as pipe
+
+        sr = 48000
+        t = np.arange(sr, dtype=np.float32) / sr
+        ref_sig = np.stack([0.2 * np.sin(2 * np.pi * 220 * t), 0.2 * np.sin(2 * np.pi * 221 * t)], axis=-1)
+        gen_sig = np.stack([0.25 * np.sin(2 * np.pi * 330 * t), 0.25 * np.sin(2 * np.pi * 332 * t)], axis=-1)
+
+        def fake_run_ace_task(out_wav, payload, **kwargs):
+            self.assertEqual(payload["task_type"], "cover")
+            self.assertEqual(payload["audio_cover_strength"], 0.65)
+            self.assertEqual(payload["timesignature"], "3/4")
+            out = Path(out_wav)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(out, gen_sig, sr, subtype="PCM_24")
+            return {"wav": str(out), "status": 200, "task_type": "cover"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ref_p = Path(td) / "ref.wav"
+            out_d = Path(td) / "colab_run"
+            sf.write(ref_p, ref_sig, sr, subtype="PCM_24")
+            with patch.object(cac, "run_ace_task", side_effect=fake_run_ace_task):
+                manifest = pipe.run_colab_ace_pipeline(
+                    out_d,
+                    task_type="Cover",
+                    prompt="requinto acoustic ballad",
+                    reference_audio=ref_p,
+                    title="Colab Mock Hit",
+                    strength=0.65,
+                    target_meter="3/4",
+                    target_key="E Minor",
+                )
+            self.assertTrue(manifest["verification"]["passed"], msg=str(manifest["verification"]))
+            self.assertTrue((out_d / "preview_v8.wav").is_file())
+            self.assertTrue((out_d / "session_graph.json").is_file())
+            self.assertTrue((out_d / "run_manifest_v8.json").is_file())
+
+    def test_12_reaper_render_hook_gate_and_mocked_render(self):
+        from unittest.mock import patch
+        import lyra_v8_pipeline as pipe
+        import score_engine as se
+
+        sr = 48000
+        audio = _make_multisection_34_song(sr)
+        with tempfile.TemporaryDirectory() as td:
+            ref_p = Path(td) / "ref.wav"
+            out_d = Path(td) / "reaper_run"
+            sf.write(ref_p, audio.astype(np.float32), sr, subtype="PCM_24")
+            pipe.run_v8_pipeline(ref_p, out_d, title="Reaper Gate V8", target_bpm=120.0, target_meter="3/4", max_preview_sec=4.0)
+
+            # Unapproved hook must be blocked
+            with self.assertRaises(PermissionError):
+                pipe.render_v8_run_in_reaper(out_d)
+
+            # Approve hook atomically and verify mocked REAPER stem render succeeds
+            sg_path = out_d / "session_graph.json"
+            sg_data = json.loads(sg_path.read_text(encoding="utf-8"))
+            sg_data["hook_approved_by_human"] = True
+            sg_path.write_text(json.dumps(sg_data, indent=2), encoding="utf-8")
+
+            def fake_render(job, reaper_out):
+                rpp = Path(reaper_out) / "Lyra.rpp"
+                stem = Path(reaper_out) / "bass.wav"
+                rpp.write_text("<REAPER_PROJECT 0.1\n>\n", encoding="utf-8")
+                stem.write_bytes(b"RIFF")
+                return [stem]
+
+            with patch.object(se, "render_score_session", side_effect=fake_render):
+                res = pipe.render_v8_run_in_reaper(out_d)
+            self.assertTrue(res["ok"])
+            self.assertTrue(Path(res["rpp_path"]).is_file())
+            self.assertEqual(len(res["stems"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

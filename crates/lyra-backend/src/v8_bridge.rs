@@ -53,6 +53,88 @@ pub struct V8RunSummary {
     pub hard_failures: Vec<String>,
 }
 
+const ALLOWED_DOTENV_KEYS: [&str; 8] = [
+    "LYRA_PYTHON",
+    "LYRA_ACE_URL",
+    "LYRA_ACE_TOKEN",
+    "LYRA_REAPER_EXE",
+    "LYRA_ENV",
+    "LYRA_ASTRA_MODEL",
+    "LYRA_GCP_REGION",
+    "LYRA_CLOUD_RUN_PROXY_ADDR",
+];
+
+/// Read strictly allowlisted `LYRA_*` keys from `<repo_root>/.env` (never mutates process env,
+/// never logs values, and rejects non-allowlisted keys such as `PATH` or `LD_PRELOAD`).
+pub fn parse_local_dotenv(repo_root: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = fs::read_to_string(repo_root.join(".env")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if !ALLOWED_DOTENV_KEYS.contains(&key) {
+            continue;
+        }
+        let val = v.trim();
+        let val = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        if !val.is_empty() && !val.starts_with("<your-") {
+            out.push((key.to_string(), val.to_string()));
+        }
+    }
+    out
+}
+
+fn dotenv_var(repo_root: &Path, key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key)
+        && !v.trim().is_empty()
+    {
+        return Some(v);
+    }
+    parse_local_dotenv(repo_root)
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+fn apply_lyra_env(cmd: &mut Command, repo_root: &Path) {
+    for (k, v) in parse_local_dotenv(repo_root) {
+        if std::env::var_os(&k).is_none() {
+            cmd.env(k, v);
+        }
+    }
+}
+
+/// Resolve the configured Python executable (checks `LYRA_PYTHON` in env or local `.env`, then `.venv`).
+pub fn resolve_lyra_python_for(repo_root: &Path) -> Result<PathBuf> {
+    if let Some(raw) = dotenv_var(repo_root, "LYRA_PYTHON") {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let local_venv = repo_root.join(".venv").join("Scripts").join("python.exe");
+    if local_venv.is_file() {
+        return Ok(local_venv);
+    }
+    bail!(
+        "Set LYRA_PYTHON in your environment or local .env (or create .venv) before running the V8 pipeline"
+    )
+}
+
 /// Resolve the configured Python executable (prefers `LYRA_PYTHON`, never falls back to bare system Python).
 pub fn resolve_lyra_python() -> Result<PathBuf> {
     if let Ok(raw) = std::env::var("LYRA_PYTHON") {
@@ -69,7 +151,7 @@ pub fn run_v8_pipeline_offline(repo_root: &Path, req: &V8RunRequest) -> Result<V
     if !req.reference_wav.is_file() {
         bail!("Reference WAV not found: {}", req.reference_wav.display());
     }
-    let py = resolve_lyra_python()?;
+    let py = resolve_lyra_python_for(repo_root)?;
     let script = repo_root
         .join("workers")
         .join("stem-separator")
@@ -79,6 +161,7 @@ pub fn run_v8_pipeline_offline(repo_root: &Path, req: &V8RunRequest) -> Result<V
     }
 
     let mut cmd = Command::new(&py);
+    apply_lyra_env(&mut cmd, repo_root);
     cmd.arg(&script)
         .arg("--reference")
         .arg(&req.reference_wav)
@@ -214,6 +297,145 @@ pub fn approve_v8_hook_atomic(run_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V8ColabRequest {
+    pub reference_audio: Option<PathBuf>,
+    pub out_dir: PathBuf,
+    pub title: String,
+    pub task_type: String,
+    pub prompt: String,
+    pub strength: f64,
+    pub target_meter: String,
+    pub target_key: String,
+    pub target_bpm: Option<f64>,
+}
+
+/// Check whether a configured Google Colab ACE-Step 1.5 XL server (`LYRA_ACE_URL`) is online (0 CU).
+pub fn check_colab_health(repo_root: &Path) -> Result<(bool, String)> {
+    let py = resolve_lyra_python_for(repo_root)?;
+    let script = repo_root
+        .join("workers")
+        .join("stem-separator")
+        .join("lyra_v8_pipeline.py");
+    let mut cmd = Command::new(&py);
+    apply_lyra_env(&mut cmd, repo_root);
+    let output = cmd
+        .arg(&script)
+        .arg("--check-colab-health")
+        .current_dir(repo_root)
+        .output()
+        .with_context(|| format!("Failed to launch {}", py.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+        let ok = val["ok"].as_bool().unwrap_or(false);
+        let detail = if ok {
+            format!("Colab online ({})", val["url"].as_str().unwrap_or("connected"))
+        } else {
+            val["info"]
+                .as_str()
+                .unwrap_or("Set LYRA_ACE_URL in .env and start Colab notebook")
+                .to_string()
+        };
+        return Ok((ok, detail));
+    }
+    Ok((false, "Colab unreachable (set LYRA_ACE_URL in .env)".to_string()))
+}
+
+/// Execute an explicitly human-approved ACE-Step 1.5 XL job on the connected Google Colab server.
+pub fn run_v8_colab_approved(repo_root: &Path, req: &V8ColabRequest) -> Result<V8RunSummary> {
+    let py = resolve_lyra_python_for(repo_root)?;
+    let script = repo_root
+        .join("workers")
+        .join("stem-separator")
+        .join("lyra_v8_pipeline.py");
+    let mut cmd = Command::new(&py);
+    apply_lyra_env(&mut cmd, repo_root);
+    cmd.arg(&script)
+        .arg("--colab")
+        .arg("--out-dir")
+        .arg(&req.out_dir)
+        .arg("--title")
+        .arg(&req.title)
+        .arg("--task")
+        .arg(&req.task_type)
+        .arg("--prompt")
+        .arg(&req.prompt)
+        .arg("--strength")
+        .arg(format!("{:.2}", req.strength))
+        .arg("--meter")
+        .arg(&req.target_meter)
+        .arg("--key")
+        .arg(&req.target_key);
+    if let Some(ref_p) = &req.reference_audio {
+        cmd.arg("--reference").arg(ref_p);
+    }
+    if let Some(bpm) = req.target_bpm {
+        cmd.arg("--bpm").arg(format!("{bpm:.2}"));
+    }
+    let output = cmd
+        .current_dir(repo_root)
+        .output()
+        .with_context(|| format!("Failed to launch {}", py.display()))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("Colab ACE-Step dispatch failed: {}", err.trim());
+    }
+    load_v8_run_summary(&req.out_dir)
+}
+
+/// Render an approved V8 run into real REAPER VST3 stems + editable `Lyra.rpp`.
+pub fn render_v8_in_reaper(repo_root: &Path, run_dir: &Path) -> Result<PathBuf> {
+    let py = resolve_lyra_python_for(repo_root)?;
+    let script = repo_root
+        .join("workers")
+        .join("stem-separator")
+        .join("lyra_v8_pipeline.py");
+    let mut cmd = Command::new(&py);
+    apply_lyra_env(&mut cmd, repo_root);
+    let output = cmd
+        .arg(&script)
+        .arg("--render-reaper")
+        .arg(run_dir)
+        .current_dir(repo_root)
+        .output()
+        .with_context(|| format!("Failed to launch {}", py.display()))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("REAPER stem render failed: {}", err.trim());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let val: Value = serde_json::from_str(stdout.trim())
+        .context("Invalid JSON returned from REAPER render")?;
+    Ok(val["rpp_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| run_dir.join("reaper_stems").join("Lyra.rpp")))
+}
+
+/// Launch REAPER with the rendered `Lyra.rpp` project if installed locally.
+pub fn open_in_reaper(repo_root: &Path, rpp_path: &Path) -> Result<()> {
+    if !rpp_path.is_file() {
+        bail!("REAPER project not found: {}", rpp_path.display());
+    }
+    let reaper = dotenv_var(repo_root, "LYRA_REAPER_EXE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            [
+                PathBuf::from(r"C:\Program Files\REAPER (x64)\reaper.exe"),
+                PathBuf::from(r"C:\Program Files (x86)\REAPER\reaper.exe"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+        })
+        .context("REAPER executable not found (set LYRA_REAPER_EXE in .env)")?;
+    Command::new(reaper)
+        .arg(rpp_path)
+        .spawn()
+        .context("Failed to launch REAPER")?;
+    Ok(())
+}
+
 /// List local V8 runs sorted newest-first.
 pub fn list_v8_runs(v8_runs_root: &Path) -> Vec<V8RunSummary> {
     let Ok(entries) = fs::read_dir(v8_runs_root) else {
@@ -284,6 +506,34 @@ mod tests {
         approve_v8_hook_atomic(&dir).unwrap();
         let s2 = load_v8_run_summary(&dir).unwrap();
         assert!(s2.hook_approved_by_human);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotenv_loader_enforces_lyra_allowlist_and_ignores_placeholders() {
+        let dir = make_temp_dir("dotenv");
+        fs::write(
+            dir.join(".env"),
+            "# comment\n\
+             LYRA_ACE_URL=\"https://example-colab.trycloudflare.com\"\n\
+             LYRA_ACE_TOKEN=<your-colab-bearer-token>\n\
+             PATH=/tmp/evil\n\
+             LD_PRELOAD=/tmp/evil.so\n\
+             LYRA_ENV=development\n",
+        )
+        .unwrap();
+
+        let parsed = parse_local_dotenv(&dir);
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    "LYRA_ACE_URL".to_string(),
+                    "https://example-colab.trycloudflare.com".to_string()
+                ),
+                ("LYRA_ENV".to_string(), "development".to_string()),
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

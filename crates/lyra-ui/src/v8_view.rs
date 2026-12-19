@@ -225,22 +225,38 @@ impl LyraStudio {
                 },
             ));
         }
-        controls = controls
-            .child(self.btn(
-                format!("Compute  {}  ›", self.engine_name()),
-                "engine",
+        controls = controls.child(self.btn(
+            format!("Compute  {}  ›", self.engine_name()),
+            "engine",
+            None,
+            cx,
+            |s, _, _| {
+                s.invalidate_review();
+                s.ace.engine = (s.ace.engine + 1) % ENGINES.len();
+            },
+        ));
+        if !local && !self.busy {
+            controls = controls.child(self.btn(
+                "Check Colab",
+                "colab-health",
                 None,
                 cx,
-                |s, _, _| {
-                    s.invalidate_review();
-                    s.ace.engine = (s.ace.engine + 1) % ENGINES.len();
+                |s, _, cx| {
+                    let repo = root();
+                    s.job("Checking Google Colab ACE server…", cx, move || {
+                        let (ok, detail) = v8_bridge::check_colab_health(&repo)?;
+                        let prefix = if ok { "Colab Ready: " } else { "Colab Offline: " };
+                        Ok(Done::Message(format!("{prefix}{detail}")))
+                    });
                 },
-            ))
+            ));
+        }
+        controls = controls
             .child(div().flex_1())
             .child(m3_caption().child(if local {
                 "Local uses reference, meter and key only"
             } else {
-                "Review only · No upload or compute"
+                "2-step approval · 0 CU until confirmed"
             }));
         dock = dock
             .child(controls)
@@ -260,11 +276,36 @@ impl LyraStudio {
             );
         if let Some(review) = &self.ace.review {
             dock = dock.child(
-                div()
-                    .id("review")
-                    .max_h(px(84.))
-                    .overflow_y_scroll()
-                    .child(m3_body().whitespace_normal().child(review.clone())),
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("review")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(84.))
+                            .overflow_y_scroll()
+                            .child(m3_body().whitespace_normal().child(review.clone())),
+                    )
+                    .when(!self.busy, |d| {
+                        d.child(self.btn(
+                            "Confirm & Send to Colab",
+                            "colab-confirm",
+                            Some(M3_SUCCESS),
+                            cx,
+                            |s, _, cx| s.dispatch_colab(cx),
+                        ))
+                        .child(self.btn(
+                            "Cancel",
+                            "colab-cancel",
+                            None,
+                            cx,
+                            |s, _, _| {
+                                s.ace.review = None;
+                                s.status_line = "Colab dispatch cancelled · 0 CU spent".into();
+                            },
+                        ))
+                    }),
             );
         }
         dock
@@ -305,6 +346,54 @@ impl LyraStudio {
         });
     }
 
+    fn dispatch_colab(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let ref_audio = if self.ace.needs_audio() {
+            let Some(p) = self.paths.first().cloned() else {
+                self.status_line = "Open reference audio first.".into();
+                return;
+            };
+            Some(p)
+        } else {
+            None
+        };
+        let task_type = TASKS[self.ace.task].to_lowercase();
+        let strength = STRENGTHS[self.ace.strength].parse::<f64>().unwrap_or(0.65);
+        let meter_s = V8_METERS[self.v8_meter_idx % V8_METERS.len()].to_string();
+        let key_s = V8_KEYS[self.v8_key_idx % V8_KEYS.len()].to_string();
+        let title_s = if self.title.trim().is_empty() || self.title == "New session" {
+            "Lyra V8 Colab".to_string()
+        } else {
+            self.title.clone()
+        };
+        let prompt_s = self.text.clone();
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let out_dir = root().join("exports/v8_runs").join(format!("v8_colab_{ns}"));
+        let repo = root();
+        self.ace.review = None;
+        self.job("Dispatching approved ACE-Step job to Colab…", cx, move || {
+            let req = V8ColabRequest {
+                reference_audio: ref_audio,
+                out_dir,
+                title: title_s,
+                task_type,
+                prompt: prompt_s,
+                strength,
+                target_meter: meter_s,
+                target_key: key_s,
+                target_bpm: None,
+            };
+            Ok(Done::V8Complete(v8_bridge::run_v8_colab_approved(
+                &repo, &req,
+            )?))
+        });
+    }
+
     fn v8_dashboard(&self, run: &V8RunSummary, cx: &Context<Self>) -> gpui::Div {
         let mut gate = row().flex_wrap().child(score_chip(run));
         if let Some(path) = run.preview_wav.clone() {
@@ -331,6 +420,46 @@ impl LyraStudio {
         }
         if run.hook_approved_by_human {
             gate = gate.child(m3_chip("Hook approved", M3_SUCCESS, M3_OUTLINE));
+            if !self.busy {
+                let job_json = run.run_dir.join("score_engine_job_v8.json");
+                let rpp_path = run.run_dir.join("reaper_stems").join("Lyra.rpp");
+                if job_json.is_file() {
+                    let dir = run.run_dir.clone();
+                    gate = gate.child(self.btn(
+                        "Render REAPER Stems",
+                        "v8-render-reaper",
+                        Some(ICE),
+                        cx,
+                        move |s, _, cx| {
+                            let repo = root();
+                            let dir = dir.clone();
+                            s.job("Rendering REAPER stems + Lyra.rpp…", cx, move || {
+                                let rpp = v8_bridge::render_v8_in_reaper(&repo, &dir)?;
+                                Ok(Done::Message(format!(
+                                    "REAPER stems ready: {}",
+                                    rpp.display()
+                                )))
+                            });
+                        },
+                    ));
+                }
+                if rpp_path.is_file() {
+                    gate = gate.child(self.btn(
+                        "Open in REAPER",
+                        "v8-open-reaper",
+                        Some(M3_SUCCESS),
+                        cx,
+                        move |s, _, cx| {
+                            let repo = root();
+                            let rpp = rpp_path.clone();
+                            s.job("Opening Lyra.rpp in REAPER…", cx, move || {
+                                v8_bridge::open_in_reaper(&repo, &rpp)?;
+                                Ok(Done::Message("Opened Lyra.rpp in REAPER.".into()))
+                            });
+                        },
+                    ));
+                }
+            }
         } else if !self.busy {
             let dir = run.run_dir.clone();
             gate = gate.child(
