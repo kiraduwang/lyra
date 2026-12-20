@@ -50,6 +50,12 @@ pub struct V8RunSummary {
     pub hook_approved_by_human: bool,
     pub preview_wav: Option<PathBuf>,
     pub axis_scores: Vec<(String, f64)>,
+    pub duration_sec: Option<f64>,
+    pub rms_dbfs: Option<f64>,
+    pub peak_dbfs: Option<f64>,
+    pub crest_db: Option<f64>,
+    pub side_mid: Option<f64>,
+    pub low_mono_corr: Option<f64>,
     pub sections: Vec<V8SectionArc>,
     pub hard_failures: Vec<String>,
 }
@@ -402,10 +408,13 @@ pub fn load_v8_run_summary(run_dir: &Path) -> Result<V8RunSummary> {
         .and_then(|v| v["hook_approved_by_human"].as_bool())
         .unwrap_or_else(|| m["hook_approved_by_human"].as_bool().unwrap_or(false));
 
+    let metrics = &ver["audio_metrics"];
     let mut axis_scores = Vec::new();
     if let Some(obj) = ver["axis_scores"].as_object() {
         for (k, v) in obj {
-            axis_scores.push((k.clone(), v.as_f64().unwrap_or(0.0)));
+            if let Some(score) = v.as_f64() {
+                axis_scores.push((k.clone(), score));
+            }
         }
         axis_scores.sort_by(|a, b| a.0.cmp(&b.0));
     }
@@ -464,6 +473,14 @@ pub fn load_v8_run_summary(run_dir: &Path) -> Result<V8RunSummary> {
         hook_approved_by_human: hook_approved,
         preview_wav,
         axis_scores,
+        duration_sec: metrics["duration_sec"].as_f64().filter(|v| *v > 0.),
+        rms_dbfs: metrics["rms_dbfs"].as_f64(),
+        peak_dbfs: metrics["peak_dbfs"].as_f64(),
+        crest_db: metrics["crest_db"].as_f64(),
+        side_mid: metrics["side_mid"].as_f64(),
+        low_mono_corr: metrics["sound_signature"]["low_mono_corr"]
+            .as_f64()
+            .or_else(|| metrics["low_140hz_corr"].as_f64()),
         sections,
         hard_failures,
     })
@@ -815,6 +832,8 @@ mod tests {
                 "macro_lift_db": 6.0,
                 "inter_role_pocket_ms": 13.0,
                 "axis_scores": {"guardrails": 100.0, "macro_dynamics": 100.0},
+                "audio_metrics": {"duration_sec": 30.5, "rms_dbfs": -14.1, "peak_dbfs": -1.2,
+                    "crest_db": 12.9, "side_mid": 0.41, "sound_signature": {"low_mono_corr": 0.991}},
                 "hard_failures": []
               }
             }"#,
@@ -826,6 +845,12 @@ mod tests {
         assert!(s1.passed);
         assert!(!s1.hook_approved_by_human);
         assert_eq!(s1.axis_scores.len(), 2);
+        assert_eq!(s1.duration_sec, Some(30.5));
+        assert_eq!(s1.rms_dbfs, Some(-14.1));
+        assert_eq!(s1.peak_dbfs, Some(-1.2));
+        assert_eq!(s1.crest_db, Some(12.9));
+        assert_eq!(s1.side_mid, Some(0.41));
+        assert_eq!(s1.low_mono_corr, Some(0.991));
 
         approve_v8_hook_atomic(&dir).unwrap();
         let s2 = load_v8_run_summary(&dir).unwrap();

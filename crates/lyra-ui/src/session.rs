@@ -386,13 +386,6 @@ Use 1 to 64 such edits, in order. Track numbers start at 1. Time is absolute sec
     Ok(super::Done::Loaded(load(&dir)?, false))
 }
 
-pub fn load_default_anchor() -> Option<Value> {
-    let p = root().join("exports/stems/louis_guiabern/reference_blueprint.json");
-    fs::read(p)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-}
-
 #[cfg(test)]
 pub fn extract_json_object(raw: &str) -> Result<Value> {
     let cleaned = raw.trim();

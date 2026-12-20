@@ -12,7 +12,6 @@ pub const M3_SURFACE_3: u32 = 0x282E3D;
 pub const M3_OUTLINE: u32 = 0x3A4154;
 pub const M3_OUTLINE_SOFT: u32 = 0x2C313C;
 
-// M3 Semantic Accents
 pub const M3_PRIMARY: u32 = 0x22D3EE;
 pub const M3_ON_PRIMARY: u32 = 0x07232D;
 pub const M3_PRIMARY_CONTAINER: u32 = 0x1B3A6B;
@@ -21,6 +20,11 @@ pub const M3_WARNING: u32 = 0xFBBF24;
 pub const M3_ERROR: u32 = 0xF87171;
 pub const M3_TEXT: u32 = 0xE6E9F2;
 pub const M3_TEXT_MUTED: u32 = 0x9AA3B8;
+
+pub fn glow(color: u32, opacity: u32, radius: f32) -> gpui::BoxShadow {
+    gpui::BoxShadow::new(px(0.), px(0.), gpui::rgba((color << 8) | opacity).into())
+        .blur_radius(px(radius))
+}
 
 pub fn m3_title() -> Div {
     m3_body()
@@ -47,7 +51,8 @@ pub fn m3_button(accent: Option<u32>) -> Div {
         .flex_shrink_0()
         .h(px(26.))
         .px_2()
-        .rounded_md()
+        .rounded_full()
+        .whitespace_nowrap()
         .cursor_pointer()
         .border_1()
         .border_color(rgb(border))

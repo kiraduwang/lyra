@@ -88,7 +88,6 @@ fn select_pass(tracks: &mut [StemChannel], roles: &[&str]) {
 
 enum Done {
     Decoded(V8DecodeSummary, Vec<Vec<[f32; 2]>>, u32),
-    Imported(String, Option<Value>),
     Loaded(session::Session, bool),
     Message(String),
     Preview(Vec<Vec<[f32; 2]>>, u32, PathBuf),
@@ -125,7 +124,6 @@ struct LyraStudio {
     club: bool,
     show_notes: bool,
     parent: Option<PathBuf>,
-    anchor: Option<Value>,
 
     cursor: usize,
     select_all: bool,
@@ -168,7 +166,6 @@ impl LyraStudio {
             club: false,
             show_notes: false,
             parent: None,
-            anchor: session::load_default_anchor(),
 
             cursor: 0,
             select_all: false,
@@ -375,12 +372,6 @@ impl LyraStudio {
                             }
                             Err(_) => s.status_line = "Could not start WASAPI.".into(),
                         }
-                    }
-                    Ok(Done::Imported(msg, bp)) => {
-                        if let Some(a) = bp {
-                            s.anchor = Some(a)
-                        }
-                        s.status_line = msg.into();
                     }
                     Ok(Done::Message(t)) => s.status_line = t.into(),
                     Ok(Done::V8Complete(summary)) => {
@@ -634,10 +625,13 @@ impl LyraStudio {
                 },
             ));
         }
-        let left = row()
-            .flex_1()
-            .gap_1()
-            .child(modes)
+        let transport = row()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded_full()
+            .bg(rgb(LCD))
+            .border_1()
+            .border_color(rgb(M3_OUTLINE_SOFT))
             .child(self.btn("■", "stop", None, cx, |s, _, _| {
                 if let Some(p) = s.transport() {
                     p.set_playing(false);
@@ -662,7 +656,12 @@ impl LyraStudio {
                         p.set_loop(s.loop_on);
                     }
                 }),
-            )
+            );
+        let left = row()
+            .flex_1()
+            .min_w_0()
+            .child(modes)
+            .child(transport)
             .child(
                 div()
                     .flex_1()
@@ -672,9 +671,10 @@ impl LyraStudio {
         let lcd = row()
             .bg(rgb(LCD))
             .border_1()
-            .border_color(rgb(0x2B3140))
+            .border_color(rgb(0x42566B))
+            .shadow(vec![glow(ICE, 0x24, 8.)])
             .rounded_lg()
-            .px_4()
+            .px_2()
             .py_1()
             .child(
                 label(
@@ -684,7 +684,7 @@ impl LyraStudio {
                 .font_family("Consolas"),
             )
             .child(self.btn(
-                V8_METERS[self.v8_meter_idx],
+                format!("Meter  {}", V8_METERS[self.v8_meter_idx]),
                 "meter",
                 None,
                 cx,
@@ -693,13 +693,17 @@ impl LyraStudio {
                     s.v8_meter_idx = (s.v8_meter_idx + 1) % V8_METERS.len();
                 },
             ))
-            .child(
-                self.btn(V8_KEYS[self.v8_key_idx], "key", None, cx, |s, _, _| {
+            .child(self.btn(
+                format!("Key  {}", V8_KEYS[self.v8_key_idx]),
+                "key",
+                None,
+                cx,
+                |s, _, _| {
                     s.invalidate_review();
                     s.v8_key_idx = (s.v8_key_idx + 1) % V8_KEYS.len();
-                }),
-            )
-            .child(label(self.engine_name(), ICE));
+                },
+            ))
+            .child(self.engine_pill(cx));
         row()
             .h(px(48.))
             .flex_shrink_0()
@@ -785,6 +789,20 @@ impl LyraStudio {
             )
     }
 
+    fn open_audio(_: &mut Self, _: &mut Window, cx: &mut Context<Self>) {
+        let pick = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = pick.await {
+                let _ = this.update(cx, |s, cx| s.run("import", paths, cx));
+            }
+        })
+        .detach();
+    }
     fn toolbar(&self, cx: &Context<Self>) -> gpui::Div {
         let mut head = row()
             .flex_shrink_0()
@@ -794,20 +812,7 @@ impl LyraStudio {
             .child(label("LYRA  V9", ICE).font_weight(gpui::FontWeight::BOLD))
             .child(m3_body().truncate().flex_1().child(self.title.clone()));
         if !self.busy {
-            head = head.child(self.btn("Open audio", "open", None, cx, |_, _, cx| {
-                let pick = cx.prompt_for_paths(gpui::PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: true,
-                    prompt: None,
-                });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = pick.await {
-                        let _ = this.update(cx, |s, cx| s.run("import", paths, cx));
-                    }
-                })
-                .detach();
-            }));
+            head = head.child(self.btn("Open Audio", "open", None, cx, Self::open_audio));
             if let Some(source) = self.original.clone() {
                 head = head.child(
                     self.btn("Decode", "decode", Some(ICE), cx, move |s, _, cx| {
@@ -889,8 +894,8 @@ impl LyraStudio {
                 cap,
                 format!("ch-{i}-{j}"),
                 match j {
-                    0 if t.mute => Some(M3_ERROR),
-                    1 if t.solo => Some(M3_WARNING),
+                    0 if t.mute => Some(M3_WARNING),
+                    1 if t.solo => Some(ICE),
                     _ => None,
                 },
                 cx,
@@ -1031,45 +1036,45 @@ impl LyraStudio {
                     16
                 }
             });
-        let mut ruler = row().flex_1().gap_0().h_full().overflow_hidden();
-        let step = bars.div_ceil(16).next_power_of_two();
-        for n in (0..bars).step_by(step as usize) {
-            ruler = ruler.child(
-                m3_caption()
-                    .w(gpui::relative(step.min(bars - n) as f32 / bars as f32))
-                    .h_full()
-                    .border_l_1()
-                    .border_color(rgb(M3_OUTLINE))
-                    .pl_1()
-                    .child((n + 1).to_string()),
-            );
-        }
-        let mut body = col().gap_0().child(
-            row()
-                .gap_0()
-                .bg(rgb(HEADER))
-                .h(px(23.))
-                .child(m3_caption().pl_3().w(px(210.)).child(if studio {
-                    "ARRANGEMENT"
-                } else {
-                    "TRACKS"
-                }))
-                .child(ruler),
-        );
-        if self.stems.is_empty() && run.is_none() {
-            return body.flex_1().child(
-                col()
-                    .flex_1()
-                    .min_h(px(100.))
-                    .justify_center()
+        let mut body = viz::arrangement_grid(bars, studio);
+        if self.stems.is_empty() && self.decoded.is_none() {
+            if let Some((run, path)) = run.and_then(|r| r.preview_wav.as_ref().map(|p| (r, p))) {
+                body = body.child(self.preview_lane(run, path.clone(), cx));
+            } else if run.is_none_or(|r| r.sections.is_empty()) {
+                let card = col()
                     .items_center()
-                    .child(label("↓", ICE).text_size(px(32.)))
-                    .child(m3_title().child("Drop any audio file: WAV, MP3, FLAC, OPUS, M4A, OGG…"))
-                    .child(
-                        m3_caption()
-                            .child("Open a reference or drop several recordings to mix together"),
-                    ),
-            );
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(M3_OUTLINE))
+                    .bg(rgb(M3_SURFACE))
+                    .px_6()
+                    .py_4()
+                    .child(m3_title().child("Drop any audio file or click Open Audio"))
+                    .child(m3_caption().child(
+                        "WAV · MP3 · FLAC · OGG · OPUS · M4A · AIFF · AIF · AAC · WMA · WEBM · MP4",
+                    ))
+                    .when(!self.busy, |d| {
+                        d.child(self.btn(
+                            "Open Audio",
+                            "drop-open",
+                            Some(ICE),
+                            cx,
+                            Self::open_audio,
+                        ))
+                    })
+                    .when(studio, |d| {
+                        d.child(m3_caption().child("Or select a Recent Run below"))
+                    });
+                return body.child(
+                    col()
+                        .flex_grow(1.)
+                        .min_h(px(180.))
+                        .pl(px(viz::TRACK_WIDTH))
+                        .justify_center()
+                        .items_center()
+                        .child(card),
+                );
+            }
         }
         let levels = gains(&self.stems);
         for (i, t) in self.stems.iter().enumerate() {
@@ -1085,7 +1090,7 @@ impl LyraStudio {
                 cx,
             ));
         }
-        if studio && (self.decoded.is_none() || run.is_some()) {
+        if let Some(run) = run.filter(|r| !r.sections.is_empty()) {
             body = body.child(self.score_lanes(run, bars));
         }
         if !studio && !self.stems.is_empty() && self.analysis {
@@ -1103,7 +1108,7 @@ impl LyraStudio {
             .flex_shrink_0()
             .bg(rgb(M3_SURFACE_1))
             .border_t_1()
-            .border_color(rgb(M3_OUTLINE_SOFT));
+            .border_color(rgb(M3_OUTLINE));
         if self.mode == StudioMode::Studio {
             d = d.child(self.v8_workspace(cx));
         } else if !self.stems.is_empty() {
@@ -1153,7 +1158,7 @@ fn header(name: &str, color: u32) -> gpui::Div {
         .justify_center()
         .flex_shrink_0()
         .h_full()
-        .w(px(210.))
+        .w(px(viz::TRACK_WIDTH))
         .px_2()
         .bg(rgb(HEADER))
         .border_l_4()
@@ -1208,17 +1213,17 @@ fn led(name: &'static str, peak: f32) -> gpui::Div {
     for i in 0..24 {
         let threshold = (i - 23) as f32 * 2.;
         let color = if threshold >= -2. {
-            M3_ERROR
+            0xFF425C
         } else if threshold >= -10. {
-            M3_WARNING
+            0xFFBC32
         } else {
-            M3_SUCCESS
+            0x25F99D
         };
         strip = strip.child(
             div()
                 .flex_1()
                 .rounded(px(1.))
-                .h(px(6.))
+                .h(px(7.))
                 .bg(rgba((color << 8) | if db >= threshold { 255 } else { 35 })),
         );
     }
@@ -1321,9 +1326,7 @@ impl Render for LyraStudio {
                     {
                         let zip = dropped[0].clone();
                         s.job("Importing stem pack zip…", cx, move || {
-                            let msg = session::import_stem_zip(zip)?;
-                            let anchor = session::load_default_anchor();
-                            Ok(Done::Imported(msg, anchor))
+                            Ok(Done::Message(session::import_stem_zip(zip)?))
                         });
                     } else {
                         s.run("import", dropped.to_vec(), cx);

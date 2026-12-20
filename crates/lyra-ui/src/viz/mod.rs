@@ -2,6 +2,54 @@ use super::*;
 use gpui::{MouseMoveEvent, canvas, fill, point, relative, size};
 use lyra_audio::analysis::{Bars, buckets, cached, sum};
 use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+
+pub(super) const TRACK_WIDTH: f32 = 210.;
+const RULER_HEIGHT: f32 = 23.;
+
+pub(super) fn arrangement_grid(bars: u32, studio: bool) -> gpui::Div {
+    let mut ruler = row().flex_1().gap_0().h_full().overflow_hidden();
+    let mut grid = row()
+        .absolute()
+        .left(px(TRACK_WIDTH))
+        .right_0()
+        .top(px(RULER_HEIGHT))
+        .bottom_0()
+        .gap_0();
+    let step = bars.div_ceil(16).next_power_of_two();
+    for n in (0..bars).step_by(step as usize) {
+        let width = gpui::relative(step.min(bars - n) as f32 / bars as f32);
+        grid = grid.child(
+            div()
+                .w(width)
+                .h_full()
+                .border_l_1()
+                .border_color(rgb(M3_OUTLINE_SOFT))
+                .bg(rgb(if n / step % 2 == 0 { M3_BG } else { 0x151922 })),
+        );
+        ruler = ruler.child(
+            m3_caption()
+                .w(width)
+                .h_full()
+                .border_l_1()
+                .border_color(rgb(M3_OUTLINE))
+                .pl_1()
+                .child((n + 1).to_string()),
+        );
+    }
+    col().relative().flex_grow(1.).gap_0().child(grid).child(
+        row()
+            .gap_0()
+            .bg(rgb(HEADER))
+            .h(px(RULER_HEIGHT))
+            .child(m3_caption().pl_3().w(px(TRACK_WIDTH)).child(if studio {
+                "ARRANGEMENT"
+            } else {
+                "TRACKS"
+            }))
+            .child(ruler),
+    )
+}
+
 #[derive(Default)]
 pub struct RegionSlice {
     start: f32,

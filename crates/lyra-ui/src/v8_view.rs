@@ -2,7 +2,7 @@ use super::*;
 
 const TASKS: [&str; 4] = ["Cover", "Lego", "Repaint", "Text2Music"];
 const ENGINES: [&str; 5] = [
-    "Local V8 (0 CU)",
+    "Local",
     "Stable Audio 3 · Colab Medium",
     "Stable Audio 3 · API Large ($0.08)",
     "ACE-Step 1.5 XL · Colab",
@@ -22,6 +22,20 @@ pub(super) struct AceSettings {
 }
 
 impl AceSettings {
+    fn display_name(&self) -> &'static str {
+        const SHORT: [&str; ENGINES.len()] = [
+            "Local",
+            "Stable · Medium",
+            "Stable · Large",
+            "ACE · Colab",
+            "Lyria 4 · API",
+        ];
+        if self.engine == 0 {
+            COMPOSERS[self.composer]
+        } else {
+            SHORT[self.engine]
+        }
+    }
     fn needs_audio(&self) -> bool {
         !matches!(self.engine, 4) && (self.engine != 3 || self.task != 3)
     }
@@ -143,12 +157,18 @@ impl LyraStudio {
         )
     }
 
-    pub(super) fn engine_name(&self) -> &'static str {
-        if self.ace.engine == 0 {
-            COMPOSERS[self.ace.composer]
-        } else {
-            ["", "Medium", "API Large", "ACE Colab"][self.ace.engine]
-        }
+    fn cycle_engine(s: &mut Self, _: &mut Window, _: &mut Context<Self>) {
+        s.invalidate_review();
+        s.ace.engine = (s.ace.engine + 1) % ENGINES.len();
+    }
+    pub(super) fn engine_pill(&self, cx: &Context<Self>) -> impl IntoElement {
+        self.btn(
+            self.ace.display_name(),
+            "lcd-engine",
+            Some(ICE),
+            cx,
+            Self::cycle_engine,
+        )
     }
     pub(super) fn recent(&self, cx: &Context<Self>) -> gpui::Div {
         let mut strip = row().gap_1().flex_shrink_0();
@@ -234,25 +254,13 @@ impl LyraStudio {
         let mut dock = col().gap_2();
         if let Some(run) = &self.v8_summary {
             dock = dock.child(self.v8_dashboard(run, cx));
-        } else {
-            dock = dock.child(
-                row()
-                    .child(m3_caption().child("6-AXIS HIT VERIFIER"))
-                    .child(m3_caption().child(
-                        "Click Decode to split stems & MIDI, or Run V9 / select a recent run to inspect scores and section activity.",
-                    )),
-            );
-            dock = dock.child(verifier_grid(&[]));
         }
         let mut controls = row().gap_1().flex_wrap().child(self.btn(
             format!("Engine  {}  ›", ENGINES[self.ace.engine]),
             "engine",
             None,
             cx,
-            |s, _, _| {
-                s.invalidate_review();
-                s.ace.engine = (s.ace.engine + 1) % ENGINES.len();
-            },
+            Self::cycle_engine,
         ));
         if local {
             controls = controls.child(self.btn(
@@ -318,13 +326,11 @@ impl LyraStudio {
                 },
             ));
         }
-        controls = controls.child(m3_caption().child(if self.ace.remote() {
-            "0 CU / $0 until confirmed"
-        } else {
-            "Local · 0 CU"
-        }));
+        if self.ace.remote() {
+            controls = controls.child(m3_caption().child("0 CU / $0 until confirmed"));
+        }
         dock = dock
-            .child(controls)
+            .child(controls.border_t_1().border_color(rgb(M3_OUTLINE)).pt_2())
             .child(
                 row()
                     .child(label("Prompt", DIM))
@@ -368,7 +374,7 @@ impl LyraStudio {
                             if self.ace.remote() {
                                 "Review Job"
                             } else {
-                                "Run V8"
+                                "Run Local"
                             },
                             "primary",
                             Some(ICE),
@@ -490,7 +496,7 @@ impl LyraStudio {
         let meter_s = V8_METERS[self.v8_meter_idx % V8_METERS.len()].to_string();
         let key_s = V8_KEYS[self.v8_key_idx % V8_KEYS.len()].to_string();
         let title_s = if self.title.trim().is_empty() || self.title == "New session" {
-            "Lyra V8 Original".to_string()
+            "Lyra Original".to_string()
         } else {
             self.title.clone()
         };
@@ -554,7 +560,7 @@ impl LyraStudio {
         let meter_s = V8_METERS[self.v8_meter_idx % V8_METERS.len()].to_string();
         let key_s = V8_KEYS[self.v8_key_idx % V8_KEYS.len()].to_string();
         let title_s = if self.title.trim().is_empty() || self.title == "New session" {
-            "Lyra V8 Colab".to_string()
+            "Lyra Colab".to_string()
         } else {
             self.title.clone()
         };
@@ -590,26 +596,78 @@ impl LyraStudio {
         );
     }
 
+    fn preview_action(&self, path: PathBuf, dir: PathBuf, cx: &Context<Self>) -> impl IntoElement {
+        let active = self.preview.is_some() && self.playing;
+        self.btn(
+            if active {
+                "Stop Preview"
+            } else {
+                "Play Preview"
+            },
+            "preview-action",
+            Some(ICE),
+            cx,
+            move |s, _, cx| {
+                if active {
+                    s.stop_preview();
+                    return;
+                }
+                let path = path.clone();
+                let dir = dir.clone();
+                s.job("Opening preview…", cx, move || {
+                    let rate = WasapiWavPlayer::output_rate()?;
+                    let tracks = WasapiWavPlayer::decode_tracks(&[path], rate)?;
+                    Ok(Done::Preview(tracks, rate, dir))
+                });
+            },
+        )
+    }
+
+    pub(super) fn preview_lane(
+        &self,
+        run: &V8RunSummary,
+        path: PathBuf,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let duration = run
+            .duration_sec
+            .or_else(|| self.preview.as_ref().map(|p| p.position_secs().1 as f64));
+        let head = header("Selected Run", ICE).child(m3_caption().child("Audio preview"));
+        let content = row()
+            .flex_1()
+            .min_w_0()
+            .rounded_lg()
+            .p_3()
+            .bg(rgb(M3_SURFACE_2))
+            .child(
+                m3_title()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(run.title.clone()),
+            )
+            .when_some(duration, |d, t| {
+                d.child(m3_chip(format_mm_ss(t as f32), M3_TEXT, M3_OUTLINE))
+            })
+            .child(score_chip(run))
+            .when(!self.busy, |d| {
+                d.child(self.preview_action(path.clone(), run.run_dir.clone(), cx))
+                    .child(self.btn(
+                        "Load into Arrangement",
+                        "load-preview",
+                        None,
+                        cx,
+                        move |s, _, cx| s.run("import", vec![path.clone()], cx),
+                    ))
+            });
+        lane(head, content)
+    }
+
     fn v8_dashboard(&self, run: &V8RunSummary, cx: &Context<Self>) -> gpui::Div {
-        let mut gate = row().flex_wrap().child(score_chip(run));
+        let mut gate = row().gap_1().flex_shrink_0().child(score_chip(run));
         if let Some(path) = run.preview_wav.clone() {
-            if !self.busy {
-                let dir = run.run_dir.clone();
-                gate = gate.child(self.btn(
-                    "Audition WASAPI",
-                    "v8-audition",
-                    Some(M3_PRIMARY),
-                    cx,
-                    move |s, _, cx| {
-                        let path = path.clone();
-                        let dir = dir.clone();
-                        s.job("Opening V8 preview…", cx, move || {
-                            let rate = WasapiWavPlayer::output_rate()?;
-                            let tracks = WasapiWavPlayer::decode_tracks(&[path], rate)?;
-                            Ok(Done::Preview(tracks, rate, dir))
-                        });
-                    },
-                ));
+            if !self.busy && !self.stems.is_empty() {
+                gate = gate.child(self.preview_action(path, run.run_dir.clone(), cx));
             }
         } else {
             gate = gate.child(label("Preview WAV unavailable", M3_WARNING));
@@ -661,7 +719,7 @@ impl LyraStudio {
             gate = gate.child(
                 self.btn("Approve Hook", "v8-approve", None, cx, move |s, _, cx| {
                     let dir = dir.clone();
-                    s.job("Approving V8 hook atomically…", cx, move || {
+                    s.job("Approving hook atomically…", cx, move || {
                         v8_bridge::approve_v8_hook_atomic(&dir)?;
                         let _ = v8_bridge::record_v8_approval(&root(), &dir);
                         Ok(Done::V8Approved(v8_bridge::load_v8_run_summary(&dir)?))
@@ -681,7 +739,12 @@ impl LyraStudio {
             |s, _, _| s.details = !s.details,
         ));
 
-        let axes = verifier_grid(&run.axis_scores);
+        let symbolic = has_verifier_axes(&run.axis_scores);
+        let axes = if symbolic {
+            verifier_grid(&run.axis_scores)
+        } else {
+            audio_cards(run)
+        };
         let mut density = row().gap(px(3.)).items_end().h(px(32.)).w(px(110.));
         for (i, s) in run.sections.iter().enumerate() {
             density = density.child(
@@ -697,24 +760,25 @@ impl LyraStudio {
             .child(
                 row()
                     .child(label(
-                        if run.axis_scores.is_empty() {
-                            "Audio checks"
-                        } else {
+                        if symbolic {
                             "6-Axis Hit Verifier"
+                        } else {
+                            "Audio DNA"
                         },
                         ICE,
                     ))
-                    .child(m3_body().flex_1().truncate().child(run.title.clone()))
+                    .child(
+                        m3_body()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(run.title.clone()),
+                    )
                     .child(gate),
             )
-            .child(
-                axes.when(run.axis_scores.is_empty(), |d| {
-                    d.child(m3_caption().child("No scores recorded"))
-                })
-                .when(!run.sections.is_empty(), |d| {
-                    d.child(m3_caption().child("Density")).child(density)
-                }),
-            );
+            .child(axes.when(!run.sections.is_empty(), |d| {
+                d.child(m3_caption().child("Density")).child(density)
+            }));
         if self.details {
             let mut details = col().gap_1().child(m3_caption().child(run.run_id.clone()));
             for f in &run.hard_failures {
@@ -749,7 +813,7 @@ impl LyraStudio {
         }
         result
     }
-    pub(super) fn score_lanes(&self, run: Option<&V8RunSummary>, bars: u32) -> gpui::Div {
+    pub(super) fn score_lanes(&self, run: &V8RunSummary, bars: u32) -> gpui::Div {
         let mut lanes = col().gap_0();
         let time = self.preview.as_ref().map(|p| p.position_secs().0 as f64);
         let cursor = time.and_then(|t| self.score.bar_position(t));
@@ -761,8 +825,7 @@ impl LyraStudio {
                 .min_w_0()
                 .h(px(66.))
                 .overflow_hidden();
-            let sections = run.map_or(&[][..], |r| r.sections.as_slice());
-            for (index, s) in sections.iter().enumerate() {
+            for (index, s) in run.sections.iter().enumerate() {
                 if s.end_bar <= s.start_bar {
                     continue;
                 }
@@ -795,11 +858,7 @@ impl LyraStudio {
                 );
             }
             lanes = lanes.child(lane(
-                header(name, color).child(m3_caption().child(if sections.is_empty() {
-                    "Awaiting score"
-                } else {
-                    "Score  ·  note velocity"
-                })),
+                header(name, color).child(m3_caption().child("Score  ·  note velocity")),
                 clips,
             ));
         }
@@ -807,19 +866,56 @@ impl LyraStudio {
     }
 }
 
+fn audio_cards(run: &V8RunSummary) -> gpui::Div {
+    let passed = run.passed && run.audio_passed != Some(false);
+    let mut cards = row().gap_1();
+    for (title, value, color) in [
+        (
+            "Cleanroom",
+            if passed { "PASS" } else { "CHECK" }.to_owned(),
+            if passed { M3_SUCCESS } else { M3_WARNING },
+        ),
+        ("Sub Mono", metric(run.low_mono_corr, 3), ICE),
+        ("Peak dBFS", metric(run.peak_dbfs, 1), ICE),
+        ("Crest dB", metric(run.crest_db, 1), ICE),
+        ("Stereo Width", metric(run.side_mid, 3), LILAC),
+        ("RMS dBFS", metric(run.rms_dbfs, 1), LILAC),
+    ] {
+        cards = cards.child(
+            row()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .rounded_md()
+                .bg(rgb(LCD))
+                .border_1()
+                .border_color(rgb(M3_OUTLINE))
+                .px_2()
+                .py_1()
+                .child(m3_caption().flex_1().min_w_0().truncate().child(title))
+                .child(label(value, color).font_family("Consolas")),
+        );
+    }
+    cards
+}
+fn metric(value: Option<f64>, digits: usize) -> String {
+    value.map_or_else(|| "—".into(), |v| format!("{v:.digits$}"))
+}
+const AXES: [(&str, &str); 6] = [
+    ("guardrails", "Guardrails"),
+    ("macro_dynamics", "Dynamics"),
+    ("arrangement_contrast", "Contrast"),
+    ("ensemble_pocket", "Pocket"),
+    ("articulation_physics", "Articulation"),
+    ("audio_translation", "Translation"),
+];
+fn has_verifier_axes(scores: &[(String, f64)]) -> bool {
+    AXES.iter()
+        .all(|(key, _)| scores.iter().any(|(name, _)| name == key))
+}
 fn verifier_grid(scores: &[(String, f64)]) -> gpui::Div {
     let mut grid = row().gap_2();
-    for (i, (key, title)) in [
-        ("guardrails", "Guardrails"),
-        ("macro_dynamics", "Dynamics"),
-        ("arrangement_contrast", "Contrast"),
-        ("ensemble_pocket", "Pocket"),
-        ("articulation_physics", "Articulation"),
-        ("audio_translation", "Translation"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, (key, title)) in AXES.into_iter().enumerate() {
         let score = scores.iter().find(|(name, _)| name == key).map(|(_, v)| *v);
         let color = STEPS[i % 4];
         let mut tiles = row().gap(px(2.));
@@ -830,6 +926,7 @@ fn verifier_grid(scores: &[(String, f64)]) -> gpui::Div {
                     .flex_1()
                     .h(px(9.))
                     .rounded(px(2.))
+                    .when(n < lit, |d| d.shadow(vec![glow(color, 0x48, 4.)]))
                     .bg(rgba((color << 8) | if n < lit { 255 } else { 42 })),
             );
         }
@@ -923,6 +1020,32 @@ fn score_chip(run: &V8RunSummary) -> gpui::Div {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sparse_axes_use_audio_cards() {
+        let mut scores = AXES.map(|(key, _)| (key.to_owned(), 90.));
+        assert!(has_verifier_axes(&scores));
+        assert!(!has_verifier_axes(&[]));
+        assert!(!has_verifier_axes(&scores[..2]));
+        scores[5].0 = "other".to_owned();
+        assert!(!has_verifier_axes(&scores));
+        assert_eq!(metric(None, 1), "—");
+        assert_eq!(metric(Some(0.0), 1), "0.0");
+    }
+    #[test]
+    fn lyria_has_a_transport_label_and_needs_confirmation() {
+        let settings = AceSettings {
+            engine: 4,
+            ..Default::default()
+        };
+        assert_eq!(settings.display_name(), "Lyria 4 · API");
+        assert!(settings.remote());
+        assert!(
+            settings
+                .summary(None, "4/4", "C", "strings")
+                .unwrap()
+                .contains("$0.10")
+        );
+    }
     #[test]
     fn score_uses_actual_bar_anchors_and_peak_note_velocities() {
         let score = Score::build(&json!({
