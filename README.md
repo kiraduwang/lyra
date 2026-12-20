@@ -70,8 +70,8 @@ cargo run -p lyra-ui
 
 ## Using Stable Audio 3.0 Medium on Google Colab
 1. Open [`colab/lyra_v9_stable_audio_3_colab.ipynb`](colab/lyra_v9_stable_audio_3_colab.ipynb) in Google Colab on an **L4 or A100** runtime.
-2. Add your own Colab Secrets: `HF_TOKEN` (Hugging Face access to `stabilityai/stable-audio-3-medium`), `NGROK_AUTHTOKEN`, and a random `LYRA_STABLE_AUDIO_TOKEN`.
-3. Run the notebook cells, copy the printed `https://...` URL into `LYRA_STABLE_AUDIO_URL` in your local `.env`, and click **`Check Stable Audio`** (`0 CU`) in `lyra.exe`.
+2. Add only **`HF_TOKEN`** (free Read token with access to `stabilityai/stable-audio-3-medium`) in Colab Secrets — **no ngrok account needed** (uses a zero-account Cloudflare Quick Tunnel and auto-generates a random `LYRA_STABLE_AUDIO_TOKEN`).
+3. Run all cells, paste the two printed `LYRA_STABLE_AUDIO_URL` / `LYRA_STABLE_AUDIO_TOKEN` lines into your local `.env`, and click **`Check Stable Audio`** (`0 CU`) in `lyra.exe`.
 4. Stop the Colab runtime when finished so you don't accrue idle GPU charges.
 
 ---
