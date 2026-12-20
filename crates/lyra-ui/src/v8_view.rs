@@ -1,11 +1,12 @@
 use super::*;
 
 const TASKS: [&str; 4] = ["Cover", "Lego", "Repaint", "Text2Music"];
-const ENGINES: [&str; 4] = [
+const ENGINES: [&str; 5] = [
     "Local V8 (0 CU)",
     "Stable Audio 3 · Colab Medium",
     "Stable Audio 3 · API Large ($0.08)",
     "ACE-Step 1.5 XL · Colab",
+    "Lyria 4 · API ($0.10)",
 ];
 const COMPOSERS: [&str; 3] = ["Offline V8 (0 CU)", "Astra Audio Soul", "Gemini Audio Soul"];
 const PROVIDERS: [&str; 3] = ["offline_v8", "astra", "gemini"];
@@ -22,7 +23,7 @@ pub(super) struct AceSettings {
 
 impl AceSettings {
     fn needs_audio(&self) -> bool {
-        self.engine != 3 || self.task != 3
+        !matches!(self.engine, 4) && (self.engine != 3 || self.task != 3)
     }
     fn remote(&self) -> bool {
         self.engine != 0 || self.composer != 0
@@ -55,6 +56,18 @@ impl AceSettings {
             return Ok(format!(
                 "{} · {duration} · Noise {} · Guide {audio}\nPrompt: {prompt}",
                 ENGINES[self.engine], STRENGTHS[self.strength]
+            ));
+        }
+        if self.engine == 4 {
+            if prompt.trim().is_empty() {
+                return Err("Enter a filter-safe prompt (or click Lyria 4 Blueprint).");
+            }
+            let ref_note = reference
+                .map(|r| format!(" · Instrumental bed from {r}"))
+                .unwrap_or_else(|| " · Text-only (48 kHz WAV)".to_string());
+            return Ok(format!(
+                "{} · {meter} · {key}{ref_note} · $0.10/call\nPrompt: {prompt}",
+                ENGINES[self.engine]
             ));
         }
         let source = if self.needs_audio() {
@@ -318,6 +331,40 @@ impl LyraStudio {
                     .child(input)
                     .when(!self.busy, |d| {
                         d.child(self.btn(
+                            "Lyria 4 Blueprint",
+                            "lyria-blueprint",
+                            None,
+                            cx,
+                            |s, _, cx| {
+                                let repo = root();
+                                let ref_p = s.original.clone();
+                                let dec_dir = s.decoded.as_ref().map(|d| d.out_dir.clone());
+                                let bpm = s.decoded.as_ref().map(|d| d.bpm);
+                                let meter = V8_METERS[s.v8_meter_idx % V8_METERS.len()].to_string();
+                                let key = V8_KEYS[s.v8_key_idx % V8_KEYS.len()].to_string();
+                                let prompt = s.text.clone();
+                                let out_dir = repo
+                                    .join("exports/v8_runs")
+                                    .join(output().file_name().unwrap());
+                                s.job("Building 0-CU Lyria 4 blueprint…", cx, move || {
+                                    let (path, _) = v8_bridge::generate_lyria_blueprint_offline(
+                                        &repo,
+                                        ref_p.as_deref(),
+                                        dec_dir.as_deref(),
+                                        &out_dir,
+                                        &prompt,
+                                        &meter,
+                                        &key,
+                                        bpm,
+                                    )?;
+                                    Ok(Done::Message(format!(
+                                        "Lyria 4 blueprint saved (0 CU): {}",
+                                        path.display()
+                                    )))
+                                });
+                            },
+                        ))
+                        .child(self.btn(
                             if self.ace.remote() {
                                 "Review Job"
                             } else {
@@ -398,6 +445,34 @@ impl LyraStudio {
                 };
                 self.job("Sending approved Stable Audio job…", cx, move || {
                     Ok(Done::V8Complete(v8_bridge::run_stable_audio_approved(
+                        &root(),
+                        &req,
+                    )?))
+                });
+            }
+            4 => {
+                let prev_id = self.v8_summary.as_ref().and_then(|r| {
+                    fs::read_to_string(r.run_dir.join("run_manifest_v8.json"))
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .and_then(|v| v["lyria_interaction_id"].as_str().map(String::from))
+                        .filter(|s| !s.is_empty())
+                });
+                let req = v8_bridge::V8LyriaRequest {
+                    prompt: self.text.clone(),
+                    out_dir: root()
+                        .join("exports/v8_runs")
+                        .join(output().file_name().unwrap()),
+                    title: self.title.clone(),
+                    reference: self.original.clone(),
+                    decoded_dir: self.decoded.as_ref().map(|d| d.out_dir.clone()),
+                    previous_interaction_id: prev_id,
+                    target_meter: V8_METERS[self.v8_meter_idx % V8_METERS.len()].to_string(),
+                    target_key: V8_KEYS[self.v8_key_idx % V8_KEYS.len()].to_string(),
+                    target_bpm: self.decoded.as_ref().map(|d| d.bpm),
+                };
+                self.job("Sending approved Lyria 4 job ($0.10)…", cx, move || {
+                    Ok(Done::V8Complete(v8_bridge::run_lyria_4_approved(
                         &root(),
                         &req,
                     )?))

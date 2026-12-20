@@ -625,6 +625,119 @@ pub fn open_in_reaper(repo_root: &Path, rpp_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V8LyriaRequest {
+    pub prompt: String,
+    pub out_dir: PathBuf,
+    pub title: String,
+    pub reference: Option<PathBuf>,
+    pub decoded_dir: Option<PathBuf>,
+    pub previous_interaction_id: Option<String>,
+    pub target_meter: String,
+    pub target_key: String,
+    pub target_bpm: Option<f64>,
+}
+
+/// Generate a 0-CU filter-safe timestamped Lyria 4 / Flow Music producer blueprint (`lyria4_blueprint.txt`).
+pub fn generate_lyria_blueprint_offline(
+    repo_root: &Path,
+    reference: Option<&Path>,
+    decoded_dir: Option<&Path>,
+    out_dir: &Path,
+    prompt: &str,
+    meter: &str,
+    key: &str,
+    bpm: Option<f64>,
+) -> Result<(PathBuf, String)> {
+    let py = resolve_lyra_python_for(repo_root)?;
+    let script = repo_root
+        .join("workers")
+        .join("stem-separator")
+        .join("lyra_v8_pipeline.py");
+    let mut cmd = Command::new(&py);
+    apply_lyra_env(&mut cmd, repo_root);
+    cmd.arg(&script)
+        .arg("--lyria-blueprint")
+        .arg("--out-dir")
+        .arg(out_dir)
+        .arg("--prompt")
+        .arg(prompt)
+        .arg("--meter")
+        .arg(meter)
+        .arg("--key")
+        .arg(key);
+    if let Some(d) = decoded_dir {
+        cmd.arg("--decoded-dir").arg(d);
+    } else if let Some(r) = reference {
+        cmd.arg("--reference").arg(r);
+    }
+    if let Some(b) = bpm {
+        cmd.arg("--bpm").arg(format!("{b:.2}"));
+    }
+    let output = cmd
+        .current_dir(repo_root)
+        .output()
+        .with_context(|| format!("Failed to launch {}", py.display()))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("Lyria 4 blueprint failed: {}", err.trim());
+    }
+    let val: Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .context("Invalid JSON returned from --lyria-blueprint")?;
+    let path = PathBuf::from(
+        val["blueprint_path"]
+            .as_str()
+            .context("Missing blueprint_path")?,
+    );
+    let text = val["blueprint"].as_str().unwrap_or("").to_string();
+    Ok((path, text))
+}
+
+/// Dispatch an explicitly approved Lyria 4 API (`v1beta/interactions`, $0.10/call) generation or edit.
+pub fn run_lyria_4_approved(repo_root: &Path, req: &V8LyriaRequest) -> Result<V8RunSummary> {
+    let py = resolve_lyra_python_for(repo_root)?;
+    let script = repo_root
+        .join("workers")
+        .join("stem-separator")
+        .join("lyra_v8_pipeline.py");
+    let mut cmd = Command::new(&py);
+    apply_lyra_env(&mut cmd, repo_root);
+    cmd.arg(&script)
+        .arg("--lyria-4")
+        .arg("--out-dir")
+        .arg(&req.out_dir)
+        .arg("--title")
+        .arg(&req.title)
+        .arg("--prompt")
+        .arg(&req.prompt)
+        .arg("--meter")
+        .arg(&req.target_meter)
+        .arg("--key")
+        .arg(&req.target_key);
+    if let Some(d) = &req.decoded_dir {
+        cmd.arg("--decoded-dir").arg(d);
+    } else if let Some(r) = &req.reference {
+        cmd.arg("--reference").arg(r);
+    }
+    if let Some(prev) = &req.previous_interaction_id
+        && !prev.trim().is_empty()
+    {
+        cmd.arg("--previous-interaction-id").arg(prev.trim());
+    }
+    if let Some(b) = req.target_bpm {
+        cmd.arg("--bpm").arg(format!("{b:.2}"));
+    }
+    let output = cmd
+        .current_dir(repo_root)
+        .output()
+        .with_context(|| format!("Failed to launch {}", py.display()))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("Lyria 4 API dispatch failed: {}", err.trim());
+    }
+    load_v8_run_summary(&req.out_dir)
+}
+
 /// List local V8 runs sorted newest-first.
 pub fn list_v8_runs(v8_runs_root: &Path) -> Vec<V8RunSummary> {
     let Ok(entries) = fs::read_dir(v8_runs_root) else {

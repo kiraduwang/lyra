@@ -671,3 +671,80 @@ def test_bar_phase_transfer_and_score_metadata():
         assert track["notes"][0]["start_sec"] == 2.012
     job = pipe.studio.export_to_score_engine_job(score)
     assert job["score"]["midi_tracks"][0]["notes"][0]["slap_rattle"] == .15
+
+
+def test_lyria_4_blueprint_and_instrumental_only_bed(tmp_path):
+    import lyria_4_client as l4
+
+    sr = 48000
+    t = np.arange(sr * 4, dtype=np.float32) / sr
+    vox = np.stack([0.8 * np.sin(2 * np.pi * 880 * t), 0.8 * np.sin(2 * np.pi * 880 * t)], axis=-1)
+    bass = np.stack([0.2 * np.sin(2 * np.pi * 55 * t), 0.2 * np.sin(2 * np.pi * 55 * t)], axis=-1)
+    stems = tmp_path / "stems"
+    stems.mkdir()
+    sf.write(stems / "Vocals.wav", vox, sr, subtype="PCM_24")
+    sf.write(stems / "Bass.wav", bass, sr, subtype="PCM_24")
+
+    bed = l4.build_instrumental_only_bed(tmp_path, tmp_path / "bed.wav")
+    out, out_sr = sf.read(bed, dtype="float32", always_2d=True)
+    assert out_sr == sr
+    # Must match Bass only (Vocals.wav strictly excluded!)
+    assert float(np.max(np.abs(out - bass))) < 1e-3
+
+    bp = l4.build_lyria_blueprint(
+        {"bpm": 144.0, "key": "B Minor", "meter": "4/4", "bar_chords": ["Bm", "A#m", "G#m", "G"],
+         "sound_signature": {"master": {"crest_db": 10.0, "side_mid": 0.40, "prompt_tags": ["deep bass"]}}},
+        user_prompt="dark underground club banger",
+    )
+    assert "144.0 BPM" in bp and "B Minor" in bp and "Bm -> A#m -> G#m -> G" in bp
+    assert "Instrumental only" in bp
+
+
+def test_lyria_4_permission_gate_and_mocked_pipeline(tmp_path, monkeypatch):
+    import base64, io
+    from unittest.mock import MagicMock, patch
+    import pytest
+    import lyria_4_client as l4
+    import lyra_v8_pipeline as pipe
+
+    sr = 48000
+    t = np.arange(sr * 4, dtype=np.float32) / sr
+    gen = np.stack([0.25 * np.sin(2 * np.pi * 110 * t), 0.25 * np.sin(2 * np.pi * 111 * t)], axis=-1)
+    buf = io.BytesIO()
+    sf.write(buf, gen, sr, format="WAV", subtype="PCM_24")
+    wav_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    body = l4.build_lyria_request_body("Hard dark club instrumental", previous_interaction_id="int_parent_1")
+    assert body["model"] == "lyria-4"
+    assert body["response_format"] == {"type": "audio", "mime_type": "audio/wav"}
+    assert body["previous_interaction_id"] == "int_parent_1"
+    assert "system_instruction" not in body and "thinking_config" not in body
+
+    # Fail-closed without permission
+    with pytest.raises(PermissionError):
+        l4.run_lyria_4_interaction(tmp_path / "blocked.wav", body, api_key="test-key")
+
+    # Reject forbidden fields even with permission
+    with l4.remote_lyria_permission(allow_remote=True):
+        with pytest.raises(ValueError):
+            l4.run_lyria_4_interaction(tmp_path / "bad.wav", {**body, "system_instruction": "nope"}, api_key="test-key")
+
+    # Mocked HTTP 200 through full pipeline
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-mock")
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {"id": "int_child_2", "output_audio": {"data": wav_b64, "mime_type": "audio/wav"}}
+    with patch("lyria_4_client.requests.post", return_value=fake_resp) as mock_post:
+        res = pipe.run_lyria_4_pipeline(
+            tmp_path / "lyria_run",
+            prompt="Hard dark club instrumental",
+            title="Club Test L4",
+            previous_interaction_id="int_parent_1",
+            allow_remote=True,
+        )
+    mock_post.assert_called_once()
+    assert mock_post.call_args.kwargs["allow_redirects"] is False
+    assert mock_post.call_args.kwargs["timeout"] == 300
+    assert res["lyria_interaction_id"] == "int_child_2"
+    assert res["verification"]["passed"] is True
+    assert (tmp_path / "lyria_run/preview_v8.wav").is_file()
