@@ -73,6 +73,7 @@ def export_to_score_engine_job(recomp: dict[str, Any]) -> dict[str, Any]:
                 "start_beat": _sec_to_beat(n["start_sec"]),
                 "duration_beats": max(0.05, _sec_to_beat(n["duration_sec"])),
                 "velocity": int(n["velocity"]),
+                **({"slap_rattle": n["slap_rattle"]} if "slap_rattle" in n else {}),
             }
             for n in raw_notes
         ]

@@ -37,7 +37,15 @@ def separate(src,folder):
     if hashlib.sha256(weights.read_bytes()).hexdigest()!="34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd":
         raise ValueError("Unverified separator weights")
     torch.set_num_threads(6)
-    sep=Separator(model_file_dir=str(models),output_dir=str(folder),output_format="WAV",log_level=40)
+    class LocalSeparator(Separator):
+        def download_file_if_not_exists(self, url, output_path, verify_checksum=False):
+            # Missing metadata or weights must never trigger network access or cache deletion.
+            if not Path(output_path).is_file():
+                raise FileNotFoundError(output_path)
+            if verify_checksum and not self.verify_model_file_checksum(output_path):
+                raise ValueError("Unverified cached separator file")
+
+    sep=LocalSeparator(model_file_dir=str(models),output_dir=str(folder),output_format="WAV",log_level=40)
     sep.load_model(model_filename="htdemucs_6s.yaml")
     paths=sep.separate(str(src))
     result=[]

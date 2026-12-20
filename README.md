@@ -1,49 +1,96 @@
-# Lyra V8 — Native Rust GPUI Studio & Unified Hybrid Audio Pipeline
+# Lyra V9 — Native Rust GPUI Studio & Unified Hybrid Audio Pipeline
 
-> **Branch `lyrav8`** evolves Lyra into a **native Rust GPUI 0.3 Pro-DAW Studio** wired directly to the unified offline **Lyra V8 Dissector, Physical-Modeling Acoustic Preview Synth, Astra Recomposer, 6-Axis Fail-Closed Hit Verifier**, live **Google Colab ACE-Step 1.5 XL** (with 2-step approval), and integrated **REAPER VST3 stem rendering**. (`main` preserves Lyra V7 untouched.)
+> **Lyra V9** is a **native Rust GPUI 0.3 Pro-DAW Studio** wired directly to a unified, OPSEC-hardened hybrid audio pipeline: **6-Stem Decode & Audio-to-MIDI**, **Live In-App Reconstruction Lab**, **Stem-Aware Song Dissection**, **Lyra's Soul V9 (strict audio-token-only AI composer gate)**, **Stable Audio 3.0 Medium (Colab) & Large (API)**, **ACE-Step 1.5 XL (Colab)**, **6-Axis Fail-Closed Hit Verifier**, and **REAPER VST3 Stem Rendering**.
 
-## Core Capabilities
-- **Native Rust Pro-DAW Studio (`crates/lyra-ui/`, `crates/lyra-backend/src/v8_bridge.rs`):** 2-tab Studio / Mix & Export layout, universal 12-format audio import (`wav, mp3, flac, ogg, opus, m4a, aac, wma, aiff, aif, webm, mp4`), zero presets, live 6-axis verifier meters, direct **WASAPI** auditioning, and atomic human hook approval.
-- **Live Google Colab ACE-Step 1.5 XL Integration:** Built-in `Check Colab` health check (`0 CU`) and explicit 2-step `Review ACE` → `Confirm & Send to Colab` dispatch using your own `LYRA_ACE_URL` and `LYRA_ACE_TOKEN` from `.env`.
-- **Integrated REAPER Stem Rendering:** After approving a hook (`Approve Hook`), render real VST3 stems + editable `Lyra.rpp` with `Render REAPER Stems` and open directly with `Open in REAPER`.
-- **6-Layer Deep Song Dissector & Acoustic Preview Synth (`0 CU` Local CPU):** Bar-level SSM segmentation, 5-band Role Activity Matrix, micro-groove physics, instant 48 kHz Karplus-Strong/tololoche/formant preview WAVs, and fail-closed verification (`<= -1.0 dBTP`, `<140 Hz` correlation `>= 0.90`, cleanroom SHA-256 check).
+*(The legacy Lyra V7 milestone is preserved on git tag `lyra-v7-archive`.)*
+
+---
+
+## Architecture & 10-Step Audio Pipeline
+
+| Stage | Module | What It Does |
+| :--- | :--- | :--- |
+| **1. Universal Audio Ingest** | `reference_dna.py`, `decode_engine_v8.py` | Decodes 12 audio formats (`wav, mp3, flac, ogg, opus, m4a, aac, wma, aiff, aif, webm, mp4`) to 48 kHz stereo float32 with non-destructive leading-silence & loudness metadata. |
+| **2. 6-Stem Separation (`Decode`)** | `split_worker.py`, `stem_cleaner.py` | Splits into cleaned `Vocals`, `Guitar`, `Bass`, `Drums`, `Piano`, `Other` WAVs via SHA-256-verified `htdemucs_6s` (6-thread CPU cap) with clean `Mix only` fallback when weights are absent. |
+| **3. Per-Stem Audio → MIDI & DNA** | `decode_engine_v8.py` | Transcribes isolated stems (`pyin` Bass/Vocals, 3-band GM Drums, CQT / opt-in `basic-pitch` Guitar/Piano/Other), writes portable SMF Type-1 `Reconstruction.mid`, guitar string/fret estimates, and **Sound Signature DNA** (`decoded_notes.json`). |
+| **4. Live In-App Reconstruction Lab** | `crates/lyra-ui/`, `crates/lyra-audio/` | Loads all 6 stems straight into the native Rust arrangement lanes with M/S/dB faders, waveforms, bar-by-bar chord ruler, Sound Signature tags, 1-click Live Pass soloing (`Low + Attacks`, `Accompaniment`, `Vocals`, `All Stems`), and real-time WASAPI **`0.5× Half-Speed`**. |
+| **5. Stem-Aware Deep Dissector** | `song_dissector_v8.py` | 6-layer dissection (SSM sections, 5-band Role Activity Matrix, micro-groove template, harmonic tension arc, `<140 Hz` spatial map, hook recurrence) upgraded to use real isolated stems + decoded MIDI. |
+| **6. Lyra's Soul V9 + Audio-Native AI** | `soul_composer_v8.py`, `lyras_soul.py`, `astra_director.py` | Re-wires Lyra's Peak-Producer Soul into V9 with a **strict audio-token-only gate (`AudioTokensRequiredError`)** — rejects text-only LLMs and empty audio clips. Supports `Offline V8 (0 CU)`, `Astra Audio Soul`, and `Gemini Audio Soul` with bounded 2-round self-repair. |
+| **7. Groove-Transfer & Acoustic Physics** | `articulation_physics_v8.py` | Locks note timing to decoded micro-groove (single `timing_owner` invariant), adds strum-spread, rasgueo, bass grace notes, CC11 breath arcs, and subtle acoustic `slap_rattle` downbeat accents. |
+| **8. Instant Local Preview** | `acoustic_preview_synth_v8.py` | 48 kHz stereo offline preview WAVs (`0 CU`) auditioned directly via native Rust **WASAPI**. |
+| **9. Pluggable Generative Instrument Renderer** | `stable_audio_3_client.py`, `colab_ace_client.py`, `colab/lyra_v9_stable_audio_3_colab.ipynb` | **Stable Audio 3.0 Medium (Colab)**, **Stable Audio 3.0 Large (API)**, and **ACE-Step 1.5 XL (Colab)** — all gated behind explicit **2-step human approval (`Review Job` → `Confirm & Send`)** with `0 CU / $0` spent until confirmed. |
+| **10. Fail-Closed Verifier, REAPER & Taste Ledger** | `hit_verifier_v8.py`, `score_engine.py`, `taste_ledger.py` | 6-axis verifier (`<= -1.0 dBTP`, `<140 Hz` mono `>= 0.90`, cleanroom SHA-256), atomic `Approve Hook` → `Render REAPER Stems` (`Lyra.rpp`) + `Open in REAPER`, and closed-loop local `exports/taste_ledger.jsonl`. |
+
+---
 
 ## Quickstart (Clone & Wire Your Own Credentials)
 
+### Prerequisites
+- **Windows 10/11** with **Rust** (`https://rustup.rs/`) and **Python 3.11+** (`https://www.python.org/`)
+- **FFmpeg** on `PATH` (for MP3/FLAC/M4A/OGG/OPUS decoding)
+- **REAPER** *(optional — only needed for `Render REAPER Stems` / `Open in REAPER`)*
+
+### 1. Clone & Bootstrap (Zero-Secret Setup)
 ```powershell
-git clone -b lyrav8 https://github.com/kiraduwang/lyra.git
+git clone https://github.com/kiraduwang/lyra.git
 cd lyra
 .\scripts\setup-lyra.ps1
 ```
+`setup-lyra.ps1` creates your private `.env` from `.env.example`, locks its Windows ACL to your user account only (`icacls`), installs git pre-push secret-scanning hooks (`gitleaks`), and checks local prerequisites without downloading anything silently.
 
-1. **Create the local Python DSP virtualenv:**
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install numpy scipy soundfile librosa pytest
-   ```
-   *(Lyra automatically detects `.\.venv\Scripts\python.exe`, or you can set `LYRA_PYTHON` in `.env`.)*
+### 2. Create Local Python DSP Environment
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install numpy scipy soundfile librosa pytest requests
+```
+*(Lyra automatically detects `.\.venv\Scripts\python.exe`, or you can point `LYRA_PYTHON` in `.env` to an existing virtualenv.)*
 
-2. **Wire your own credentials in `.env` (never committed):**
-   - `LYRA_ACE_URL` — HTTPS tunnel URL from your own Google Colab ACE-Step 1.5 XL notebook (`colab/`).
-   - `LYRA_ACE_TOKEN` — Bearer token generated in your Colab session.
-   - `LYRA_REAPER_EXE` — Optional path to `reaper.exe` if installed outside `Program Files`.
+### 3. Configure Your Own Credentials in `.env` *(Never Committed)*
+Open `.env` and fill in only the optional engines you want to use (leave unused `<your-...>` placeholders intact):
 
-3. **Build & launch the native desktop app:**
-   ```powershell
-   cargo run -p lyra-ui
-   ```
+| Key | Purpose |
+| :--- | :--- |
+| `LYRA_PYTHON` | Path to your Python venv `python.exe` (auto-detected if `.venv` exists) |
+| `LYRA_MODELS` | Optional directory containing verified `htdemucs_6s.yaml` + weights for 6-stem `Decode` |
+| `LYRA_STABLE_AUDIO_URL` | HTTPS tunnel URL from running [`colab/lyra_v9_stable_audio_3_colab.ipynb`](colab/lyra_v9_stable_audio_3_colab.ipynb) on your own Colab L4/A100 |
+| `LYRA_STABLE_AUDIO_TOKEN` | Bearer token you set in Colab Secrets for Stable Audio 3 Medium |
+| `STABILITY_API_KEY` | Optional Stability AI API key (`platform.stability.ai`) for **Stable Audio 3.0 Large** |
+| `GEMINI_API_KEY` | Optional Gemini API key for **Gemini Audio Soul** (audio-native models only) |
+| `LYRA_ACE_URL` / `LYRA_ACE_TOKEN` | Optional Google Colab ACE-Step 1.5 XL HTTPS endpoint + Bearer token |
+| `LYRA_REAPER_EXE` | Optional path to `reaper.exe` if installed outside `Program Files` |
 
-## OPSEC & Hardening Built In
-- **Zero secrets in git:** `.env` is gitignored, `setup-lyra.ps1` locks `.env` Windows ACLs to the current user only, and `setup-hooks.ps1` enables `gitleaks` pre-push scanning.
-- **Strict `.env` allowlist:** `v8_bridge::parse_local_dotenv` only forwards known `LYRA_*` keys to child processes (blocking `PATH`/`LD_PRELOAD` injection) and ignores `<your-...>` template placeholders.
-- **HTTPS-only remote GPU & 2-step CU gate:** Remote Colab URLs refuse insecure `http://` and no GPU compute unit is spent until you explicitly click `Confirm & Send to Colab`.
-- **Hook approval gate:** REAPER VST3 stem rendering is blocked until `hook_approved_by_human` is atomically set to `true` in `session_graph.json`.
+*(For **Astra Audio Soul**, set your OpenAI credentials via your OS environment or Windows Credential Manager — never commit keys to git.)*
 
-## Offline Verification (`0 CU`)
+### 4. Build & Launch the Native Rust Studio
+```powershell
+cargo run -p lyra-ui
+```
+
+---
+
+## Using Stable Audio 3.0 Medium on Google Colab
+1. Open [`colab/lyra_v9_stable_audio_3_colab.ipynb`](colab/lyra_v9_stable_audio_3_colab.ipynb) in Google Colab on an **L4 or A100** runtime.
+2. Add your own Colab Secrets: `HF_TOKEN` (Hugging Face access to `stabilityai/stable-audio-3-medium`), `NGROK_AUTHTOKEN`, and a random `LYRA_STABLE_AUDIO_TOKEN`.
+3. Run the notebook cells, copy the printed `https://...` URL into `LYRA_STABLE_AUDIO_URL` in your local `.env`, and click **`Check Stable Audio`** (`0 CU`) in `lyra.exe`.
+4. Stop the Colab runtime when finished so you don't accrue idle GPU charges.
+
+---
+
+## OPSEC & Security Hardening
+- **Zero secrets in git:** `.env` is gitignored, ACL-locked to the current user by `setup-lyra.ps1`, and guarded by `gitleaks` pre-push hooks (`scripts/pre-push-audit.ps1`).
+- **Strict `.env` allowlist:** `v8_bridge::parse_local_dotenv` forwards only allowlisted keys to child processes (blocking `PATH`/`LD_PRELOAD` injection) and ignores `<your-...>` placeholders.
+- **HTTPS-only & no cross-host redirects:** Remote Colab/API clients reject insecure remote `http://` URLs and disable automatic redirects (`allow_redirects=False`).
+- **Strict audio-token-only AI gate:** `soul_composer_v8.py` raises `AudioTokensRequiredError` if any text-only model or empty audio clip is passed to an AI composer.
+- **2-step spend gate & atomic hook approval:** Zero remote compute or API credits are spent until you click `Review Job` → `Confirm & Send`, and REAPER stem rendering stays locked until `Approve Hook`.
+
+---
+
+## Offline Verification (`0 CU`, `$0` Spend)
 ```powershell
 cargo test --workspace --locked --offline
+cargo build -p lyra-ui --locked --offline
 & $env:LYRA_PYTHON -m pytest workers/stem-separator/ -q
 .\scripts\pre-push-audit.ps1
 ```
 
-See [docs/lyra_v8.md](docs/lyra_v8.md) for the complete architecture map.
+See [docs/lyra_v8.md](docs/lyra_v8.md) for deeper module architecture notes.

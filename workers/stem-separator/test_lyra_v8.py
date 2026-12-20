@@ -285,6 +285,18 @@ class TestLyraV8Offline(unittest.TestCase):
             for rel in manifest["artifacts"].values():
                 self.assertTrue((out_d / rel).is_file(), msg=f"Missing artifact {rel}")
 
+    def test_decoded_reference_reuses_groove_before_verification(self):
+        import lyra_v8_pipeline as pipe
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td)/"reference.wav"
+            sf.write(source, _make_multisection_34_song(), 48000)
+            decoded = dict(source_sha256=pipe.sg.sha256_file(source), separation_mode="mix_fallback",
+                           bpm=120., meter="3/4")
+            folder = Path(td)/"run"
+            pipe.run_v8_pipeline(source, folder, decoded_midi=decoded, max_preview_sec=6.)
+            result = json.loads((folder/"recomposition_v8.json").read_text())
+            assert "timing_offset_ms" in result["tracks"]["bass"]["notes"][0]
+
     def test_11_colab_ace_dispatch_and_cleanroom_mocked(self):
         from unittest.mock import patch
         import colab_ace_client as cac
@@ -361,5 +373,301 @@ class TestLyraV8Offline(unittest.TestCase):
             self.assertEqual(len(res["stems"]), 1)
 
 
+
+def _fixture_wav(tmp_path, name="source.wav", sr=24000):
+    path = tmp_path/name
+    sf.write(path, _make_multisection_34_song(sr)[:3*sr], sr)
+    return path
+
+
+def test_decode_mix_and_type_one(tmp_path, monkeypatch):
+    import struct
+    import decode_engine_v8 as engine
+    monkeypatch.delenv("LYRA_MODELS", raising=False)
+    source = _fixture_wav(tmp_path)
+    result = engine.decode_song_to_stems_and_midi(source, tmp_path)
+    assert result == json.loads((tmp_path/"decoded_notes.json").read_text())
+    assert result["separation_mode"] == "mix_fallback"
+    assert sf.info(result["stems"]["Mix"]).samplerate == 48000
+    assert result["notes"]["Mix"]
+    assert result["sound_signature"]["master"]["prompt_tags"]
+    assert set(result["sound_signature"]["stems"]) == {"Mix"}
+    raw = Path(result["midi_path"]).read_bytes()
+    assert struct.unpack(">4sIHHH", raw[:14]) == (b"MThd", 6, 1, 2, 480)
+    assert raw.count(b"MTrk") == raw.count(b"\xff\x2f\0") == 2
+    assert b"\xff\x51\x03" in raw and b"\x90" in raw and b"\x80" in raw
+
+
+def test_decode_six_roles_and_drums(tmp_path, monkeypatch):
+    import decode_engine_v8 as engine
+    import split_worker
+    monkeypatch.setenv("LYRA_MODELS", str(tmp_path))
+    (tmp_path/"htdemucs_6s.yaml").write_text("models: ['5c90dfd2']")
+    (tmp_path/"5c90dfd2-34c22ccb.th").touch()
+
+    def separate(source, folder):
+        assert sf.info(source).samplerate == 48000
+        for name in engine.ROLES:
+            (folder/(name+".wav")).write_bytes(source.read_bytes())
+    monkeypatch.setattr(split_worker, "separate", separate)
+    result = engine.decode_song_to_stems_and_midi(_fixture_wav(tmp_path), tmp_path)
+    assert result["separation_mode"] == "htdemucs_6s"
+    assert set(result["stems"]) == set(engine.ROLES)
+    for note in result["notes"]["Guitar"]:
+        if 40 <= note["pitch"] <= 88:
+            assert (64, 59, 55, 50, 45, 40)[note["suggested_string"]-1] + note["fret"] == note["pitch"]
+    assert all(result["notes"][role] for role in engine.ROLES)
+    assert {n["pitch"] for n in result["notes"]["Drums"]} <= {36, 38, 42}
+    assert b"\x99" in Path(result["midi_path"]).read_bytes()
+    assert all(n["start_sec"] < n["end_sec"] and 1 <= n["velocity"] <= 127
+               for notes in result["notes"].values() for n in notes)
+
+
+def test_isolated_stem_dissection(tmp_path):
+    source = _fixture_wav(tmp_path)
+    audio, sr = sf.read(source)
+    audio[:sr] = 0
+    audio[:, 1] = -audio[:, 0]
+    stem = tmp_path/"Bass.wav"
+    sf.write(stem, audio, sr)
+    mix = dis.dissect_song(source, hint_bpm=120, hint_meter="3/4")
+    result = dis.dissect_song(source, stem_wavs={"Bass": stem}, decoded_midi={"bpm": 120, "meter": "3/4"})
+    assert mix["dissection_source"] == "mix_only"
+    assert result["dissection_source"] == "decoded_stems_and_midi"
+    assert result["role_activity_matrix"] != mix["role_activity_matrix"]
+    assert result["spatial_headroom_map"][0]["low_mono_corr"] < -.99
+
+
+def test_audio_token_gate(tmp_path):
+    from types import SimpleNamespace
+    import pytest
+    import soul_composer_v8 as soul
+    clip = _fixture_wav(tmp_path)
+    soul.require_audio_native_backend(soul.OfflineV8Backend(), None)
+    for model in ("gpt-4.1", "claude-sonnet", "o3-mini", "gpt-audio"):
+        backend = SimpleNamespace(is_ai_model=True, model_id=model, supports_native_audio_tokens=model != "gpt-audio")
+        with pytest.raises(soul.AudioTokensRequiredError):
+            soul.require_audio_native_backend(backend, [clip])
+    backend.supports_native_audio_tokens = True
+    for clips in ([], None, [tmp_path/"missing.wav"], [clip, tmp_path/"missing.wav"]):
+        with pytest.raises(soul.AudioTokensRequiredError):
+            soul.require_audio_native_backend(backend, clips)
+    soul.require_audio_native_backend(backend, [clip])
+
+
+def test_soul_adapters_and_ai_repair(tmp_path):
+    import copy
+    import pytest
+    import soul_composer_v8 as soul
+    source = _fixture_wav(tmp_path)
+    bp = dis.dissect_song(source, hint_bpm=120, hint_meter="3/4")
+    root = HERE.parents[1]
+    stems = {"Reference": source}
+    good = soul.compose_with_lyra_soul(root, bp, stem_wavs=stems)["recomposition"]
+    plan = soul.recomposition_to_soul_mix_plan(good, stems)
+    assert plan["tracks"]["Reference"]["gain_db"] == 0
+    first = plan["midi_tracks"][0]["notes"][0]
+    assert first["step"] == pytest.approx(good["tracks"]["bass"]["notes"][0]["start_sec"]*16/1.5)
+    for key, value in (("pitch", 128), ("duration_steps", -1)):
+        bad = copy.deepcopy(plan)
+        bad["midi_tracks"][0]["notes"][0][key] = value
+        with pytest.raises(ValueError):
+            soul.soul_mix_plan_to_recomposition(bad, bp)
+    with pytest.raises(ValueError):
+        soul.soul_mix_plan_to_recomposition(dict(plan, timing_owner="raw_audio"), bp)
+
+    class MockAudio:
+        name = "mock_audio"
+        is_ai_model = supports_native_audio_tokens = True
+        model_id = "gpt-audio"
+
+        def compose(self, *, previous, repair_prompt, **kwargs):
+            candidate = copy.deepcopy(good)
+            if previous is None:
+                candidate["tracks"]["bass"]["notes"][0]["pitch"] = 115
+            else:
+                assert "playable_acoustic_range" in repair_prompt
+            return candidate
+
+    result = soul.compose_with_lyra_soul(root, bp, backend=MockAudio(), stem_wavs=stems, audio_clips=[source])
+    assert result["repair_rounds"] == 1, result["soul_verification"]
+    assert result["soul_verification"]["passed"] and result["v8_verification"]["passed"]
+    assert result["soul_verification"]["metrics"]["strong_beat_checked"] > 0
+
+
+def test_stable_audio_gate(tmp_path, monkeypatch):
+    import pytest
+    import stable_audio_3_client as client
+    monkeypatch.setattr(client.requests, "request", lambda *a, **kw: pytest.fail("Unexpected request"))
+    for fn in (client.run_stable_audio_api, client.run_stable_audio_colab):
+        with pytest.raises(PermissionError):
+            fn(tmp_path/"out.wav", {})
+    with client.remote_audio_permission(allow_remote=False), client.remote_audio_permission(allow_remote=True):
+        with pytest.raises(PermissionError):
+            client.health_check()
+    with client.remote_audio_permission(allow_remote=True):
+        for addr in ("http://remote.invalid", "http://localhost.invalid", "http://127.0.0.1@remote.invalid"):
+            monkeypatch.setenv("LYRA_STABLE_AUDIO_URL", addr)
+            with pytest.raises(ValueError):
+                client.health_check()
+        monkeypatch.setenv("LYRA_STABLE_AUDIO_URL", "http://localhost:8000")
+        assert client.get_stable_audio_url().startswith("http://localhost")
+    with pytest.raises(ValueError):
+        client.build_instrument_payload("bass", inpaint_start=2)
+
+
+def test_stable_audio_mocked_dispatch(tmp_path, monkeypatch):
+    import base64
+    import secrets
+    import pytest
+    import stable_audio_3_client as client
+    import lyra_v8_pipeline as pipe
+    from unittest.mock import Mock
+    guide = _fixture_wav(tmp_path)
+    rendered = _fixture_wav(tmp_path, "render.wav", 48000)
+    token = secrets.token_hex()
+    monkeypatch.setenv("LYRA_STABLE_AUDIO_URL", "https://example.invalid")
+    for key in ("LYRA_STABLE_AUDIO_TOKEN", "STABILITY_API_KEY"):
+        monkeypatch.setenv(key, token)
+    response = Mock(status_code=200, content=rendered.read_bytes())
+    response.json.return_value = {"ok": True, "model": "stable-audio-3-medium"}
+    request = Mock(return_value=response)
+    monkeypatch.setattr(client.requests, "request", request)
+    assert pipe.main(["--check-stable-audio-health"]) == 0
+    for mode in ("colab_medium", "api_large"):
+        folder = tmp_path/mode
+        args = ["--stable-audio", "--stable-audio-mode", mode, "--guide-stem", str(guide),
+                "--prompt", "acoustic bass", "--init-noise-level", ".45", "--seconds-total", "12", "--out-dir", str(folder)]
+        assert pipe.main(args) == 0
+        kwargs = request.call_args.kwargs
+        assert not kwargs["allow_redirects"]
+        assert kwargs["headers"]["Authorization"] == "Bearer "+token
+        if mode == "colab_medium":
+            assert kwargs["json"]["seconds_total"] == 12 and kwargs["json"]["init_noise_level"] == .45
+            assert base64.b64decode(kwargs["json"]["init_audio"]) == guide.read_bytes()
+        else:
+            assert kwargs["files"]["audio"][1] == guide.read_bytes()
+            assert kwargs["data"]["output_format"] == "wav"
+        manifest = (folder/"run_manifest_v8.json").read_text()
+        assert token not in manifest and json.loads(manifest)["verification"]["audio_metrics"]
+        assert (folder/"session_graph.json").is_file()
+        with pytest.raises(FileExistsError):
+            pipe.main(args)
+    assert request.call_count == 3
+    response.content = guide.read_bytes()
+    assert pipe.main(["--stable-audio", "--stable-audio-mode", "colab_medium", "--reference", str(guide),
+                      "--out-dir", str(tmp_path/"duplicate"), "--prompt", "guitar"]) == 1
+
+
+def test_native_provider_audio_attachments(tmp_path, monkeypatch):
+    import base64
+    import secrets
+    from unittest.mock import Mock
+    import soul_composer_v8 as soul
+
+    clip = _fixture_wav(tmp_path)
+    bp = dis.dissect_song(clip, hint_bpm=120, hint_meter="3/4")
+    dossier = soul.lyras_soul.build_soul_dossier(HERE.parents[1], {}, {"Reference": clip}, 120.)
+    params = dict(blueprint=bp, dossier=dossier, audio_clips=[clip], user_prompt="strings",
+                  previous=None, repair_prompt="")
+    expected = base64.b64encode(clip.read_bytes()).decode()
+    sdk = Mock()
+    monkeypatch.setitem(sys.modules, "openai", sdk)
+    send = sdk.OpenAI.return_value.responses.create
+    send.return_value.output_text = '{"midi_tracks":[]}'
+    assert soul.AstraAudioBackend().compose(**params) == {"midi_tracks": []}
+    packet = send.call_args.kwargs
+    assert packet["model"] == "gpt-6.3-astra"
+    assert packet["input"][0]["content"][0]["audio_url"].split(",")[1] == expected
+    post = Mock()
+    post.return_value.json.return_value = {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+    monkeypatch.setattr(soul.requests, "post", post)
+    key = secrets.token_hex()
+    monkeypatch.setenv("GEMINI_API_KEY", key)
+    soul.GeminiAudioBackend().compose(**params)
+    assert key not in post.call_args.args[0]
+    assert post.call_args.kwargs["headers"]["x-goog-api-key"] == key
+    assert post.call_args.kwargs["json"]["contents"][0]["parts"][1]["inlineData"]["data"] == expected
+
+
+def test_basic_pitch_opt_in_and_decode_cli(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+    import decode_engine_v8 as engine
+    import lyra_v8_pipeline as pipe
+    source = _fixture_wav(tmp_path)
+    inference = Mock()
+    inference.predict.return_value = (None, None, [(0., .5, 40, .7, None)])
+    monkeypatch.setitem(sys.modules, "basic_pitch.inference", inference)
+    result = engine.decode_song_to_stems_and_midi(source, tmp_path, run_separation=False, use_basic_pitch=True)
+    assert result["notes"]["Mix"][0]["note_name"] == "E2"
+    monkeypatch.delenv("LYRA_MODELS", raising=False)
+    assert pipe.main(["--decode", str(source), "--out-dir", str(tmp_path/"cli")]) == 0
+    assert json.loads(capsys.readouterr().out)["separation_mode"] == "mix_fallback"
+    inference.predict.assert_called_once()
+
+
+def test_colab_notebook_syntax():
+    notebook = json.loads((HERE.parents[1]/"colab/lyra_v9_stable_audio_3_colab.ipynb").read_text(encoding="utf8"))
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            assert not cell["outputs"]
+            compile("".join(cell["source"]), "colab", "exec")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+def test_levels_and_fingering():
+    import decode_engine_v8 as engine
+    x = np.zeros((48000, 2))
+    x[24000:, 1] = .5
+    levels = engine._levels(x)
+    assert levels["leading_silence_sec"] == .5 and len(x) == 48000
+    assert round(levels["peak_dbfs"], 2) == -6.02
+    assert round(levels["integrated_rms_dbfs"], 2) == -12.04
+    assert engine._guitar_position(40) == dict(suggested_string=6, fret=0)
+    assert engine._guitar_position(65) == dict(suggested_string=1, fret=1)
+    assert not engine._guitar_position(39)
+
+
+def test_groove_owner_and_rattle():
+    from articulation_physics_v8 import apply_groove_transfer_and_rattle as transfer
+    n = dict(role="Bass", start_sec=1., end_sec=2., subdivision=0, velocity=105)
+    groove = {"slots": [{"timing_residual_ms": 10}, {"timing_residual_ms": -5}]}
+    a = transfer([n, dict(n, subdivision=1)], micro_groove_ms=groove)
+    assert a[0]["start_sec"] == 1.01 and a[0]["end_sec"] == 2.01 and a[0]["slap_rattle"] == .15
+    assert a[1]["start_sec"] == .995 and "slap_rattle" not in a[1]
+    assert transfer(a, micro_groove_ms=groove) == a
+    assert transfer([dict(n, timing_owner="raw_audio")], micro_groove_ms=[12])[0]["start_sec"] == 1.
+
+
+def test_optional_hook_ledger(tmp_path, monkeypatch):
+    import lyra_v8_pipeline as pipe
+    monkeypatch.setattr(pipe, "REPO_ROOT", tmp_path)
+    ledger = tmp_path/"exports/taste_ledger.jsonl"
+    args = ["--record-approval", str(tmp_path)]
+    assert pipe.main(args) == 0 and not ledger.exists()
+    (tmp_path/"run_manifest_v8.json").write_text(json.dumps(dict(title="Demo", verification={"overall_score": 88},
+                                                                sound_signature={"prompt_tags": ["warm"]})))
+    for approved in (False, True, True):
+        (tmp_path/"session_graph.json").write_text(json.dumps(dict(hook_approved_by_human=approved,
+                                                                  keyscale="Dm", timesignature="3/4")))
+        assert pipe.main(args) == 0
+        assert ledger.exists() == approved
+    row = json.loads(ledger.read_text())
+    assert (row["title"], row["score"], row["key"], row["meter"]) == ("Demo", 88, "Dm", "3/4")
+    assert not row["rights_cleared"] and row["sound_signature"]["prompt_tags"] == ["warm"]
+
+
+def test_bar_phase_transfer_and_score_metadata():
+    import lyra_v8_pipeline as pipe
+    n = dict(pitch=45, start_sec=2., duration_sec=.3, velocity=105)
+    score = dict(session_graph=dict(nominal_bpm=120., timesignature="4/4", timing_owner="performance_transfer",
+                                    bar_anchors_sec=[0., 2., 4.], keyscale="C Major"),
+                 sections=[], title="Demo", tracks={"bass": {"notes": [n]}, "rhythm_guitar": {"notes": [dict(n)]}})
+    phys.transfer_decoded_groove(score, {"slots": [{"timing_residual_ms": 12}, {"timing_residual_ms": -3}]})
+    for track in score["tracks"].values():
+        assert track["notes"][0]["start_sec"] == 2.012
+    job = pipe.studio.export_to_score_engine_job(score)
+    assert job["score"]["midi_tracks"][0]["notes"][0]["slap_rattle"] == .15

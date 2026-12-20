@@ -265,3 +265,54 @@ def sculpt_acoustic_glue(
             wet[d2:, 1] += upper_polished[:-d2, 1] * 0.35
         out = out + wet * float(np.clip(room_mix, 0.0, 0.25))
     return out
+
+
+def apply_groove_transfer_and_rattle(notes, *, micro_groove_ms=None, rattle_amount=0.15):
+    """Copy note dicts, replacing previous offsets using bar slots or a repeating ms list."""
+    from session_graph import VALID_TIMING_OWNERS
+    notes = [dict(n) for n in notes]
+    owners = {n["timing_owner"] for n in notes if "timing_owner" in n}
+    owner = next(iter(owners), "performance_transfer")
+    if len(owners) > 1 or owner not in VALID_TIMING_OWNERS:
+        raise ValueError("Invalid or conflicting timing_owner")
+    slots = micro_groove_ms if micro_groove_ms is not None else []
+    if isinstance(slots, dict):
+        slots = [s["timing_residual_ms"] for s in slots["slots"]]
+    if not 0 <= rattle_amount <= 1 or not all(math.isfinite(v) for v in slots):
+        raise ValueError("Invalid groove or rattle amount")
+    for i, n in enumerate(notes):
+        n["timing_owner"] = owner
+        phase = n.get("phase_in_bar")
+        slot = n.get("subdivision", round(phase * len(slots)) if phase is not None else i)
+        down = n.get("is_downbeat", n.get("downbeat", phase == 0 or n.get("subdivision") == 0
+                                         or n.get("beat_in_bar") == 0 or n.get("start_sec") == 0))
+        if len(slots) and owner == "performance_transfer":
+            base = n["start_sec"] - n.get("timing_offset_ms", 0.) / 1000
+            start = max(0., base + slots[slot % len(slots)] / 1000)
+            if "end_sec" in n:
+                n["end_sec"] += start - n["start_sec"]
+            n["start_sec"] = start
+            n["timing_offset_ms"] = round((start - base) * 1000, 6)
+        role = n.get("role", n.get("instrument", "")).lower()
+        if down and n["velocity"] >= 105 and role in ("bass", "guitar", "rhythm_guitar", "lead_acoustic"):
+            n["slap_rattle"] = rattle_amount
+    return notes
+
+
+def transfer_decoded_groove(recomp, template):
+    """Use measured bar phases to share one residual across coincident instruments."""
+    graph = recomp["session_graph"]
+    anchors = np.asarray(graph["bar_anchors_sec"])
+    if graph["timing_owner"] != "performance_transfer" or len(anchors) < 2:
+        return
+    count = len(template["slots"])
+    if not count:
+        return
+    indices = np.arange(len(anchors))
+    for role, track in recomp["tracks"].items():
+        for note in track["notes"]:
+            start = note["start_sec"] - note.get("timing_offset_ms", 0.) / 1000
+            phase = np.interp(start, anchors, indices) % 1
+            note.update(role=role, subdivision=round(phase * count) % count,
+                        timing_owner=graph["timing_owner"])
+        track["notes"] = apply_groove_transfer_and_rattle(track["notes"], micro_groove_ms=template)

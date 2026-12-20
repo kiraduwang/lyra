@@ -4,7 +4,7 @@ Single authoritative entrypoint replacing fragmented V6/V7 script juggling:
   1. Dissect any stereo WAV reference (`song_dissector_v8`)
   2. Compile genre-agnostic Fusion Plan (`genre_fusion_engine`)
   3. Recompose physically articulated original multi-track score (`astra_recomposer_v8`)
-  4. Run bounded monotonic self-repair (`lyra_v8_studio.run_closed_loop_repair`)
+  4. Run bounded repair with Soul and V8 verification (`soul_composer_v8`)
   5. Synthesize instant offline acoustic preview WAV (`acoustic_preview_synth_v8`, zero REAPER needed!)
   6. Run Fail-Closed 6-Axis Hit Verification on BOTH symbolic score & rendered WAV (`hit_verifier_v8`)
   7. Persist atomic `session_graph.json` (`hook_approved_by_human=False` until explicit human approval)
@@ -16,6 +16,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,12 +25,17 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import acoustic_preview_synth_v8 as synth
-import astra_recomposer_v8 as rec
+import soul_composer_v8 as composer_core
 import genre_fusion_engine as gfe
 import hit_verifier_v8 as hv
 import lyra_v8_studio as studio
 import session_graph as sg
 import song_dissector_v8 as dis
+
+
+def _write_manifest(folder, manifest):
+    with (folder / "run_manifest_v8.json").open("x", encoding="utf8") as stream:
+        stream.write(json.dumps(manifest, indent=2, allow_nan=False))
 
 
 def run_v8_pipeline(
@@ -45,32 +51,56 @@ def run_v8_pipeline(
     max_preview_sec: float | None = None,
     export_score_job: bool = True,
     seed: int = 20261219,
+    composer: str = "offline_v8",
+    user_prompt: str = "",
+    decoded_midi: dict | None = None,
 ) -> dict[str, Any]:
-    """Execute the complete unified Lyra V8 offline pipeline in one call (0 CU)."""
+    """Run locally by default. Explicit AI composer selection sends the reference for listening."""
     t0 = time.perf_counter()
     ref_path = Path(reference_wav)
     run_dir = Path(out_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. 6-Layer Deep Song Dissection
-    blueprint = dis.dissect_song(ref_path, hint_bpm=target_bpm, hint_meter=target_meter)
+    if (run_dir/"run_manifest_v8.json").exists():
+        raise FileExistsError("Choose a new run directory")
+    stems = {}
+    if decoded_midi:
+        if decoded_midi["source_sha256"] != sg.sha256_file(ref_path):
+            raise ValueError("Decode belongs to a different reference")
+        if decoded_midi["separation_mode"] == "htdemucs_6s":
+            stems = {k: Path(v) for k, v in decoded_midi["stems"].items()}
+    blueprint = dis.dissect_song(ref_path, hint_bpm=target_bpm, hint_meter=target_meter,
+                                 stem_wavs=stems, decoded_midi=decoded_midi)
 
     # 2. Genre-Agnostic Fusion Plan
     fusion_plan = gfe.build_fusion_plan(blueprint, preset_id=preset_id)
 
     # 3. Physically Articulated Cleanroom Recomposition
-    recomp = rec.recompose_from_blueprint(
-        blueprint,
-        title=title,
-        genre_lane=preset_id,
-        target_key=target_key,
-        target_bpm=target_bpm,
-        target_meter=target_meter,
-        seed=seed,
-    )
-
-    # 4. Bounded Monotonic Self-Repair (max 2 rounds)
-    recomp, sym_ver, repair_history = studio.run_closed_loop_repair(recomp, max_rounds=2)
+    backends = {"offline_v8": composer_core.OfflineV8Backend, "astra": composer_core.AstraAudioBackend,
+                "gemini": composer_core.GeminiAudioBackend}
+    backend = backends[composer]()
+    backend.options = dict(title=title, genre_lane=preset_id, target_key=target_key,
+                           target_bpm=target_bpm, target_meter=target_meter, seed=seed)
+    with TemporaryDirectory(dir=run_dir) as scratch:
+        listening_path = ref_path
+        if ref_path.suffix.lower() != ".wav" and (not stems or composer != "offline_v8"):
+            import soundfile as sf
+            import reference_dna
+            listening_path = Path(scratch)/"Reference.wav"
+            samples, rate = reference_dna.read_wav_stereo(ref_path)
+            sf.write(listening_path, samples, rate, subtype="PCM_24")
+        result = composer_core.compose_with_lyra_soul(
+            REPO_ROOT, blueprint, backend=backend, stem_wavs=stems or {"Reference": listening_path},
+            audio_clips=[listening_path], user_prompt=user_prompt,
+            transfer_groove=decoded_midi is not None)
+    recomp, sym_ver = result["recomposition"], result["v8_verification"]
+    repair_history = result["repair_history"]
+    soul = result["soul_verification"]
+    (run_dir/"soul_verification.json").write_text(json.dumps(soul, indent=2), encoding="utf8")
+    if not soul["passed"] or not sym_ver["passed"]:
+        (run_dir/"verification_v8.json").write_text(json.dumps(sym_ver, indent=2), encoding="utf8")
+        raise ValueError(f"Composition verification failed: {soul['violations']} {sym_ver['hard_failures']}")
 
     # 5. Instant Offline Acoustic Preview Render (zero REAPER dependency)
     preview_info: dict[str, Any] | None = None
@@ -112,7 +142,10 @@ def run_v8_pipeline(
         "preset_id": preset_id,
         "run_dir": str(run_dir),
         "elapsed_sec": round(time.perf_counter() - t0, 3),
-        "cost_cu": 0.0,
+        "cost_cu": 0.0 if composer == "offline_v8" else None,
+        "composer": result["backend_name"],
+        "soul_verification": soul,
+        "repair_rounds": result["repair_rounds"],
         "cleanroom_no_audio_samples": True,
         "hook_approved_by_human": graph.hook_approved_by_human,
         "verification_scope": ver_scope,
@@ -131,7 +164,62 @@ def run_v8_pipeline(
             "preview_wav": "preview_v8.wav" if preview_wav else None,
         },
     }
-    (run_dir / "run_manifest_v8.json").write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
+    _write_manifest(run_dir, manifest)
+    return manifest
+
+
+def run_stable_audio_pipeline(out_dir, *, mode, guide, prompt, title="Lyra V9", reference=None,
+                              allow_remote=False, init_noise_level=.55, seconds_total=30.):
+    import base64
+    import hashlib
+    import numpy as np
+    import reference_dna as dna
+    import stable_audio_3_client as client
+    from decode_engine_v8 import sound_signature
+
+    if allow_remote is not True:
+        raise PermissionError("Explicit Stable Audio approval required")
+    render = {"colab_medium": client.run_stable_audio_colab, "api_large": client.run_stable_audio_api}[mode]
+    folder, source = Path(out_dir), Path(guide)
+    folder.mkdir(parents=True, exist_ok=True)
+    output = folder/"preview_v8.wav"
+    if any((folder/name).exists() for name in ("run_manifest_v8.json", "session_graph.json", output.name)):
+        raise FileExistsError("Choose an unused run directory")
+    hashes = {sg.sha256_file(source)}
+    if reference:
+        hashes.add(sg.sha256_file(Path(reference)))
+    blueprint = dis.dissect_song(source)
+    payload = client.build_instrument_payload(prompt, init_audio=source, init_noise_level=init_noise_level,
+                                              seconds_total=seconds_total)
+    hashes.add(hashlib.sha256(base64.b64decode(payload["init_audio"])).hexdigest())
+    with client.remote_audio_permission(allow_remote=allow_remote):
+        metadata = render(output, payload)
+    digest = sg.sha256_file(output)
+    failures = ["cleanroom_violation_rendered_equals_reference"] if digest in hashes else []
+    x, sr = dna.read_wav_stereo(output)
+    metrics = {}
+    if not x.size or not np.isfinite(x).all() or np.mean(x*x) < 1e-10:
+        failures.append("invalid_or_silent_audio")
+    else:
+        metrics = dna.extract_production_dna(x, sr)
+        metrics["sound_signature"] = sound_signature(x, sr)
+        if metrics["sound_signature"]["low_mono_corr"] < .90:
+            failures.append("low_140hz_corr_low")
+        if metrics["peak_dbfs"] > 0:
+            failures.append("clipped_audio")
+    grid = blueprint["grid"]
+    graph = sg.SessionGraph(song_id="".join(c if c.isalnum() else "_" for c in title) or "lyra",
+                            genre_lane=mode, nominal_bpm=grid["active_bpm"] or 120.,
+                            timesignature=grid["active_meter"] or "4/4", sample_rate=sr,
+                            keyscale=blueprint["key_estimate"]["key"], timing_owner="raw_audio")
+    graph_path = graph.save_atomic(folder/"session_graph.json")
+    manifest = dict(schema_version="lyra_v8_pipeline_run_1.0", run_dir=str(folder), title=title,
+                    stable_audio_mode=mode, render=metadata, cost_cu=None, hook_approved_by_human=False,
+                    source_hashes=sorted(hashes), rendered_sha256=digest, session_graph_path=str(graph_path),
+                    verification=dict(passed=not failures, audio_passed=not failures,
+                                      hard_failures=failures, audio_metrics=metrics),
+                    artifacts=dict(session_graph=graph_path.name, preview_wav=output.name))
+    _write_manifest(folder, manifest)
     return manifest
 
 
@@ -156,6 +244,8 @@ def run_colab_ace_pipeline(
     run_dir = Path(out_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    if any((run_dir/name).exists() for name in ("run_manifest_v8.json", "session_graph.json", "preview_v8.wav")):
+        raise FileExistsError("Choose an unused run directory")
     task_map = {
         "cover": "cover",
         "lego": "lego",
@@ -232,14 +322,14 @@ def run_colab_ace_pipeline(
         "hook_approved_by_human": False,
         "verification_scope": "colab_audio",
         "session_graph_path": str(graph_path),
-        "colab_response": ace_res,
+        "colab_response": {k: ace_res[k] for k in ("status", "task_type", "bytes") if k in ace_res},
         "verification": verification,
         "artifacts": {
             "session_graph": "session_graph.json",
             "preview_wav": "preview_v8.wav",
         },
     }
-    (run_dir / "run_manifest_v8.json").write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
+    _write_manifest(run_dir, manifest)
     return manifest
 
 
@@ -272,6 +362,17 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(description="Lyra V8 Unified Pipeline CLI (Local 0 CU / Colab ACE / REAPER)")
     ap.add_argument("--check-colab-health", action="store_true")
+    ap.add_argument("--record-approval", type=Path)
+    ap.add_argument("--init-noise-level", type=float, default=.55)
+    ap.add_argument("--seconds-total", type=float, default=30.)
+    ap.add_argument("--decode", type=Path)
+    ap.add_argument("--decoded-notes", type=Path, help="Reuse a decoded_notes.json for this reference")
+    ap.add_argument("--composer", choices=("offline_v8", "astra", "gemini"), default="offline_v8",
+                    help="Selecting astra or gemini authorizes remote listening and bounded repair")
+    ap.add_argument("--check-stable-audio-health", action="store_true")
+    ap.add_argument("--stable-audio", action="store_true", help="Approve one remote instrument render")
+    ap.add_argument("--stable-audio-mode", choices=("colab_medium", "api_large"))
+    ap.add_argument("--guide-stem", type=Path)
     ap.add_argument("--render-reaper", type=Path, default=None, help="Render an approved V8 run dir in REAPER")
     ap.add_argument("--colab", action="store_true", help="Dispatch explicitly approved ACE-Step 1.5 XL job to Colab")
     ap.add_argument("--task", default="cover")
@@ -286,6 +387,44 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--meter", default=None)
     ap.add_argument("--max-preview-sec", type=float, default=None)
     args = ap.parse_args(argv)
+
+    if sum(map(bool, [args.record_approval, args.decode, args.check_colab_health, args.check_stable_audio_health,
+                      args.colab, args.stable_audio, args.render_reaper])) > 1:
+        ap.error("Choose one operation per invocation")
+    if args.record_approval:
+        try:
+            from taste_ledger import record_hook_approval
+            recorded = record_hook_approval(args.record_approval, REPO_ROOT/"exports/taste_ledger.jsonl")
+        except Exception:
+            recorded = False  # optional ledger must never undo the authoritative approval
+        print(json.dumps({"recorded": recorded}))
+        return 0
+    if args.decode:
+        from decode_engine_v8 import decode_song_to_stems_and_midi
+        if not args.out_dir:
+            ap.error("--decode requires --out-dir")
+        result = decode_song_to_stems_and_midi(args.decode, args.out_dir)
+        print(json.dumps({k: result[k] for k in ("separation_mode", "bpm", "meter", "key", "midi_path")}))
+        return 0
+    if args.check_stable_audio_health:
+        import stable_audio_3_client as client
+        try:
+            with client.remote_audio_permission(allow_remote=True):
+                info = client.health_check()
+        except (ValueError, RuntimeError, PermissionError) as exc:
+            info = {"ok": False, "error": str(exc)}
+        print(json.dumps(info))
+        return 0 if info["ok"] else 1
+    if args.stable_audio or args.stable_audio_mode:
+        guide = args.guide_stem or args.reference
+        if not all((args.stable_audio, args.stable_audio_mode, guide, args.out_dir, args.prompt.strip())):
+            ap.error("Require --stable-audio --stable-audio-mode --out-dir --prompt and --guide-stem or --reference")
+        result = run_stable_audio_pipeline(args.out_dir, mode=args.stable_audio_mode, guide=guide,
+                                           reference=args.reference, prompt=args.prompt, title=args.title,
+                                           init_noise_level=args.init_noise_level, seconds_total=args.seconds_total,
+                                           allow_remote=args.stable_audio)
+        print(json.dumps({"passed": result["verification"]["passed"], "run_dir": result["run_dir"]}))
+        return 0 if result["verification"]["passed"] else 1
 
     if args.check_colab_health:
         import colab_ace_client as cac
@@ -331,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
         target_bpm=args.bpm,
         target_meter=args.meter,
         max_preview_sec=args.max_preview_sec,
+        composer=args.composer, user_prompt=args.prompt,
+        decoded_midi=json.loads(args.decoded_notes.read_text(encoding="utf8")) if args.decoded_notes else None,
     )
     print(json.dumps({"run_dir": m["run_dir"], "passed": m["verification"]["passed"], "score": m["verification"]["overall_score"]}))
     return 0

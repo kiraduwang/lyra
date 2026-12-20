@@ -178,6 +178,7 @@ pub struct WasapiWavPlayer {
     gains: Arc<Vec<AtomicU32>>,
     playing: Arc<AtomicBool>,
     loop_on: Arc<AtomicBool>,
+    half_speed: Arc<AtomicBool>,
     cursor: Arc<AtomicUsize>,
     pending_seek: Arc<AtomicUsize>,
     stop_at: Arc<AtomicUsize>,
@@ -187,7 +188,27 @@ pub struct WasapiWavPlayer {
     level_r: Arc<AtomicU32>,
 }
 
+fn study_frame(track: &[[f32; 2]], pos: usize, midpoint: bool) -> Option<[f32; 2]> {
+    let sample = *track.get(pos)?;
+    if midpoint && let Some(next) = track.get(pos + 1) {
+        return Some([(sample[0] + next[0]) * 0.5, (sample[1] + next[1]) * 0.5]);
+    }
+    Some(sample)
+}
+
+#[test]
+fn half_speed_interpolates_in_source_coordinates() {
+    let track = [[0., 1.], [1., 0.]];
+    assert_eq!(study_frame(&track, 0, true), Some([0.5, 0.5]));
+    assert_eq!(study_frame(&track, 1, true), Some(track[1]));
+    assert_eq!(study_frame(&track, 2, false), None);
+}
+
 impl WasapiWavPlayer {
+    pub fn set_half_speed(&self, enabled: bool) {
+        self.half_speed.store(enabled, Ordering::Release);
+    }
+
     pub fn open_wav(path: &Path) -> Result<Self> {
         Self::open_tracks(&[path.to_owned()])
     }
@@ -222,10 +243,15 @@ impl WasapiWavPlayer {
             (1..=24).contains(&paths.len()) && (8000..=192000).contains(&rate),
             "Unsupported session"
         );
+        let ffmpeg = std::env::var_os("LYRA_RUNTIME")
+            .map(std::path::PathBuf::from)
+            .map(|dir| dir.join("ffmpeg/ffmpeg.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| "ffmpeg.exe".into());
         let mut tracks = Vec::new();
         let mut bytes = 0usize;
         for path in paths {
-            let result = std::process::Command::new("ffmpeg.exe")
+            let result = std::process::Command::new(&ffmpeg)
                 .creation_flags(0x08000000)
                 .args([
                     "-nostdin",
@@ -331,6 +357,9 @@ impl WasapiWavPlayer {
 
         let p_flag = playing.clone();
         let l_flag = loop_on.clone();
+        let half_speed = Arc::new(AtomicBool::new(false));
+        let slow = half_speed.clone();
+        let mut midpoint = false;
         let cur = cursor.clone();
         let stop_at = Arc::new(AtomicUsize::new(usize::MAX));
         let end = stop_at.clone();
@@ -343,6 +372,10 @@ impl WasapiWavPlayer {
             move |out: &mut [f32], _| {
                 let active = p_flag.load(Ordering::Acquire);
                 let req_seek = p_seek.swap(usize::MAX, Ordering::AcqRel);
+                let half = slow.load(Ordering::Acquire);
+                if !half || req_seek != usize::MAX {
+                    midpoint = false;
+                }
                 if req_seek != usize::MAX {
                     previous = last;
                     remaining = fade;
@@ -392,7 +425,7 @@ impl WasapiWavPlayer {
                     for (idx, track) in data.iter().enumerate() {
                         let target = f32::from_bits(levels[idx].load(Ordering::Relaxed));
                         current[idx].to(target, fade);
-                        if let Some(pair) = track.get(pos) {
+                        if let Some(pair) = study_frame(track, pos, midpoint) {
                             for ch in 0..2 {
                                 mix[ch] += pair[ch] * current[idx].value;
                             }
@@ -408,7 +441,7 @@ impl WasapiWavPlayer {
                     };
                     remaining = remaining.saturating_sub(1);
                     let old = remaining as f32 / fade as f32;
-                    let other = reference.get(pos).copied().unwrap_or_default();
+                    let other = study_frame(&reference, pos, midpoint).unwrap_or_default();
                     last = std::array::from_fn(|c| {
                         let v = (mix[c] * (1. - a) + other[c] * a) * gain * tail * (1. - old)
                             + previous[c] * old;
@@ -428,7 +461,10 @@ impl WasapiWavPlayer {
                         frame[0] = 0.5 * (l + r);
                     }
                     if active || gain > 0. {
-                        pos += 1;
+                        midpoint = half && !midpoint;
+                        if !midpoint {
+                            pos += 1;
+                        }
                     }
                 }
                 time.store((pos as f64 / out_sr as f64).to_bits(), Ordering::Release);
@@ -457,6 +493,7 @@ impl WasapiWavPlayer {
             gains,
             playing,
             loop_on,
+            half_speed,
             cursor,
             pending_seek,
             stop_at,

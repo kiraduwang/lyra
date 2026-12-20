@@ -278,8 +278,13 @@ def dissect_song(
     hint_bpm: float | None = None,
     hint_meter: str | None = None,
     subdivisions: int = 12,
+    stem_wavs: dict[str, Path] | None = None,
+    decoded_midi: dict | None = None,
 ) -> dict[str, Any]:
     """Run full 6-layer Song Dissector V8 on any stereo WAV (pure CPU, 0 CU)."""
+    if decoded_midi:
+        hint_bpm = hint_bpm or decoded_midi.get("bpm")
+        hint_meter = hint_meter or decoded_midi.get("meter")
     path = Path(wav_path)
     stereo, sr = rdna.read_wav_stereo(path)
     if stereo.size == 0 or not np.all(np.isfinite(stereo)):
@@ -293,11 +298,25 @@ def dissect_song(
     tonic_pc = _key_tonic_pc(ir["key_estimate"]["key"])
 
     # Pre-filter 5 activity bands once for O(N) bar slicing
-    band_signals = {
-        name: _safe_bandpass(mono, sr, lo, hi)
-        for name, lo, hi in ACTIVITY_BANDS
-    }
-    low_stereo = _safe_bandpass(stereo, sr, 20.0, 140.0)
+    if not stem_wavs:
+        band_signals = {name: _safe_bandpass(mono, sr, lo, hi) for name, lo, hi in ACTIVITY_BANDS}
+        low_stereo = _safe_bandpass(stereo, sr, 20.0, 140.0)
+    else:
+        low_stereo = np.zeros_like(stereo)
+        band_signals = {name: np.zeros_like(mono) for name, _, _ in ACTIVITY_BANDS}
+        for stem in stem_wavs.values():
+            samples, rate = rdna.read_wav_stereo(Path(stem))
+            if not samples.size or not np.isfinite(samples).all():
+                raise ValueError("Invalid isolated stem")
+            if rate != sr:
+                samples = signal.resample_poly(samples, sr, rate, axis=0)
+            samples = samples[:len(mono)]
+            low_stereo[:len(samples)] += _safe_bandpass(samples, sr, 20, 140)
+            for name, lo, hi in ACTIVITY_BANDS:
+                filtered = _safe_bandpass(samples, sr, lo, hi)
+                band_signals[name][:len(samples)] += np.mean(filtered**2, axis=1)
+        for power in band_signals.values():
+            np.sqrt(power, out=power)
     hi_stereo = _safe_bandpass(stereo, sr, 200.0, min(14000.0, 0.48 * sr))
 
     bar_features: list[np.ndarray] = []
@@ -317,7 +336,8 @@ def dissect_song(
         chroma = rdec._compute_chroma_vector(seg_mono, sr)
         b_rms_vals = []
         for name, _, _ in ACTIVITY_BANDS:
-            val = float(np.sqrt(np.mean(band_signals[name][i0:i1] ** 2) + 1e-15))
+            floor = 0. if stem_wavs else 1e-15
+            val = float(np.sqrt(np.mean(band_signals[name][i0:i1] ** 2) + floor))
             raw_band_rms[name].append(val)
             b_rms_vals.append(math.log1p(val * 100.0))
         bar_features.append(np.concatenate([chroma, np.array(b_rms_vals, dtype=np.float64)]))
@@ -382,6 +402,7 @@ def dissect_song(
 
     blueprint: dict[str, Any] = {
         "schema_version": "lyra_v8_song_blueprint_1.0",
+        "dissection_source": "decoded_stems_and_midi" if stem_wavs else "mix_only",
         "source_file": path.name,
         "source_sha256": sg.sha256_file(path),
         "cleanroom_no_audio_samples": True,

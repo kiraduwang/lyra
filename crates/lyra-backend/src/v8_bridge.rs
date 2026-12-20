@@ -22,6 +22,7 @@ pub struct V8RunRequest {
     pub target_key: Option<String>,
     pub target_meter: Option<String>,
     pub target_bpm: Option<f64>,
+    pub composer: Option<String>,
     pub max_preview_sec: Option<f64>,
 }
 
@@ -53,7 +54,12 @@ pub struct V8RunSummary {
     pub hard_failures: Vec<String>,
 }
 
-const ALLOWED_DOTENV_KEYS: [&str; 8] = [
+const ALLOWED_DOTENV_KEYS: [&str; 13] = [
+    "LYRA_MODELS",
+    "LYRA_STABLE_AUDIO_URL",
+    "LYRA_STABLE_AUDIO_TOKEN",
+    "STABILITY_API_KEY",
+    "GEMINI_API_KEY",
     "LYRA_PYTHON",
     "LYRA_ACE_URL",
     "LYRA_ACE_TOKEN",
@@ -64,7 +70,7 @@ const ALLOWED_DOTENV_KEYS: [&str; 8] = [
     "LYRA_CLOUD_RUN_PROXY_ADDR",
 ];
 
-/// Read strictly allowlisted `LYRA_*` keys from `<repo_root>/.env` (never mutates process env,
+/// Read strictly allowlisted keys from `<repo_root>/.env` (never mutates process env,
 /// never logs values, and rejects non-allowlisted keys such as `PATH` or `LD_PRELOAD`).
 pub fn parse_local_dotenv(repo_root: &Path) -> Vec<(String, String)> {
     let Ok(raw) = fs::read_to_string(repo_root.join(".env")) else {
@@ -111,6 +117,11 @@ fn dotenv_var(repo_root: &Path, key: &str) -> Option<String> {
 }
 
 fn apply_lyra_env(cmd: &mut Command, repo_root: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     for (k, v) in parse_local_dotenv(repo_root) {
         if std::env::var_os(&k).is_none() {
             cmd.env(k, v);
@@ -143,11 +154,176 @@ pub fn resolve_lyra_python() -> Result<PathBuf> {
             return Ok(p);
         }
     }
-    bail!("Set LYRA_PYTHON to the existing splitter venv python executable before running V8 pipeline")
+    bail!(
+        "Set LYRA_PYTHON to the existing splitter venv python executable before running V8 pipeline"
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V8DecodeSummary {
+    pub out_dir: PathBuf,
+    pub bpm: f64,
+    pub meter: String,
+    pub key: String,
+    pub separation_mode: String,
+    pub midi_path: PathBuf,
+    pub stems: Vec<(String, PathBuf)>,
+    pub bar_chords: Vec<String>,
+    pub prompt_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V8StableAudioRequest {
+    pub guide_audio: Option<PathBuf>,
+    pub out_dir: PathBuf,
+    pub title: String,
+    pub mode: String,
+    pub prompt: String,
+    pub init_noise_level: f64,
+    pub seconds_total: f64,
+}
+
+fn pipeline(repo: &Path) -> Result<Command> {
+    let mut cmd = Command::new(resolve_lyra_python_for(repo)?);
+    apply_lyra_env(&mut cmd, repo);
+    cmd.current_dir(repo)
+        .arg("workers/stem-separator/lyra_v8_pipeline.py");
+    Ok(cmd)
+}
+
+fn decode_summary(out: &Path) -> Result<V8DecodeSummary> {
+    let v: Value = serde_json::from_slice(&fs::read(out.join("decoded_notes.json"))?)?;
+    let mode = v["separation_mode"]
+        .as_str()
+        .context("Missing separation mode")?;
+    let roles: &[&str] = match mode {
+        "mix_fallback" => &["Mix"],
+        "htdemucs_6s" => &["Vocals", "Guitar", "Bass", "Drums", "Piano", "Other"],
+        _ => bail!("Unknown separation mode"),
+    };
+    let mut stems = Vec::new();
+    for &role in roles {
+        let path = PathBuf::from(v["stems"][role].as_str().context("Missing stem")?);
+        if !path.is_file() {
+            bail!("Missing {role} WAV");
+        }
+        stems.push((role.to_string(), path));
+    }
+    Ok(V8DecodeSummary {
+        out_dir: out.into(),
+        stems,
+        separation_mode: mode.into(),
+        bpm: v["bpm"].as_f64().context("Missing BPM")?,
+        key: serde_json::from_value(v["key"].clone())?,
+        meter: serde_json::from_value(v["meter"].clone())?,
+        midi_path: serde_json::from_value(v["midi_path"].clone())?,
+        bar_chords: serde_json::from_value(v["bar_chords"].clone())?,
+        prompt_tags: serde_json::from_value(v["sound_signature"]["master"]["prompt_tags"].clone())?,
+    })
+}
+
+pub fn decode_song_offline(
+    repo_root: &Path,
+    audio_path: &Path,
+    out_dir: &Path,
+) -> Result<V8DecodeSummary> {
+    if !audio_path.is_file() {
+        bail!("Missing reference audio");
+    }
+    let output = pipeline(repo_root)?
+        .arg("--decode")
+        .arg(audio_path)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .output()?;
+    if !output.status.success() {
+        bail!("Local decode failed. Check audio and splitter environment.");
+    }
+    decode_summary(out_dir)
+}
+
+pub fn check_stable_audio_health(repo_root: &Path) -> Result<(bool, String)> {
+    let output = pipeline(repo_root)?
+        .arg("--check-stable-audio-health")
+        .output()?;
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    let ok = output.status.success() && value["ok"] == true;
+    Ok((
+        ok,
+        if ok {
+            "Stable Audio online"
+        } else {
+            "Check Stable Audio notebook and configuration"
+        }
+        .into(),
+    ))
+}
+
+pub fn run_stable_audio_approved(
+    repo_root: &Path,
+    req: &V8StableAudioRequest,
+) -> Result<V8RunSummary> {
+    let guide = req
+        .guide_audio
+        .as_ref()
+        .filter(|p| p.is_file())
+        .context("Stable Audio requires a guide")?;
+    if !matches!(req.mode.as_str(), "colab_medium" | "api_large")
+        || req.prompt.trim().is_empty()
+        || !(0.0..=1.0).contains(&req.init_noise_level)
+        || !(0.0 < req.seconds_total && req.seconds_total <= 360.0)
+    {
+        bail!("Invalid Stable Audio parameters");
+    }
+    if req.out_dir.join("run_manifest_v8.json").exists() {
+        bail!("Run already exists");
+    }
+    let output = pipeline(repo_root)?
+        .arg("--stable-audio")
+        .arg("--stable-audio-mode")
+        .arg(&req.mode)
+        .arg("--guide-stem")
+        .arg(guide)
+        .arg("--out-dir")
+        .arg(&req.out_dir)
+        .arg("--title")
+        .arg(&req.title)
+        .arg("--prompt")
+        .arg(&req.prompt)
+        .arg("--init-noise-level")
+        .arg(req.init_noise_level.to_string())
+        .arg("--seconds-total")
+        .arg(req.seconds_total.to_string())
+        .output()?;
+    if !output.status.success() && !req.out_dir.join("run_manifest_v8.json").is_file() {
+        bail!("Stable Audio dispatch failed. Check credentials and guide.");
+    }
+    load_v8_run_summary(&req.out_dir)
+}
+
+pub fn record_v8_approval(repo: &Path, dir: &Path) -> Result<()> {
+    pipeline(repo)?.arg("--record-approval").arg(dir).output()?;
+    Ok(())
 }
 
 /// Execute the unified offline Lyra V8 pipeline (0 CU) and return a typed native summary.
 pub fn run_v8_pipeline_offline(repo_root: &Path, req: &V8RunRequest) -> Result<V8RunSummary> {
+    if !matches!(req.composer.as_deref(), None | Some("offline_v8")) {
+        bail!("Remote listening requires explicit approval");
+    }
+    run_v8_composer_approved(repo_root, req, "", None)
+}
+
+pub fn run_v8_composer_approved(
+    repo_root: &Path,
+    req: &V8RunRequest,
+    prompt: &str,
+    decoded: Option<&Path>,
+) -> Result<V8RunSummary> {
+    let composer = req.composer.as_deref().unwrap_or("offline_v8");
+    if !matches!(composer, "offline_v8" | "astra" | "gemini") {
+        bail!("Unknown composer");
+    }
     if !req.reference_wav.is_file() {
         bail!("Reference WAV not found: {}", req.reference_wav.display());
     }
@@ -172,6 +348,13 @@ pub fn run_v8_pipeline_offline(repo_root: &Path, req: &V8RunRequest) -> Result<V
         .arg("--preset")
         .arg(&req.preset_id);
 
+    cmd.arg("--composer")
+        .arg(composer)
+        .arg("--prompt")
+        .arg(prompt);
+    if let Some(path) = decoded {
+        cmd.arg("--decoded-notes").arg(path);
+    }
     if let Some(k) = &req.target_key
         && !k.trim().is_empty()
     {
@@ -194,6 +377,9 @@ pub fn run_v8_pipeline_offline(repo_root: &Path, req: &V8RunRequest) -> Result<V
         .output()
         .with_context(|| format!("Failed to launch {}", py.display()))?;
     if !output.status.success() {
+        if composer != "offline_v8" {
+            bail!("Remote composition failed. Check provider settings.");
+        }
         let err = String::from_utf8_lossy(&output.stderr);
         bail!("Lyra V8 pipeline failed: {}", err.trim());
     }
@@ -265,7 +451,10 @@ pub fn load_v8_run_summary(run_dir: &Path) -> Result<V8RunSummary> {
         run_id,
         run_dir: run_dir.to_path_buf(),
         title: m["title"].as_str().unwrap_or("Lyra V8").to_string(),
-        preset_id: m["preset_id"].as_str().unwrap_or("opera_belico").to_string(),
+        preset_id: m["preset_id"]
+            .as_str()
+            .unwrap_or("opera_belico")
+            .to_string(),
         elapsed_sec: m["elapsed_sec"].as_f64().unwrap_or(0.0),
         overall_score: ver["overall_score"].as_f64().unwrap_or(0.0),
         passed: ver["passed"].as_bool().unwrap_or(false),
@@ -283,8 +472,8 @@ pub fn load_v8_run_summary(run_dir: &Path) -> Result<V8RunSummary> {
 /// Atomically flip `hook_approved_by_human = true` in `run_dir/session_graph.json`.
 pub fn approve_v8_hook_atomic(run_dir: &Path) -> Result<()> {
     let sg_path = run_dir.join("session_graph.json");
-    let raw = fs::read_to_string(&sg_path)
-        .with_context(|| format!("Missing {}", sg_path.display()))?;
+    let raw =
+        fs::read_to_string(&sg_path).with_context(|| format!("Missing {}", sg_path.display()))?;
     let mut val: Value = serde_json::from_str(&raw)?;
     let obj = val
         .as_object_mut()
@@ -329,16 +518,17 @@ pub fn check_colab_health(repo_root: &Path) -> Result<(bool, String)> {
     if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
         let ok = val["ok"].as_bool().unwrap_or(false);
         let detail = if ok {
-            format!("Colab online ({})", val["url"].as_str().unwrap_or("connected"))
+            "Colab online"
         } else {
-            val["info"]
-                .as_str()
-                .unwrap_or("Set LYRA_ACE_URL in .env and start Colab notebook")
-                .to_string()
-        };
+            "Check ACE notebook and configuration"
+        }
+        .into();
         return Ok((ok, detail));
     }
-    Ok((false, "Colab unreachable (set LYRA_ACE_URL in .env)".to_string()))
+    Ok((
+        false,
+        "Colab unreachable (set LYRA_ACE_URL in .env)".to_string(),
+    ))
 }
 
 /// Execute an explicitly human-approved ACE-Step 1.5 XL job on the connected Google Colab server.
@@ -377,8 +567,7 @@ pub fn run_v8_colab_approved(repo_root: &Path, req: &V8ColabRequest) -> Result<V
         .output()
         .with_context(|| format!("Failed to launch {}", py.display()))?;
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        bail!("Colab ACE-Step dispatch failed: {}", err.trim());
+        bail!("Colab ACE-Step dispatch failed");
     }
     load_v8_run_summary(&req.out_dir)
 }
@@ -404,8 +593,8 @@ pub fn render_v8_in_reaper(repo_root: &Path, run_dir: &Path) -> Result<PathBuf> 
         bail!("REAPER stem render failed: {}", err.trim());
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let val: Value = serde_json::from_str(stdout.trim())
-        .context("Invalid JSON returned from REAPER render")?;
+    let val: Value =
+        serde_json::from_str(stdout.trim()).context("Invalid JSON returned from REAPER render")?;
     Ok(val["rpp_path"]
         .as_str()
         .map(PathBuf::from)
@@ -469,6 +658,28 @@ mod tests {
     }
 
     #[test]
+    fn decode_reads_stems_in_mixer_order_and_rejects_missing_tracks() {
+        let dir = make_temp_dir("decode");
+        let wav = dir.join("test.wav");
+        fs::write(&wav, []).unwrap();
+        let data = serde_json::json!({
+            "bpm":95.0, "key":"Dm", "meter":"3/4", "separation_mode":"htdemucs_6s",
+            "bar_chords":["Dm","A"], "midi_path":dir.join("Reconstruction.mid"),
+            "stems":{"Bass":wav,"Guitar":wav,"Drums":wav,"Piano":wav,"Other":wav,"Vocals":wav},
+            "sound_signature":{"master":{"prompt_tags":["bright"]}}
+        });
+        fs::write(dir.join("decoded_notes.json"), data.to_string()).unwrap();
+        let study = decode_summary(&dir).unwrap();
+        assert_eq!(study.stems[0].0, "Vocals");
+        assert_eq!(study.stems.len(), 6);
+        assert_eq!(study.prompt_tags, ["bright"]);
+        assert_eq!(study.bar_chords, ["Dm", "A"]);
+        fs::remove_file(wav).unwrap();
+        assert!(decode_summary(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn loads_summary_and_approves_hook_atomically() {
         let dir = make_temp_dir("approve");
         fs::write(
@@ -515,7 +726,7 @@ mod tests {
         fs::write(
             dir.join(".env"),
             "# comment\n\
-             LYRA_ACE_URL=\"https://example-colab.trycloudflare.com\"\n\
+             LYRA_ACE_URL=\"https://example.invalid\"\n\
              LYRA_ACE_TOKEN=<your-colab-bearer-token>\n\
              PATH=/tmp/evil\n\
              LD_PRELOAD=/tmp/evil.so\n\
@@ -523,13 +734,28 @@ mod tests {
         )
         .unwrap();
 
-        let parsed = parse_local_dotenv(&dir);
+        let additions = [
+            "LYRA_MODELS",
+            "LYRA_STABLE_AUDIO_URL",
+            "LYRA_STABLE_AUDIO_TOKEN",
+            "STABILITY_API_KEY",
+            "GEMINI_API_KEY",
+        ];
+        let mut raw = fs::read_to_string(dir.join(".env")).unwrap();
+        for name in additions {
+            raw.push_str(&format!("{name}=fixture\n"));
+        }
+        fs::write(dir.join(".env"), raw).unwrap();
+        let mut parsed = parse_local_dotenv(&dir);
+        for name in additions.into_iter().rev() {
+            assert_eq!(parsed.pop(), Some((name.into(), "fixture".into())));
+        }
         assert_eq!(
             parsed,
             vec![
                 (
                     "LYRA_ACE_URL".to_string(),
-                    "https://example-colab.trycloudflare.com".to_string()
+                    "https://example.invalid".to_string()
                 ),
                 ("LYRA_ENV".to_string(), "development".to_string()),
             ]

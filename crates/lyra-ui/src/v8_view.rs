@@ -1,24 +1,31 @@
 use super::*;
 
 const TASKS: [&str; 4] = ["Cover", "Lego", "Repaint", "Text2Music"];
-const ENGINES: [&str; 3] = [
+const ENGINES: [&str; 4] = [
     "Local V8 (0 CU)",
-    "ACE-Step 1.5 XL · Colab L4",
-    "ACE-Step 1.5 XL · A100",
+    "Stable Audio 3 · Colab Medium",
+    "Stable Audio 3 · API Large ($0.08)",
+    "ACE-Step 1.5 XL · Colab",
 ];
+const COMPOSERS: [&str; 3] = ["Offline V8 (0 CU)", "Astra Audio Soul", "Gemini Audio Soul"];
+const PROVIDERS: [&str; 3] = ["offline_v8", "astra", "gemini"];
 const STRENGTHS: [&str; 3] = ["0.45", "0.65", "0.80"];
 
 #[derive(Default)]
 pub(super) struct AceSettings {
     task: usize,
     engine: usize,
+    composer: usize,
     strength: usize,
     review: Option<String>,
 }
 
 impl AceSettings {
     fn needs_audio(&self) -> bool {
-        self.task != 3
+        self.engine != 3 || self.task != 3
+    }
+    fn remote(&self) -> bool {
+        self.engine != 0 || self.composer != 0
     }
 
     fn summary(
@@ -28,6 +35,28 @@ impl AceSettings {
         key: &str,
         prompt: &str,
     ) -> Result<String, &'static str> {
+        if self.engine == 0 {
+            let audio = reference.ok_or("Open reference audio first.")?;
+            return Ok(format!(
+                "{} · Remote listening and bounded repair · API charges may apply · {meter} · {key} · Reference {audio}\nPrompt: {prompt}",
+                COMPOSERS[self.composer]
+            ));
+        }
+        if matches!(self.engine, 1 | 2) {
+            let audio = reference.ok_or("Open guide audio first.")?;
+            if prompt.trim().is_empty() {
+                return Err("Enter an instrument prompt.");
+            }
+            let duration = if self.engine == 1 {
+                "30 s"
+            } else {
+                "Guide duration"
+            };
+            return Ok(format!(
+                "{} · {duration} · Noise {} · Guide {audio}\nPrompt: {prompt}",
+                ENGINES[self.engine], STRENGTHS[self.strength]
+            ));
+        }
         let source = if self.needs_audio() {
             format!(
                 " · Strength {} · Reference {}",
@@ -78,33 +107,35 @@ impl LyraStudio {
         if self.busy {
             return;
         }
-        if self.ace.engine == 0 {
+        if !self.ace.remote() {
             self.run_v8(cx);
             return;
         }
-        let reference = self
-            .paths
-            .first()
-            .zip(self.stems.first())
-            .map(|(p, t)| format!("{} ({})", t.name, p.display()));
-        match self.ace.summary(
-            reference.as_deref(),
-            V8_METERS[self.v8_meter_idx],
-            V8_KEYS[self.v8_key_idx],
-            &self.text,
-        ) {
+        match self.review_summary() {
             Ok(summary) => {
                 self.ace.review = Some(summary);
-                let gpu = if self.ace.engine == 1 { "L4" } else { "A100" };
-                self.status_line =
-                    format!("Ready for Colab {gpu} · Awaiting approval · 0 CU spent").into();
+                self.status_line = "Awaiting approval · 0 CU / $0 spent".into();
             }
             Err(message) => self.status_line = message.into(),
         }
     }
 
+    fn review_summary(&self) -> Result<String, &'static str> {
+        let reference = self.original.as_ref().map(|p| p.display().to_string());
+        self.ace.summary(
+            reference.as_deref(),
+            V8_METERS[self.v8_meter_idx],
+            V8_KEYS[self.v8_key_idx],
+            &self.text,
+        )
+    }
+
     pub(super) fn engine_name(&self) -> &'static str {
-        ["Local 0 CU", "Colab L4", "A100"][self.ace.engine]
+        if self.ace.engine == 0 {
+            COMPOSERS[self.ace.composer]
+        } else {
+            ["", "Medium", "API Large", "ACE Colab"][self.ace.engine]
+        }
     }
     pub(super) fn recent(&self, cx: &Context<Self>) -> gpui::Div {
         let mut strip = row().gap_1().flex_shrink_0();
@@ -115,9 +146,9 @@ impl LyraStudio {
                 .is_some_and(|s| s.run_dir == r.run_dir);
             strip = strip.child(self.btn(
                 format!(
-                    "{}  ·  {:.1}  {}",
+                    "{}  ·  {}  {}",
                     r.title,
-                    r.overall_score,
+                    verification_label(r),
                     if r.hook_approved_by_human { "✓" } else { "" }
                 ),
                 format!("recent-{i}"),
@@ -195,15 +226,35 @@ impl LyraStudio {
                 row()
                     .child(m3_caption().child("6-AXIS HIT VERIFIER"))
                     .child(m3_caption().child(
-                        "Run V8 or select a recent run to see scores and section activity.",
+                        "Click Decode to split stems & MIDI, or Run V9 / select a recent run to inspect scores and section activity.",
                     )),
             );
             dock = dock.child(verifier_grid(&[]));
         }
-        let mut controls = row()
-            .gap_1()
-            .child(m3_title().child("ACE-Step 1.5 XL"))
-            .child(self.btn(
+        let mut controls = row().gap_1().flex_wrap().child(self.btn(
+            format!("Engine  {}  ›", ENGINES[self.ace.engine]),
+            "engine",
+            None,
+            cx,
+            |s, _, _| {
+                s.invalidate_review();
+                s.ace.engine = (s.ace.engine + 1) % ENGINES.len();
+            },
+        ));
+        if local {
+            controls = controls.child(self.btn(
+                format!("Composer  {}  ›", COMPOSERS[self.ace.composer]),
+                "composer",
+                None,
+                cx,
+                |s, _, _| {
+                    s.invalidate_review();
+                    s.ace.composer = (s.ace.composer + 1) % COMPOSERS.len();
+                },
+            ));
+        }
+        if self.ace.engine == 3 {
+            controls = controls.child(self.btn(
                 format!("Task  {}  ›", TASKS[self.ace.task]),
                 "task",
                 None,
@@ -213,9 +264,15 @@ impl LyraStudio {
                     s.ace.task = (s.ace.task + 1) % TASKS.len();
                 },
             ));
-        if self.ace.needs_audio() {
+        }
+        if !local && self.ace.needs_audio() {
+            let name = if self.ace.engine == 3 {
+                "Strength"
+            } else {
+                "Noise"
+            };
             controls = controls.child(self.btn(
-                format!("Strength  {}  ›", STRENGTHS[self.ace.strength]),
+                format!("{name}  {}  ›", STRENGTHS[self.ace.strength]),
                 "strength",
                 None,
                 cx,
@@ -225,39 +282,34 @@ impl LyraStudio {
                 },
             ));
         }
-        controls = controls.child(self.btn(
-            format!("Compute  {}  ›", self.engine_name()),
-            "engine",
-            None,
-            cx,
-            |s, _, _| {
-                s.invalidate_review();
-                s.ace.engine = (s.ace.engine + 1) % ENGINES.len();
-            },
-        ));
-        if !local && !self.busy {
+        if matches!(self.ace.engine, 1 | 3) && !self.busy {
+            let stable = self.ace.engine == 1;
             controls = controls.child(self.btn(
-                "Check Colab",
-                "colab-health",
+                if stable {
+                    "Check Stable Audio"
+                } else {
+                    "Check Colab"
+                },
+                "health",
                 None,
                 cx,
-                |s, _, cx| {
-                    let repo = root();
-                    s.job("Checking Google Colab ACE server…", cx, move || {
-                        let (ok, detail) = v8_bridge::check_colab_health(&repo)?;
-                        let prefix = if ok { "Colab Ready: " } else { "Colab Offline: " };
-                        Ok(Done::Message(format!("{prefix}{detail}")))
+                move |s, _, cx| {
+                    s.job("Checking server · 0 CU", cx, move || {
+                        let (_, detail) = if stable {
+                            v8_bridge::check_stable_audio_health(&root())?
+                        } else {
+                            v8_bridge::check_colab_health(&root())?
+                        };
+                        Ok(Done::Message(detail))
                     });
                 },
             ));
         }
-        controls = controls
-            .child(div().flex_1())
-            .child(m3_caption().child(if local {
-                "Local uses reference, meter and key only"
-            } else {
-                "2-step approval · 0 CU until confirmed"
-            }));
+        controls = controls.child(m3_caption().child(if self.ace.remote() {
+            "0 CU / $0 until confirmed"
+        } else {
+            "Local · 0 CU"
+        }));
         dock = dock
             .child(controls)
             .child(
@@ -266,7 +318,11 @@ impl LyraStudio {
                     .child(input)
                     .when(!self.busy, |d| {
                         d.child(self.btn(
-                            if local { "Run V8" } else { "Review ACE" },
+                            if self.ace.remote() {
+                                "Review Job"
+                            } else {
+                                "Run V8"
+                            },
                             "primary",
                             Some(ICE),
                             cx,
@@ -289,11 +345,11 @@ impl LyraStudio {
                     )
                     .when(!self.busy, |d| {
                         d.child(self.btn(
-                            "Confirm & Send to Colab",
+                            "Confirm & Send",
                             "colab-confirm",
                             Some(M3_SUCCESS),
                             cx,
-                            |s, _, cx| s.dispatch_colab(cx),
+                            |s, _, cx| s.confirm_job(cx),
                         ))
                         .child(self.btn(
                             "Cancel",
@@ -302,7 +358,7 @@ impl LyraStudio {
                             cx,
                             |s, _, _| {
                                 s.ace.review = None;
-                                s.status_line = "Colab dispatch cancelled · 0 CU spent".into();
+                                s.status_line = "Job cancelled · 0 CU / $0 spent".into();
                             },
                         ))
                     }),
@@ -310,8 +366,49 @@ impl LyraStudio {
         }
         dock
     }
+    fn confirm_job(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(reviewed) = self.ace.review.take() else {
+            return;
+        };
+        if !self.ace.remote() || self.review_summary().as_ref() != Ok(&reviewed) {
+            self.status_line = "Settings changed. Review the job again.".into();
+            return;
+        }
+        match self.ace.engine {
+            0 => self.run_v8(cx),
+            1 | 2 => {
+                let req = v8_bridge::V8StableAudioRequest {
+                    guide_audio: self.original.clone(),
+                    out_dir: root()
+                        .join("exports/v8_runs")
+                        .join(output().file_name().unwrap()),
+                    title: self.title.clone(),
+                    mode: if self.ace.engine == 1 {
+                        "colab_medium"
+                    } else {
+                        "api_large"
+                    }
+                    .into(),
+                    prompt: self.text.clone(),
+                    init_noise_level: STRENGTHS[self.ace.strength].parse().unwrap(),
+                    seconds_total: 30.,
+                };
+                self.job("Sending approved Stable Audio job…", cx, move || {
+                    Ok(Done::V8Complete(v8_bridge::run_stable_audio_approved(
+                        &root(),
+                        &req,
+                    )?))
+                });
+            }
+            _ => self.dispatch_colab(cx),
+        }
+    }
+
     fn run_v8(&mut self, cx: &mut Context<Self>) {
-        let Some(ref_wav) = self.paths.first().cloned() else {
+        let Some(ref_wav) = self.original.clone() else {
             self.status_line = "Open reference audio first.".into();
             return;
         };
@@ -328,22 +425,40 @@ impl LyraStudio {
             .unwrap_or(0);
         let out_dir = root().join("exports/v8_runs").join(format!("v8_{ns}"));
         let repo = root();
-        self.job("Recomposing locally…", cx, move || {
-            let req = V8RunRequest {
-                reference_wav: ref_wav,
-                out_dir,
-                title: title_s,
-                // Required by the existing offline bridge and fusion engine.
-                preset_id: "opera_belico".to_string(),
-                target_key: Some(key_s),
-                target_meter: Some(meter_s),
-                target_bpm: None,
-                max_preview_sec: Some(12.0),
-            };
-            Ok(Done::V8Complete(v8_bridge::run_v8_pipeline_offline(
-                &repo, &req,
-            )?))
-        });
+        let composer = PROVIDERS[self.ace.composer];
+        let prompt = self.text.clone();
+        let decoded = self
+            .decoded
+            .as_ref()
+            .map(|study| study.out_dir.join("decoded_notes.json"));
+        self.job(
+            if self.ace.remote() {
+                "Sending approved listening job…"
+            } else {
+                "Recomposing locally…"
+            },
+            cx,
+            move || {
+                let req = V8RunRequest {
+                    reference_wav: ref_wav,
+                    composer: Some(composer.into()),
+                    out_dir,
+                    title: title_s,
+                    // Required by the existing offline bridge and fusion engine.
+                    preset_id: "opera_belico".to_string(),
+                    target_key: Some(key_s),
+                    target_meter: Some(meter_s),
+                    target_bpm: None,
+                    max_preview_sec: Some(12.0),
+                };
+                Ok(Done::V8Complete(v8_bridge::run_v8_composer_approved(
+                    &repo,
+                    &req,
+                    &prompt,
+                    decoded.as_deref(),
+                )?))
+            },
+        );
     }
 
     fn dispatch_colab(&mut self, cx: &mut Context<Self>) {
@@ -351,7 +466,7 @@ impl LyraStudio {
             return;
         }
         let ref_audio = if self.ace.needs_audio() {
-            let Some(p) = self.paths.first().cloned() else {
+            let Some(p) = self.original.clone() else {
                 self.status_line = "Open reference audio first.".into();
                 return;
             };
@@ -373,25 +488,31 @@ impl LyraStudio {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let out_dir = root().join("exports/v8_runs").join(format!("v8_colab_{ns}"));
+        let out_dir = root()
+            .join("exports/v8_runs")
+            .join(format!("v8_colab_{ns}"));
         let repo = root();
         self.ace.review = None;
-        self.job("Dispatching approved ACE-Step job to Colab…", cx, move || {
-            let req = V8ColabRequest {
-                reference_audio: ref_audio,
-                out_dir,
-                title: title_s,
-                task_type,
-                prompt: prompt_s,
-                strength,
-                target_meter: meter_s,
-                target_key: key_s,
-                target_bpm: None,
-            };
-            Ok(Done::V8Complete(v8_bridge::run_v8_colab_approved(
-                &repo, &req,
-            )?))
-        });
+        self.job(
+            "Dispatching approved ACE-Step job to Colab…",
+            cx,
+            move || {
+                let req = V8ColabRequest {
+                    reference_audio: ref_audio,
+                    out_dir,
+                    title: title_s,
+                    task_type,
+                    prompt: prompt_s,
+                    strength,
+                    target_meter: meter_s,
+                    target_key: key_s,
+                    target_bpm: None,
+                };
+                Ok(Done::V8Complete(v8_bridge::run_v8_colab_approved(
+                    &repo, &req,
+                )?))
+            },
+        );
     }
 
     fn v8_dashboard(&self, run: &V8RunSummary, cx: &Context<Self>) -> gpui::Div {
@@ -467,6 +588,7 @@ impl LyraStudio {
                     let dir = dir.clone();
                     s.job("Approving V8 hook atomically…", cx, move || {
                         v8_bridge::approve_v8_hook_atomic(&dir)?;
+                        let _ = v8_bridge::record_v8_approval(&root(), &dir);
                         Ok(Done::V8Approved(v8_bridge::load_v8_run_summary(&dir)?))
                     });
                 }),
@@ -499,7 +621,14 @@ impl LyraStudio {
             .gap_1()
             .child(
                 row()
-                    .child(label("6-Axis Hit Verifier", ICE))
+                    .child(label(
+                        if run.axis_scores.is_empty() {
+                            "Audio checks"
+                        } else {
+                            "6-Axis Hit Verifier"
+                        },
+                        ICE,
+                    ))
                     .child(m3_body().flex_1().truncate().child(run.title.clone()))
                     .child(gate),
             )
@@ -700,17 +829,16 @@ impl Score {
         score
     }
 }
+pub(super) fn verification_label(run: &V8RunSummary) -> String {
+    let status = if run.passed { "PASS" } else { "CHECK" };
+    if run.axis_scores.is_empty() {
+        return status.into();
+    }
+    format!("{status} · {:.1}/100", run.overall_score)
+}
 fn score_chip(run: &V8RunSummary) -> gpui::Div {
     m3_chip(
-        format!(
-            "{} · {}/100",
-            if run.passed { "PASS" } else { "CHECK" },
-            if run.overall_score.fract() == 0.0 {
-                format!("{:.0}", run.overall_score)
-            } else {
-                format!("{:.1}", run.overall_score)
-            }
-        ),
+        verification_label(run),
         if run.passed { M3_SUCCESS } else { M3_WARNING },
         M3_OUTLINE,
     )
@@ -747,9 +875,40 @@ mod tests {
     }
 
     #[test]
+    fn remote_routes_require_review_and_identify_audio() {
+        assert!(!AceSettings::default().remote());
+        for (engine, composer) in [(0, 1), (0, 2), (1, 0), (2, 0), (3, 0)] {
+            let settings = AceSettings {
+                engine,
+                composer,
+                ..Default::default()
+            };
+            assert!(settings.remote());
+            assert!(settings.summary(None, "4/4", "C", "strings").is_err());
+            let summary = settings
+                .summary(Some("guide.wav"), "4/4", "C", "strings")
+                .unwrap();
+            assert!(summary.contains("guide.wav") && summary.contains("strings"));
+            assert!(summary.contains(if engine == 0 {
+                COMPOSERS[composer]
+            } else {
+                ENGINES[engine]
+            }));
+            if matches!(engine, 1 | 2) {
+                assert!(
+                    settings
+                        .summary(Some("guide.wav"), "4/4", "C", " ")
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn remote_review_includes_selected_parameters() {
         let settings = AceSettings {
-            engine: 1,
+            engine: 3,
+            composer: 0,
             task: 2,
             strength: 2,
             review: None,
@@ -759,7 +918,7 @@ mod tests {
             .summary(Some("take.wav"), "5/8", "G Major", "strings")
             .unwrap();
         for expected in [
-            "ACE-Step 1.5 XL · Colab L4",
+            "ACE-Step 1.5 XL · Colab",
             "Repaint",
             "0.80",
             "take.wav",
@@ -774,7 +933,7 @@ mod tests {
     #[test]
     fn text_to_music_requires_prompt_and_omits_reference_and_strength() {
         let settings = AceSettings {
-            engine: 2,
+            engine: 3,
             task: 3,
             ..Default::default()
         };
@@ -782,7 +941,7 @@ mod tests {
         let summary = settings
             .summary(Some("old.wav"), "3/4", "E Minor", "piano")
             .unwrap();
-        assert!(summary.contains("A100") && summary.contains("Text2Music"));
+        assert!(summary.contains("Colab") && summary.contains("Text2Music"));
         assert!(!summary.contains("old.wav") && !summary.contains("Strength"));
     }
 }

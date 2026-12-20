@@ -106,3 +106,32 @@ def harvest_golden_bars(wav_path, start_bar, end_bar, bpm, out_dir, beats_per_ba
         if path.read_bytes() != raw:
             raise ValueError("Existing vault file differs")
     return path
+
+
+def record_hook_approval(run_dir, ledger):
+    """A hook approval conveys neither dataset rights nor a winner selection."""
+    folder = Path(run_dir)
+    graph = json.loads((folder/"session_graph.json").read_text(encoding="utf8"))
+    if graph.get("hook_approved_by_human") is not True:
+        return False
+    manifest = folder/"run_manifest_v8.json"
+    run = json.loads(manifest.read_text(encoding="utf8"))
+    verification = run.get("verification", {})
+    audio = folder/(run.get("artifacts", {}).get("preview_wav") or "preview_v8.wav")
+    signature = run.get("sound_signature") or verification.get("audio_metrics", {}).get("sound_signature")
+    if not signature and audio.is_file():
+        from decode_engine_v8 import _load, sound_signature
+        signature = sound_signature(_load(audio))
+    row = dict(run_id=folder.name, manifest_path=str(manifest.resolve()), verdict="hook_approved",
+               rights_cleared=False, title=run.get("title"), score=verification.get("overall_score"),
+               key=graph.get("keyscale"), meter=graph.get("timesignature"), sound_signature=signature)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a+", encoding="utf8") as stream:
+        stream.seek(0)
+        for line in stream:
+            if line.strip():
+                prior = json.loads(line)
+                if prior.get("manifest_path") == row["manifest_path"] and prior.get("verdict") == row["verdict"]:
+                    return False
+        stream.write(json.dumps(row, allow_nan=False) + "\n")
+    return True

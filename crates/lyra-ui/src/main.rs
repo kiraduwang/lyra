@@ -8,7 +8,7 @@ use gpui::{
     Window, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
 };
 use lyra_audio::WasapiWavPlayer;
-use lyra_backend::v8_bridge::{self, V8ColabRequest, V8RunRequest, V8RunSummary};
+use lyra_backend::v8_bridge::{self, V8ColabRequest, V8DecodeSummary, V8RunRequest, V8RunSummary};
 use serde_json::{Value, json};
 use session::{output, root};
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
@@ -77,7 +77,17 @@ fn gains(stems: &[StemChannel]) -> Vec<f32> {
         })
         .collect()
 }
+fn select_pass(tracks: &mut [StemChannel], roles: &[&str]) {
+    for track in tracks {
+        track.solo = roles.contains(&track.name.as_str());
+        if track.solo {
+            track.mute = false;
+        }
+    }
+}
+
 enum Done {
+    Decoded(V8DecodeSummary, Vec<Vec<[f32; 2]>>, u32),
     Imported(String, Option<Value>),
     Loaded(session::Session, bool),
     Message(String),
@@ -93,6 +103,9 @@ struct LyraStudio {
     playing: bool,
     loop_on: bool,
     tick_running: bool,
+    decoded: Option<V8DecodeSummary>,
+    original: Option<PathBuf>,
+    half_speed: bool,
     player: Option<WasapiWavPlayer>,
     stems: Vec<StemChannel>,
     title: String,
@@ -133,6 +146,9 @@ impl LyraStudio {
             playing: false,
             loop_on: false,
             tick_running: false,
+            decoded: None,
+            original: None,
+            half_speed: false,
             player: None,
             stems: vec![],
             title: "New session".into(),
@@ -188,7 +204,34 @@ impl LyraStudio {
         self.status_line = msg.to_owned().into();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { task() }).await;
+            let (result, decoded) = cx
+                .background_executor()
+                .spawn(async move {
+                    match task() {
+                        Ok(Done::Decoded(summary, pcm, rate)) => {
+                            let paths: Vec<_> =
+                                summary.stems.iter().map(|(_, p)| p.clone()).collect();
+                            let names =
+                                summary.stems.iter().map(|(name, _)| name.clone()).collect();
+                            let info = json!({"bpm":summary.bpm});
+                            let visual = Arc::new(viz::Data::build(info, &paths, &pcm, &[]));
+                            let bank = session::Session {
+                                paths,
+                                names,
+                                pcm,
+                                rate,
+                                visual,
+                                dir: summary.out_dir.clone(),
+                                title: String::new(),
+                                reference: vec![],
+                                notes: vec![],
+                            };
+                            (Ok(Done::Loaded(bank, false)), Some(summary))
+                        }
+                        other => (other, None),
+                    }
+                })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
                 match result {
@@ -236,6 +279,7 @@ impl LyraStudio {
                             s.status_line = "Preview cancelled.".into();
                         }
                     }
+                    Ok(Done::Decoded(..)) => unreachable!("prepared on worker"),
                     Ok(Done::Loaded(bank, mix)) => {
                         s.stop_preview();
                         let tracks = bank
@@ -248,7 +292,6 @@ impl LyraStudio {
                                 mute: false,
                             })
                             .collect();
-                        s.player = None;
                         match WasapiWavPlayer::comparison(
                             bank.pcm,
                             bank.rate,
@@ -266,7 +309,12 @@ impl LyraStudio {
                                 s.notes = bank.notes;
                                 s.dir = bank.dir;
                                 s.paths = bank.paths;
-                                s.title = bank.title;
+                                s.half_speed = false;
+                                s.decoded = decoded;
+                                if s.decoded.is_none() {
+                                    s.title = bank.title;
+                                    s.original = s.paths.first().cloned();
+                                }
                                 s.mark = None;
                                 s.show_notes = false;
                                 if let Ok(data) = fs::read(s.dir.join("mix.json"))
@@ -309,7 +357,14 @@ impl LyraStudio {
                                         p.seek_fraction(start as f32 / p.position_secs().1)
                                     }
                                 }
-                                if std::env::var_os("LYRA_AUDITION").is_none()
+                                if let Some(study) = &s.decoded {
+                                    s.status_line = if study.separation_mode == "mix_fallback" {
+                                        "Mix only · Check LYRA_MODELS for six-stem separation"
+                                            .into()
+                                    } else {
+                                        "Six stems ready · Reconstruction MIDI saved".into()
+                                    };
+                                } else if std::env::var_os("LYRA_AUDITION").is_none()
                                     && let Some(n) = s.dir.file_name()
                                 {
                                     let _ = fs::write(
@@ -329,16 +384,11 @@ impl LyraStudio {
                     }
                     Ok(Done::Message(t)) => s.status_line = t.into(),
                     Ok(Done::V8Complete(summary)) => {
-                        let score = summary.overall_score;
-                        let passed = summary.passed;
+                        let status = v8_view::verification_label(&summary);
                         s.show_v8_run(Some(summary));
                         s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
                         s.mode = StudioMode::Studio;
-                        s.status_line = format!(
-                            "Lyra V8 complete (0 CU) · Score {score:.1}/100 · {}",
-                            if passed { "PASS" } else { "CHECK" }
-                        )
-                        .into();
+                        s.status_line = format!("Lyra V9 complete · {status}").into();
                     }
                     Ok(Done::V8Approved(summary)) => {
                         if s.v8_summary
@@ -378,6 +428,9 @@ impl LyraStudio {
         self.scope = Default::default();
         self.stems.clear();
         self.paths.clear();
+        self.original = None;
+        self.decoded = None;
+        self.half_speed = false;
         self.dir = PathBuf::new();
         self.title = "New session".into();
         self.notes.clear();
@@ -408,10 +461,13 @@ impl LyraStudio {
         } else {
             format!("{} recordings", paths.len())
         };
-        let metadata: Value = fs::read(self.dir.join("session.json"))
+        let mut metadata: Value = fs::read(self.dir.join("session.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        if op == "export" && self.decoded.is_some() {
+            metadata = json!({"names": self.stems.iter().map(|t| &t.name).collect::<Vec<_>>(), "bpm":self.visual.bpm});
+        }
         let job = json!({"op":op,"names":metadata["names"],"bpm":metadata["bpm"],"regions":metadata["regions"].as_array().cloned().unwrap_or_default(),"paths":paths,"out":output(),"title":if op=="split"{&self.title}else{&title},"gains":gains(&self.stems),"target":if self.club{-9}else{-14}});
         self.job(
             match op {
@@ -735,7 +791,7 @@ impl LyraStudio {
             .px_3()
             .h(px(40.))
             .bg(rgb(M3_SURFACE_1))
-            .child(label("LYRA  V8", ICE).font_weight(gpui::FontWeight::BOLD))
+            .child(label("LYRA  V9", ICE).font_weight(gpui::FontWeight::BOLD))
             .child(m3_body().truncate().flex_1().child(self.title.clone()));
         if !self.busy {
             head = head.child(self.btn("Open audio", "open", None, cx, |_, _, cx| {
@@ -752,6 +808,23 @@ impl LyraStudio {
                 })
                 .detach();
             }));
+            if let Some(source) = self.original.clone() {
+                head = head.child(
+                    self.btn("Decode", "decode", Some(ICE), cx, move |s, _, cx| {
+                        let source = source.clone();
+                        s.invalidate_review();
+                        s.job("Decoding locally…", cx, move || {
+                            let summary =
+                                v8_bridge::decode_song_offline(&root(), &source, &output())?;
+                            let paths: Vec<_> =
+                                summary.stems.iter().map(|(_, p)| p.clone()).collect();
+                            let rate = WasapiWavPlayer::output_rate()?;
+                            let pcm = WasapiWavPlayer::decode_tracks(&paths, rate)?;
+                            Ok(Done::Decoded(summary, pcm, rate))
+                        });
+                    }),
+                );
+            }
             if !self.paths.is_empty() {
                 head =
                     head.child(
@@ -862,12 +935,92 @@ impl LyraStudio {
             )),
         )
     }
+    fn study_bar(&self, study: &V8DecodeSummary, cx: &Context<Self>) -> gpui::Div {
+        let chords = study
+            .bar_chords
+            .iter()
+            .take(16)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("  |  ");
+        let mut passes = row().gap_1().flex_wrap();
+        if study.separation_mode == "htdemucs_6s" {
+            for (name, roles) in [
+                ("Low + Attacks", &["Bass", "Drums"][..]),
+                ("Accompaniment", &["Guitar", "Piano", "Other"][..]),
+                ("Vocals", &["Vocals"][..]),
+                ("All Stems", &[][..]),
+            ] {
+                let selected = self
+                    .stems
+                    .iter()
+                    .all(|t| t.solo == roles.contains(&t.name.as_str()));
+                passes = passes.child(self.btn(
+                    name,
+                    name,
+                    selected.then_some(ICE),
+                    cx,
+                    move |s, _, _| {
+                        s.stop_preview();
+                        select_pass(&mut s.stems, roles);
+                        s.sync();
+                    },
+                ));
+            }
+        } else {
+            passes = passes.child(label("Mix only", M3_WARNING));
+        }
+        passes = passes.child(self.btn(
+            "0.5× Half-Speed",
+            "half",
+            self.half_speed.then_some(ICE),
+            cx,
+            |s, _, _| {
+                s.stop_preview();
+                s.half_speed = !s.half_speed;
+                if let Some(player) = &s.player {
+                    player.set_half_speed(s.half_speed);
+                }
+            },
+        ));
+        col()
+            .px_3()
+            .py_1()
+            .gap_1()
+            .flex_shrink_0()
+            .bg(rgb(M3_SURFACE_1))
+            .child(
+                row()
+                    .child(label(
+                        format!("{:.1} BPM · {} · {}", study.bpm, study.key, study.meter),
+                        ICE,
+                    ))
+                    .child(m3_body().flex_1().truncate().child(chords)),
+            )
+            .child(
+                row()
+                    .child(passes)
+                    .child(m3_caption().flex_1().truncate().child(format!(
+                        "Sound Signature · {}",
+                        study.prompt_tags.join(" · ")
+                    ))),
+            )
+    }
+
     fn arrangement(&self, cx: &Context<Self>) -> gpui::Div {
         let studio = self.mode == StudioMode::Studio;
         let run = self.v8_summary.as_ref().filter(|_| studio);
         let (now, end) = self.player.as_ref().map_or((0., 0.), |p| p.position_secs());
         let pos = self.player.as_ref().map_or(0., |p| p.progress());
-        let beats = [3., 3., 4., 2.5, 3.5][self.v8_meter_idx];
+        let beats = self
+            .decoded
+            .as_ref()
+            .and_then(|study| {
+                let (num, den) = study.meter.split_once('/')?;
+                Some(num.parse::<f32>().ok()? * 4. / den.parse::<f32>().ok()?)
+            })
+            .filter(|beats| beats.is_finite() && *beats > 0.)
+            .unwrap_or([3., 3., 4., 2.5, 3.5][self.v8_meter_idx]);
         let bars = run
             .and_then(|r| r.sections.iter().map(|s| s.end_bar).max())
             .filter(|n| *n > 0)
@@ -922,7 +1075,7 @@ impl LyraStudio {
         for (i, t) in self.stems.iter().enumerate() {
             body = body.child(self.track(
                 i,
-                if studio && i == 0 {
+                if studio && i == 0 && self.decoded.is_none() {
                     "Reference"
                 } else {
                     &t.name
@@ -932,7 +1085,7 @@ impl LyraStudio {
                 cx,
             ));
         }
-        if studio {
+        if studio && (self.decoded.is_none() || run.is_some()) {
             body = body.child(self.score_lanes(run, bars));
         }
         if !studio && !self.stems.is_empty() && self.analysis {
@@ -1281,6 +1434,9 @@ impl Render for LyraStudio {
             }))
             .child(self.render_titlebar(cx))
             .child(self.toolbar(cx))
+            .when_some(self.decoded.as_ref(), |d, study| {
+                d.child(self.study_bar(study, cx))
+            })
             .child(
                 div()
                     .id(("arrangement", self.mode as usize))
@@ -1395,6 +1551,28 @@ fn render_job(file: PathBuf) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn study_solos_switch_live_without_resetting_faders() {
+        let mut tracks =
+            ["Vocals", "Guitar", "Bass", "Drums", "Piano", "Other"].map(|name| StemChannel {
+                name: name.into(),
+                db: 0.,
+                mute: false,
+                solo: false,
+            });
+        tracks[2].mute = true;
+        tracks[0].db = -6.;
+        select_pass(&mut tracks, &["Bass", "Drums"]);
+        assert_eq!(gains(&tracks), [0., 0., 1., 1., 0., 0.]);
+        select_pass(&mut tracks, &["Guitar", "Piano", "Other"]);
+        assert_eq!(gains(&tracks), [0., 1., 0., 0., 1., 1.]);
+        select_pass(&mut tracks, &["Vocals"]);
+        assert_eq!(gains(&tracks)[1..], [0.; 5]);
+        select_pass(&mut tracks, &[]);
+        assert_eq!(gains(&tracks)[1..], [1.; 5]);
+        assert_eq!(tracks[0].db, -6.);
+    }
+
     #[test]
     fn mute_and_solo_drive_the_bus() {
         let ch = StemChannel {
