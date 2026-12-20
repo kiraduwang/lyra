@@ -1,8 +1,8 @@
-# Lyra V9.1 — Native Rust GPUI Studio & Unified Hybrid Audio Pipeline
+# Lyra V9.1 — Native Rust Pro-DAW & Unified Hybrid Audio Studio
 
-![Lyra V9.1 Studio — Live 6-Stem Decode, Bar Chord Ruler & Pro-DAW Arrangement](docs/assets/lyra-v9.1-studio.jpg)
+![Lyra V9.1 — Logic Pro-Inspired Native Rust DAW with Live 6-Stem Decode & Bar Chord Ruler](docs/assets/lyra-v9.1-studio.jpg)
 
-> **Lyra V9.1** is a **native Rust GPUI 0.3 Pro-DAW Studio** wired directly to a unified, OPSEC-hardened hybrid audio pipeline: **6-Stem Decode & Audio-to-MIDI**, **Live In-App Reconstruction Lab** (`0.5× Half-Speed`, live pass soloing, bar-by-bar chord ruler), **Stem-Aware Song Dissection**, **Lyra's Soul V9 (strict audio-token-only AI composer gate)**, **Lyria 4 (`v1beta/interactions` API + 0-CU Blueprint)**, **Stable Audio 3.0 Medium (Colab) & Large (API)**, **ACE-Step 1.5 XL (Colab)**, **Audio DNA & 6-Axis Fail-Closed Verifier**, and **REAPER VST3 Stem Rendering**.
+> **Lyra V9.1** is a **Logic Pro-inspired native Rust GPUI 0.3 desktop DAW** engineered for modern hybrid music production: **6-stem separation & MIDI reconstruction (`Decode`)**, an interactive **in-app Reconstruction Lab** (`0.5× Half-Speed`, live pass soloing, bar-by-bar chord ruler, Sound Signature DNA), **audio-native AI composition (`Lyra's Soul V9`)**, pluggable **Lyria 4 / Stable Audio 3.0 / ACE-Step 1.5 XL** rendering, **Audio DNA & 6-Axis verification**, and **REAPER VST3 stem export** — all OPSEC-hardened with zero secrets in git.
 
 *(The legacy Lyra V7 milestone is preserved on git tag `lyra-v7-archive`.)*
 
