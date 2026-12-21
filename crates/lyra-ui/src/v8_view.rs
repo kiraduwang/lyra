@@ -216,16 +216,24 @@ impl LyraStudio {
                 }))
             })
     }
-    pub(super) fn v8_workspace(&self, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn v8_workspace(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let local = self.ace.engine == 0;
         let mut prompt = self.text.clone();
         if prompt.is_empty() {
             prompt = "Describe the arrangement, instruments and mood…".into();
-        } else if !self.select_all {
+        } else if !self.select_all && self.prompt_focus.is_focused(window) {
             prompt.insert(char_to_byte(&prompt, self.cursor), '│');
         }
         let input = m3_body()
             .id("brief")
+            .track_focus(&self.prompt_focus)
+            .on_mouse_down_out(cx.listener(|s, _, w, cx| {
+                if s.prompt_focus.is_focused(w) {
+                    s.select_all = false;
+                    w.focus(&s.focus, cx);
+                    cx.notify();
+                }
+            }))
             .flex_1()
             .min_w_0()
             .h(px(38.))
@@ -247,7 +255,7 @@ impl LyraStudio {
             .on_click(cx.listener(|s, _, w, cx| {
                 s.cursor = s.text.chars().count();
                 s.select_all = false;
-                w.focus(&s.focus, cx);
+                w.focus(&s.prompt_focus, cx);
                 cx.notify();
             }));
 
@@ -349,24 +357,20 @@ impl LyraStudio {
                                 let meter = V8_METERS[s.v8_meter_idx % V8_METERS.len()].to_string();
                                 let key = V8_KEYS[s.v8_key_idx % V8_KEYS.len()].to_string();
                                 let prompt = s.text.clone();
-                                let out_dir = repo
-                                    .join("exports/v8_runs")
-                                    .join(output().file_name().unwrap());
+                                let out_dir = session::v8_output();
                                 s.job("Building 0-CU Lyria 4 blueprint…", cx, move || {
-                                    let (path, _) = v8_bridge::generate_lyria_blueprint_offline(
-                                        &repo,
-                                        ref_p.as_deref(),
-                                        dec_dir.as_deref(),
-                                        &out_dir,
-                                        &prompt,
-                                        &meter,
-                                        &key,
+                                    let req = v8_bridge::V8LyriaBlueprintRequest {
+                                        reference: ref_p.as_deref(),
+                                        decoded_dir: dec_dir.as_deref(),
+                                        out_dir: &out_dir,
+                                        prompt: &prompt,
+                                        meter: &meter,
+                                        key: &key,
                                         bpm,
-                                    )?;
-                                    Ok(Done::Message(format!(
-                                        "Lyria 4 blueprint saved (0 CU): {}",
-                                        path.display()
-                                    )))
+                                    };
+                                    let (path, text) =
+                                        v8_bridge::generate_lyria_blueprint_offline(&repo, &req)?;
+                                    Ok(Done::Blueprint(path, text))
                                 });
                             },
                         ))
@@ -435,9 +439,7 @@ impl LyraStudio {
             1 | 2 => {
                 let req = v8_bridge::V8StableAudioRequest {
                     guide_audio: self.original.clone(),
-                    out_dir: root()
-                        .join("exports/v8_runs")
-                        .join(output().file_name().unwrap()),
+                    out_dir: session::v8_output(),
                     title: self.title.clone(),
                     mode: if self.ace.engine == 1 {
                         "colab_medium"
@@ -446,7 +448,7 @@ impl LyraStudio {
                     }
                     .into(),
                     prompt: self.text.clone(),
-                    init_noise_level: STRENGTHS[self.ace.strength].parse().unwrap(),
+                    init_noise_level: STRENGTHS[self.ace.strength].parse().unwrap_or(0.65),
                     seconds_total: 30.,
                 };
                 self.job("Sending approved Stable Audio job…", cx, move || {
@@ -466,9 +468,7 @@ impl LyraStudio {
                 });
                 let req = v8_bridge::V8LyriaRequest {
                     prompt: self.text.clone(),
-                    out_dir: root()
-                        .join("exports/v8_runs")
-                        .join(output().file_name().unwrap()),
+                    out_dir: session::v8_output(),
                     title: self.title.clone(),
                     reference: self.original.clone(),
                     decoded_dir: self.decoded.as_ref().map(|d| d.out_dir.clone()),
@@ -665,7 +665,18 @@ impl LyraStudio {
     }
 
     fn v8_dashboard(&self, run: &V8RunSummary, cx: &Context<Self>) -> gpui::Div {
-        let mut gate = row().gap_1().flex_shrink_0().child(score_chip(run));
+        let dir = run.run_dir.clone();
+        let preview = run.preview_wav.clone();
+        let mut gate = row()
+            .gap_1()
+            .flex_wrap()
+            .flex_shrink_0()
+            .child(score_chip(run))
+            .child(
+                self.btn("Open Folder", "v8-open-folder", None, cx, move |_, _, _| {
+                    open_in_explorer(preview.as_deref().filter(|p| p.is_file()).unwrap_or(&dir));
+                }),
+            );
         if let Some(path) = run.preview_wav.clone() {
             if !self.busy && !self.stems.is_empty() {
                 gate = gate.child(self.preview_action(path, run.run_dir.clone(), cx));
@@ -966,13 +977,15 @@ impl Score {
         (width > 0.).then(|| i as f32 + ((time - self.anchors[i]) / width) as f32)
     }
     fn build(data: &Value) -> Self {
-        let mut score = Self::default();
-        score.anchors = data["session_graph"]["bar_anchors_sec"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_f64)
-            .collect();
+        let mut score = Self {
+            anchors: data["session_graph"]["bar_anchors_sec"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_f64)
+                .collect(),
+            ..Self::default()
+        };
         for (i, key) in ["bass", "rhythm_guitar", "choir_brass"].iter().enumerate() {
             let notes = data["tracks"][key]["notes"]
                 .as_array()

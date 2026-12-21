@@ -24,7 +24,11 @@ pub(super) fn arrangement_grid(bars: u32, studio: bool) -> gpui::Div {
                 .h_full()
                 .border_l_1()
                 .border_color(rgb(M3_OUTLINE_SOFT))
-                .bg(rgb(if n / step % 2 == 0 { M3_BG } else { 0x151922 })),
+                .bg(rgb(if (n / step).is_multiple_of(2) {
+                    M3_BG
+                } else {
+                    0x151922
+                })),
         );
         ruler = ruler.child(
             m3_caption()

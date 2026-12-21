@@ -11,10 +11,8 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VITAL_VST3_LINE: &str =
-    r#"<VST "VST3i: Vital (Vital Audio)" Vital.vst3 0 "" 1854596000{56535456697461766974616C00000000} """#;
-pub const SFIZZ_VST3_LINE: &str =
-    r#"<VST "VST3i: sfizz (SFZTools)" sfizz.vst3 0 "" 1110523426{E8FAB71815ED46E38B5983101E12993F} """#;
+pub const VITAL_VST3_LINE: &str = r#"<VST "VST3i: Vital (Vital Audio)" Vital.vst3 0 "" 1854596000{56535456697461766974616C00000000} """#;
+pub const SFIZZ_VST3_LINE: &str = r#"<VST "VST3i: sfizz (SFZTools)" sfizz.vst3 0 "" 1110523426{E8FAB71815ED46E38B5983101E12993F} """#;
 
 const SFIZZ_STATE_SUFFIX: [u8; 77] = [
     0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
@@ -166,7 +164,10 @@ pub struct ScoreProject {
 
 /// Validate musical bounds and permanently block grain-chopped stem resampling slop.
 pub fn validate_score_project(project: &ScoreProject) -> Result<()> {
-    ensure!(!project.title.trim().is_empty(), "score title cannot be empty");
+    ensure!(
+        !project.title.trim().is_empty(),
+        "score title cannot be empty"
+    );
     ensure!(
         (40.0..=220.0).contains(&project.bpm),
         "BPM {} out of valid musical range 40..=220",
@@ -183,7 +184,10 @@ pub fn validate_score_project(project: &ScoreProject) -> Result<()> {
     );
 
     for trk in &project.midi_tracks {
-        ensure!(!trk.name.trim().is_empty(), "MIDI track name cannot be empty");
+        ensure!(
+            !trk.name.trim().is_empty(),
+            "MIDI track name cannot be empty"
+        );
         ensure!(
             (-60.0..=12.0).contains(&trk.gain_db),
             "MIDI track {} gain_db {} out of range",
@@ -213,7 +217,10 @@ pub fn validate_score_project(project: &ScoreProject) -> Result<()> {
     }
 
     for trk in &project.stem_tracks {
-        ensure!(!trk.name.trim().is_empty(), "stem track name cannot be empty");
+        ensure!(
+            !trk.name.trim().is_empty(),
+            "stem track name cannot be empty"
+        );
         for p in &trk.placements {
             ensure!(
                 p.at_bar >= 0.0 && p.source_start_secs >= 0.0,
@@ -431,16 +438,21 @@ pub fn build_reaper_rpp(
                 .ok_or_else(|| anyhow::anyhow!("missing sfz_path for track {}", trk.name))?;
             encode_sfizz_vst3_block(sfz_path)?
         } else {
-            let vital_json = vital_json_by_track
-                .get(&trk.name)
-                .ok_or_else(|| anyhow::anyhow!("missing Vital JSON preset for track {}", trk.name))?;
+            let vital_json = vital_json_by_track.get(&trk.name).ok_or_else(|| {
+                anyhow::anyhow!("missing Vital JSON preset for track {}", trk.name)
+            })?;
             encode_vital_vst3_block(vital_json)?
         };
 
         rpp.push_str("  <TRACK\n");
         rpp.push_str(&format!("    NAME \"{}\"\n", sanitize_rpp_label(&trk.name)));
-        rpp.push_str(&format!("    VOLPAN {:.5} {:.4} -1 -1 1\n", gain_lin, trk.pan));
-        rpp.push_str("    <FXCHAIN\n      SHOW 0\n      LASTSEL 0\n      DOCKED 0\n      BYPASS 0 0 0\n");
+        rpp.push_str(&format!(
+            "    VOLPAN {:.5} {:.4} -1 -1 1\n",
+            gain_lin, trk.pan
+        ));
+        rpp.push_str(
+            "    <FXCHAIN\n      SHOW 0\n      LASTSEL 0\n      DOCKED 0\n      BYPASS 0 0 0\n",
+        );
         rpp.push_str(&vst_block);
         rpp.push_str("    >\n");
 
@@ -448,7 +460,9 @@ pub fn build_reaper_rpp(
         let mut events: Vec<(u64, u8, u8, u8)> = Vec::with_capacity(trk.notes.len() * 2);
         for n in &trk.notes {
             let start_tick = (n.step * 240.0).round() as u64;
-            let end_tick = ((n.step + n.duration_steps) * 240.0).round().max((start_tick + 20) as f64) as u64;
+            let end_tick = ((n.step + n.duration_steps) * 240.0)
+                .round()
+                .max((start_tick + 20) as f64) as u64;
             events.push((start_tick, 0x90, n.pitch, n.velocity));
             events.push((end_tick, 0x80, n.pitch, 0));
         }
@@ -462,7 +476,9 @@ pub fn build_reaper_rpp(
         for (tick, status, d1, d2) in events {
             let delta = tick.saturating_sub(prev_tick);
             prev_tick = tick;
-            rpp.push_str(&format!("        E {delta} {status:02x} {d1:02x} {d2:02x}\n"));
+            rpp.push_str(&format!(
+                "        E {delta} {status:02x} {d1:02x} {d2:02x}\n"
+            ));
         }
         let end_tick = ((project.bars as u64) * 4 * 960).saturating_sub(prev_tick);
         rpp.push_str(&format!("        E {end_tick} b0 7b 00\n"));
@@ -474,7 +490,10 @@ pub fn build_reaper_rpp(
         let gain_lin = 10f32.powf(trk.gain_db / 20.0);
         rpp.push_str("  <TRACK\n");
         rpp.push_str(&format!("    NAME \"{}\"\n", sanitize_rpp_label(&trk.name)));
-        rpp.push_str(&format!("    VOLPAN {:.5} {:.4} -1 -1 1\n", gain_lin, trk.pan));
+        rpp.push_str(&format!(
+            "    VOLPAN {:.5} {:.4} -1 -1 1\n",
+            gain_lin, trk.pan
+        ));
         for p in &trk.placements {
             let item_gain = 10f32.powf(p.gain_db / 20.0);
             rpp.push_str("    <ITEM\n");
@@ -483,9 +502,15 @@ pub fn build_reaper_rpp(
             rpp.push_str(&format!("      SOFFS {:.5}\n", p.source_start_secs));
             rpp.push_str(&format!("      VOLPAN {:.5} 0 1 -1\n", item_gain));
             rpp.push_str(&format!("      FADEIN 1 {:.4} 0 1 0 0 0\n", p.fade_in_secs));
-            rpp.push_str(&format!("      FADEOUT 1 {:.4} 0 1 0 0 0\n", p.fade_out_secs));
+            rpp.push_str(&format!(
+                "      FADEOUT 1 {:.4} 0 1 0 0 0\n",
+                p.fade_out_secs
+            ));
             if p.pitch_semitones.abs() > 1e-4 {
-                rpp.push_str(&format!("      PLAYRATE 1 1 {:.4} -1 0 0.0025\n", p.pitch_semitones));
+                rpp.push_str(&format!(
+                    "      PLAYRATE 1 1 {:.4} -1 0 0.0025\n",
+                    p.pitch_semitones
+                ));
             }
             rpp.push_str("      <SOURCE WAVE\n");
             rpp.push_str(&format!("        FILE \"{}\"\n", trk.source_wav));
@@ -614,6 +639,9 @@ mod tests {
 
         let roundtrip: ScoreProject =
             serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
-        assert_eq!(roundtrip.reference_anchor.as_deref(), Some("louis_guiabern"));
+        assert_eq!(
+            roundtrip.reference_anchor.as_deref(),
+            Some("louis_guiabern")
+        );
     }
 }

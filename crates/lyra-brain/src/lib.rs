@@ -45,13 +45,27 @@ pub fn blend_brains(a: &GenreBrain, b: &GenreBrain, alpha: f32) -> GenreBrain {
         stem_target_db.insert(k.clone(), va * (1.0 - t) + vb * t);
     }
     GenreBrain {
-        name: format!("{} ({:.0}%) + {} ({:.0}%)", a.name, (1.0 - t) * 100.0, b.name, t * 100.0),
+        name: format!(
+            "{} ({:.0}%) + {} ({:.0}%)",
+            a.name,
+            (1.0 - t) * 100.0,
+            b.name,
+            t * 100.0
+        ),
         avg_bpm: a.avg_bpm * (1.0 - t) + b.avg_bpm * t,
-        preferred_key: if t < 0.5 { a.preferred_key.clone() } else { b.preferred_key.clone() },
+        preferred_key: if t < 0.5 {
+            a.preferred_key.clone()
+        } else {
+            b.preferred_key.clone()
+        },
         target_lufs: a.target_lufs * (1.0 - t) + b.target_lufs * t,
         stereo_width: a.stereo_width * (1.0 - t) + b.stereo_width * t,
         swing_amount: a.swing_amount * (1.0 - t) + b.swing_amount * t,
         stem_target_db,
-        signature_chords: if t < 0.5 { a.signature_chords.clone() } else { b.signature_chords.clone() },
+        signature_chords: if t < 0.5 {
+            a.signature_chords.clone()
+        } else {
+            b.signature_chords.clone()
+        },
     }
 }

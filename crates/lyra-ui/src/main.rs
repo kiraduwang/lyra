@@ -11,7 +11,12 @@ use lyra_audio::WasapiWavPlayer;
 use lyra_backend::v8_bridge::{self, V8ColabRequest, V8DecodeSummary, V8RunRequest, V8RunSummary};
 use serde_json::{Value, json};
 use session::{output, root};
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use theme_m3::*;
 const WAVE_BARS: usize = 160;
 const ICE: u32 = M3_PRIMARY;
@@ -95,7 +100,22 @@ fn select_pass(tracks: &mut [StemChannel], roles: &[&str]) {
     }
 }
 
+fn open_in_explorer(target: &Path) {
+    let mut explorer = std::process::Command::new("explorer.exe");
+    if target.is_file() {
+        explorer.arg("/select,");
+    } else if !target.is_dir() {
+        return;
+    }
+    let _ = explorer.arg(target).spawn();
+}
+
+fn transport_shortcut(key: &str, editing: bool, held: bool) -> bool {
+    key == "space" && !editing && !held
+}
+
 enum Done {
+    Blueprint(PathBuf, String),
     Decoded(V8DecodeSummary, Vec<Vec<[f32; 2]>>, u32),
     Loaded(session::Session, bool),
     Message(String),
@@ -126,6 +146,7 @@ struct LyraStudio {
     mark: Option<(usize, usize)>,
     keep: bool,
     focus: FocusHandle,
+    prompt_focus: FocusHandle,
     text: String,
     ace: v8_view::AceSettings,
     details: bool,
@@ -170,6 +191,7 @@ impl LyraStudio {
             mark: None,
             keep: false,
             focus: cx.focus_handle(),
+            prompt_focus: cx.focus_handle(),
             text: String::new(),
             ace: Default::default(),
             details: false,
@@ -391,6 +413,15 @@ impl LyraStudio {
                         }
                     }
                     Ok(Done::Message(t)) => s.status_line = t.into(),
+                    Ok(Done::Blueprint(_path, text)) => {
+                        s.text = text.clone();
+                        s.cursor = s.text.chars().count();
+                        s.select_all = false;
+                        s.invalidate_review();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        s.status_line =
+                            "Lyria 4 blueprint copied to clipboard & loaded (0 CU)".into();
+                    }
                     Ok(Done::V8Complete(summary)) => {
                         let status = v8_view::verification_label(&summary);
                         s.show_v8_run(Some(summary));
@@ -527,7 +558,7 @@ impl LyraStudio {
         let len = self.text.chars().count();
         let idx = self.cursor.min(len);
         let byte_idx = char_to_byte(&self.text, idx);
-        let room = 1200usize.saturating_sub(len);
+        let room = 8192usize.saturating_sub(len);
         let trimmed: String = clean.chars().take(room).collect();
         let added = trimmed.chars().count();
         self.text.insert_str(byte_idx, &trimmed);
@@ -984,7 +1015,17 @@ impl LyraStudio {
             .cloned()
             .collect::<Vec<_>>()
             .join("  |  ");
-        let mut passes = row().gap_1().flex_wrap();
+        let midi = study.midi_path.clone();
+        let dir = study.out_dir.clone();
+        let mut passes = row().gap_1().flex_wrap().child(self.btn(
+            "Open MIDI / Stems",
+            "open-study",
+            None,
+            cx,
+            move |_, _, _| {
+                open_in_explorer(if midi.is_file() { &midi } else { &dir });
+            },
+        ));
         if study.separation_mode == "htdemucs_6s" {
             for (name, roles) in [
                 ("Low + Attacks", &["Bass", "Drums"][..]),
@@ -1136,7 +1177,7 @@ impl LyraStudio {
         }
         body
     }
-    fn dock(&self, cx: &Context<Self>) -> gpui::Div {
+    fn dock(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let mut d = col()
             .gap_2()
             .px_3()
@@ -1146,7 +1187,7 @@ impl LyraStudio {
             .border_t_1()
             .border_color(rgb(M3_OUTLINE));
         if self.mode == StudioMode::Studio {
-            d = d.child(self.v8_workspace(cx));
+            d = d.child(self.v8_workspace(window, cx));
         } else if !self.stems.is_empty() {
             d = d.child(
                 row()
@@ -1344,7 +1385,7 @@ fn process_audio(mut job: Value) -> anyhow::Result<PathBuf> {
     session::worker(job)
 }
 impl Render for LyraStudio {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         col()
             .gap_0()
             .size_full()
@@ -1370,10 +1411,21 @@ impl Render for LyraStudio {
                 }
             }))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if s.mode != StudioMode::Studio || s.busy {
+                let k = &e.keystroke;
+                let editing = s.mode == StudioMode::Studio && s.prompt_focus.is_focused(w);
+                if k.key == "escape" {
+                    s.select_all = false;
+                    s.mark = None;
+                    w.focus(&s.focus, cx);
+                    cx.notify();
                     return;
                 }
-                let k = &e.keystroke;
+                if transport_shortcut(&k.key, editing, e.is_held) {
+                    s.toggle_play(cx);
+                }
+                if !editing || s.busy {
+                    return;
+                }
                 let previous = s.text.clone();
                 let char_len = s.text.chars().count();
                 s.cursor = s.cursor.min(char_len);
@@ -1452,11 +1504,6 @@ impl Render for LyraStudio {
                         }
                     }
                     "enter" => s.primary_action(cx),
-                    "escape" => {
-                        s.select_all = false;
-                        s.mark = None;
-                        w.blur(cx);
-                    }
                     "space" => s.insert_text(" "),
                     _ if !k.modifiers.control && !k.modifiers.alt => {
                         if let Some(t) = &k.key_char {
@@ -1489,7 +1536,7 @@ impl Render for LyraStudio {
             .when(self.mode == StudioMode::Studio, |d| {
                 d.child(self.recent(cx))
             })
-            .child(self.dock(cx))
+            .child(self.dock(window, cx))
     }
 }
 fn main() {
@@ -1551,7 +1598,14 @@ fn render_job(file: PathBuf) -> anyhow::Result<()> {
             "Invalid session"
         );
         let bank = session::load(&root().join("exports").join(parent))?;
-        let duration = bank.pcm.iter().map(Vec::len).max().unwrap() as f64 / bank.rate as f64;
+        let duration = bank
+            .pcm
+            .iter()
+            .map(Vec::len)
+            .max()
+            .ok_or_else(|| anyhow::anyhow!("Session contains no audio tracks"))?
+            as f64
+            / bank.rate as f64;
         let tracks=bank.names.iter().zip(&bank.pcm).enumerate().map(|(i,(name,pcm))|json!({"number":i+1,"label":name,"energy":peaks(pcm).iter().map(|p|(p*100.).round() as i32).collect::<Vec<_>>()})).collect::<Vec<_>>();
         let render = json!({"op":"compose","title":bank.title,"names":bank.names,"out":output(),"paths":bank.paths,"before":job.get("before").and_then(Value::as_str).unwrap_or(parent),"parent":parent,"facts":{"title":bank.title,"duration":duration,"tracks":tracks},"range":[0,duration],"notes":bank.notes,"mix":vec![(0.,false,false);bank.paths.len()]});
         let brief = job["brief"].as_str().unwrap_or_default().to_string();
@@ -1578,7 +1632,10 @@ fn render_job(file: PathBuf) -> anyhow::Result<()> {
     if job["op"] != "export" && job["activate"] != false {
         fs::write(
             root().join("exports/current.txt"),
-            dir.file_name().unwrap().to_string_lossy().as_bytes(),
+            dir.file_name()
+                .ok_or_else(|| anyhow::anyhow!("Missing session folder name"))?
+                .to_string_lossy()
+                .as_bytes(),
         )?;
     }
     fs::write(
@@ -1590,6 +1647,14 @@ fn render_job(file: PathBuf) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn space_toggles_once_only_outside_the_editor() {
+        assert!(transport_shortcut("space", false, false));
+        assert!(!transport_shortcut("space", true, false));
+        assert!(!transport_shortcut("space", false, true));
+        assert!(!transport_shortcut("enter", false, false));
+    }
+
     #[test]
     fn every_decoder_key_and_meter_is_selectable() {
         for tonic in [

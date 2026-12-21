@@ -10,27 +10,35 @@ use std::{
 };
 
 pub fn root() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
+    let exe = std::env::current_exe().unwrap_or_default();
     exe.ancestors()
         .find(|p| p.join("workers/stem-separator/studio.py").is_file())
-        .unwrap_or_else(|| exe.ancestors().nth(3).unwrap())
-        .to_owned()
+        .or_else(|| exe.ancestors().nth(3))
+        .map(Path::to_owned)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 pub fn output() -> PathBuf {
-    root().join("exports").join(format!(
+    root().join("exports").join(session_name())
+}
+pub fn v8_output() -> PathBuf {
+    root().join("exports/v8_runs").join(session_name())
+}
+fn session_name() -> String {
+    format!(
         "session-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_nanos()
-    ))
+    )
 }
 pub fn runtime() -> PathBuf {
     std::env::var_os("LYRA_RUNTIME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
-                .join("Downloads/ASTRASTUDIO/runtime")
+            let repo = root();
+            let venv = repo.join(".venv");
+            if venv.is_dir() { venv } else { repo }
         })
 }
 pub struct Session {
@@ -289,7 +297,7 @@ async fn subscription(prefix: &str, request: &str) -> Result<String> {
         child
             .stdin
             .take()
-            .unwrap()
+            .ok_or_else(|| std::io::Error::other("Missing child stdin"))?
             .write_all(
                 format!("No tools. Follow this music brief. {prefix}\nRequest: {request}")
                     .as_bytes(),
@@ -344,7 +352,7 @@ pub fn compose(mut job: Value, paid: bool, brief: String) -> Result<super::Done>
     use lyra_composer::*;
     let prefix = build_cached_prefix(
         &json!({"session":job["facts"],"range_seconds":job["range"],
-        "recent_notes":job["notes"].as_array().unwrap().iter().rev().take(12).collect::<Vec<_>>() }),
+        "recent_notes":job["notes"].as_array().into_iter().flatten().rev().take(12).collect::<Vec<_>>() }),
         &Default::default(),
     );
     let request = format!(
@@ -378,8 +386,13 @@ Use 1 to 64 such edits, in order. Track numbers start at 1. Time is absolute sec
     )?;
     validate_score(
         &score,
-        job["paths"].as_array().unwrap().len(),
-        job["facts"]["duration"].as_f64().unwrap(),
+        job["paths"]
+            .as_array()
+            .context("Missing track paths")?
+            .len(),
+        job["facts"]["duration"]
+            .as_f64()
+            .context("Missing session duration")?,
     )?;
     job["score"] = score;
     let dir = worker(job)?;

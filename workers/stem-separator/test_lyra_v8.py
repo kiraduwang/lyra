@@ -673,6 +673,28 @@ def test_bar_phase_transfer_and_score_metadata():
     assert job["score"]["midi_tracks"][0]["notes"][0]["slap_rattle"] == .15
 
 
+def test_lyria_blueprint_cli_offline(tmp_path, capsys, monkeypatch):
+    import socket
+    import lyra_v8_pipeline as pipe
+
+    def reject_network(*args, **kwargs):
+        raise AssertionError("Blueprint generation must stay offline")
+
+    monkeypatch.setattr(socket.socket, "connect", reject_network)
+    reference = tmp_path / "reference track.wav"
+    sf.write(reference, _make_multisection_34_song(), 48000)
+    out_dir = tmp_path / "blueprint output"
+    prompt = "Piano and brushed drums"
+    assert pipe.main(["--lyria-blueprint", "--reference", str(reference),
+                      "--out-dir", str(out_dir), "--prompt", prompt]) == 0
+    result = json.loads(capsys.readouterr().out)
+    path = out_dir / "lyria4_blueprint.txt"
+    assert Path(result["blueprint_path"]) == path
+    text = path.read_text(encoding="utf-8")
+    assert text == result["blueprint"] + "\n"
+    assert prompt in text and "Instrumental only" in text and "Structure:" in text
+
+
 def test_lyria_4_blueprint_and_instrumental_only_bed(tmp_path):
     import lyria_4_client as l4
 

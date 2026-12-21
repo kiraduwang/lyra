@@ -3,7 +3,7 @@
 //! virtual keyboard, ABC <-> MIDI conversion, and Layman Groove Assist.
 
 use anyhow::{Context, Result};
-use midly::num::{u14, u15, u24, u4, u7};
+use midly::num::{u4, u7, u14, u15, u24};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde::{Deserialize, Serialize};
 
@@ -122,7 +122,8 @@ pub fn write_smf_bytes(clip: &MidiClip) -> Result<Vec<u8>> {
     }
 
     let mut buf = Vec::new();
-    smf.write_std(&mut buf).context("failed to write SMF bytes")?;
+    smf.write_std(&mut buf)
+        .context("failed to write SMF bytes")?;
     Ok(buf)
 }
 
@@ -244,8 +245,7 @@ pub fn parse_smf_bytes(bytes: &[u8]) -> Result<MidiClip> {
                         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
                             active.push((ch, key.as_int(), vel.as_int(), tick));
                         }
-                        MidiMessage::NoteOff { key, .. }
-                        | MidiMessage::NoteOn { key, .. } => {
+                        MidiMessage::NoteOff { key, .. } | MidiMessage::NoteOn { key, .. } => {
                             if let Some(pos) = active
                                 .iter()
                                 .position(|(c, k, _, _)| *c == ch && *k == key.as_int())
@@ -325,7 +325,11 @@ pub fn humanize_notes(notes: &mut [MidiNote], tpq: u16, swing_amount: f32) {
     for (i, n) in notes.iter_mut().enumerate() {
         let on_offbeat = eighth > 0 && ((n.start_tick / eighth) % 2 == 1);
         let micro = ((i as i32 * 13) % 9) - 4;
-        let shift = if on_offbeat { swing_ticks + micro } else { micro };
+        let shift = if on_offbeat {
+            swing_ticks + micro
+        } else {
+            micro
+        };
         n.start_tick = (n.start_tick as i32 + shift).max(0) as u32;
         let vel_delta = ((i as i32 * 7) % 11) - 5;
         n.velocity = (n.velocity as i32 + vel_delta).clamp(24, 124) as u8;
@@ -428,8 +432,14 @@ mod tests {
             key_sharps_flats: -2,
             is_minor: true,
             tempo_map: vec![
-                TempoChange { tick: 0, bpm: 128.0 },
-                TempoChange { tick: 960, bpm: 132.0 },
+                TempoChange {
+                    tick: 0,
+                    bpm: 128.0,
+                },
+                TempoChange {
+                    tick: 960,
+                    bpm: 132.0,
+                },
             ],
             tracks: vec![
                 MidiTrack {

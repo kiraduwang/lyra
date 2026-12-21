@@ -2,7 +2,7 @@
 //! atomic SQLite WAL project snapshots, personal taste memory, and spend guards.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -146,11 +146,13 @@ pub struct CloudRunConfig {
 impl CloudRunConfig {
     /// Maximum dollar spend allowed before Lyra hard-stops & deletes Cloud Run (default 50% of credits).
     pub fn hard_stop_usd(&self) -> f64 {
-        self.monthly_credit_allowance_usd.max(0.0) * (self.hard_stop_at_credit_pct.min(100) as f64 / 100.0)
+        self.monthly_credit_allowance_usd.max(0.0)
+            * (self.hard_stop_at_credit_pct.min(100) as f64 / 100.0)
     }
 
     pub fn warn_usd(&self) -> f64 {
-        self.monthly_credit_allowance_usd.max(0.0) * (self.warn_at_credit_pct.min(100) as f64 / 100.0)
+        self.monthly_credit_allowance_usd.max(0.0)
+            * (self.warn_at_credit_pct.min(100) as f64 / 100.0)
     }
 }
 

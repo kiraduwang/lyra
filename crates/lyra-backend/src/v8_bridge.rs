@@ -655,17 +655,30 @@ pub struct V8LyriaRequest {
     pub target_bpm: Option<f64>,
 }
 
+pub struct V8LyriaBlueprintRequest<'a> {
+    pub reference: Option<&'a Path>,
+    pub decoded_dir: Option<&'a Path>,
+    pub out_dir: &'a Path,
+    pub prompt: &'a str,
+    pub meter: &'a str,
+    pub key: &'a str,
+    pub bpm: Option<f64>,
+}
+
 /// Generate a 0-CU filter-safe timestamped Lyria 4 / Flow Music producer blueprint (`lyria4_blueprint.txt`).
 pub fn generate_lyria_blueprint_offline(
     repo_root: &Path,
-    reference: Option<&Path>,
-    decoded_dir: Option<&Path>,
-    out_dir: &Path,
-    prompt: &str,
-    meter: &str,
-    key: &str,
-    bpm: Option<f64>,
+    req: &V8LyriaBlueprintRequest<'_>,
 ) -> Result<(PathBuf, String)> {
+    let V8LyriaBlueprintRequest {
+        reference,
+        decoded_dir,
+        out_dir,
+        prompt,
+        meter,
+        key,
+        bpm,
+    } = *req;
     let py = resolve_lyra_python_for(repo_root)?;
     let script = repo_root
         .join("workers")
@@ -706,7 +719,11 @@ pub fn generate_lyria_blueprint_offline(
             .as_str()
             .context("Missing blueprint_path")?,
     );
-    let text = val["blueprint"].as_str().unwrap_or("").to_string();
+    let text = val["blueprint"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .context("Missing blueprint text")?
+        .to_string();
     Ok((path, text))
 }
 

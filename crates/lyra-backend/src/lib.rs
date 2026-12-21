@@ -1,7 +1,7 @@
 //! Pluggable `GenerationBackend` trait (Local CPU GGUF / Google Colab L4-T4 GPU / Local GPU Auto)
 //! with strict single-active-model residency, 90s idle worker eviction, and 50% Colab unit cap.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -144,11 +144,12 @@ impl WorkerResidency {
     /// Auto-evict if idle past TTL.
     pub fn sweep_idle(&mut self) -> Option<ModelKind> {
         if let (Some(model), Some(ts)) = (self.active_model, self.last_used)
-            && ts.elapsed() >= self.ttl {
-                self.active_model = None;
-                self.last_used = None;
-                return Some(model);
-            }
+            && ts.elapsed() >= self.ttl
+        {
+            self.active_model = None;
+            self.last_used = None;
+            return Some(model);
+        }
         None
     }
 
