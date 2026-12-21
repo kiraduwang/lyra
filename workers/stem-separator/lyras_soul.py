@@ -236,8 +236,12 @@ def build_soul_dossier(
     bpm: float,
     vocal_rule: str = "",
     ripped_vocals_only: bool = False,
+    taste_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete runtime dossier (Lyra's Soul + Producer SOPs + Bar Lead Sheets)."""
+    import taste_ledger
+
+    ledger = taste_ledger_path or Path(repo_root) / "exports" / "taste_ledger.jsonl"
     brain = load_lyras_soul(repo_root)
     max_bars = max(8, int(theory.get("bars", 48)))
     stem_maps: dict[str, dict[str, Any]] = {}
@@ -268,7 +272,20 @@ def build_soul_dossier(
         "vocal_rule": vocal_rule,
         "ripped_vocals_only": bool(ripped_vocals_only),
         "stem_harmonic_maps": stem_maps,
+        "taste_memory": taste_ledger.summarize_taste_profile(ledger),
     }
+
+
+def _taste_lines(dossier):
+    profile = dossier.get("taste_memory") or {}
+    if not (profile.get("approved_count", 0) or profile.get("rejected_count", 0)):
+        return []
+    lines = ["[ACTIVE TASTE MEMORY & ANTI-SLOP GUARDRAILS]"]
+    for label, field in (("Preferred traits", "preferred_tags"), ("Preferred keys", "preferred_keys")):
+        if profile.get(field):
+            lines.append(f"{label}: " + ", ".join(profile[field]))
+    lines.extend("Mandatory: " + rule for rule in profile.get("avoid_rules", []))
+    return lines
 
 
 def format_call1_soul_prompt(dossier: dict[str, Any]) -> str:
@@ -291,7 +308,7 @@ def format_call1_soul_prompt(dossier: dict[str, Any]) -> str:
             lines.append(f"  - {sop['id']} ({sop['source_tradition']}): {sop['procedure']}")
     if dossier.get("ripped_vocals_only"):
         lines.append("[HARD CODE GATE] --ripped-vocals-only IS ACTIVE: ACE caption MUST be strictly instrumental; lyrics MUST be empty string.")
-    return "\n".join(lines)
+    return "\n".join(lines + _taste_lines(dossier))
 
 
 def format_call2_soul_prompt(dossier: dict[str, Any]) -> str:
@@ -335,7 +352,7 @@ def format_call2_soul_prompt(dossier: dict[str, Any]) -> str:
         "  4. All MIDI pitches inside playable acoustic ranges; pre-drop contrast present before chorus_bar.\n"
         "  5. Zero unmuted ACE Vocals when --ripped-vocals-only is enabled."
     )
-    return "\n".join(lines)
+    return "\n".join(lines + _taste_lines(dossier))
 
 
 def _measure_contrary_motion(upper_notes: list[dict[str, Any]], lower_notes: list[dict[str, Any]]) -> tuple[float, int]:

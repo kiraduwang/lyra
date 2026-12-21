@@ -77,6 +77,55 @@ def build_instrumental_only_bed(stems_dir: Path | str, out_wav: Path | str) -> P
     return out
 
 
+def _stem_weakness(role, metrics):
+    """Rank deviations in units of a typical production correction."""
+    bands = metrics.get("spectral_tilt") or {}
+    if not isinstance(bands, dict):
+        bands = {}
+    issues = []
+
+    def check(value, threshold, scale, fix):
+        if isinstance(value, (float, int)) and np.isfinite(value):
+            severity = (value - threshold) / scale
+            if severity > 0:
+                issues.append((severity, fix))
+
+    if role == "Bass":
+        check(metrics.get("low_mono_corr"), .90, -.10, "Center the unstable low end below 140 Hz")
+        check(bands.get("low"), .30, -.10, "Restore weight to the thin bass fundamental")
+    elif role == "Drums":
+        check(metrics.get("crest_db"), 16, 3, "Tame high crest peaks and restore drum body and punch")
+        check(metrics.get("rms_dbfs"), -24, -6, "Bring up weak drum hits without flattening accents")
+        check(bands.get("low"), .08, -.04, "Strengthen the kick attack and low-end punch")
+    else:
+        check(bands.get("mid"), .75, .10, "Carve muddy midrange buildup around 200-450 Hz")
+        check(bands.get("high"), .05, -.025, "Brighten dull attacks with natural upper harmonics")
+        check(metrics.get("side_mid"), .65, .20, "Narrow excessive stereo spread for a clearer center")
+    if not issues:
+        return 0, "No clear measured outlier. Refine the phrasing subtly"
+    return sum(weight for weight, _ in issues), ". ".join(fix for _, fix in issues)
+
+
+def suggest_single_stem_edit(decoded_manifest: dict[str, Any], *, user_goal: str = "") -> dict[str, Any]:
+    """Build a local follow-up prompt for use with the previous_interaction_id."""
+    signature = decoded_manifest.get("sound_signature") or {}
+    stems = signature.get("stems") or signature
+    master = signature.get("master") or stems.get("Mix") or signature
+    roles = [r for r in (*INSTRUMENTAL_ROLES, "Lead") if isinstance(stems.get(r), dict) and stems[r]]
+    if roles:
+        candidates = {r: _stem_weakness(r, stems[r]) for r in roles}
+        source = "stem"
+    else:
+        candidates = {r: _stem_weakness(r, master) for r in ("Drums", "Bass", "Other")}
+        source = "master estimate"
+    role = max(candidates, key=lambda r: candidates[r][0])
+    diagnosis = f"{role} ({source}): {candidates[role][1]}."
+    goal = f" Apply this goal only within that stem: {user_goal.strip()}." if user_goal.strip() else ""
+    prompt = (f"Continue the previous interaction. Modify ONLY the {role} stem. {diagnosis}{goal} "
+              "Keep tempo, key, groove, arrangement and all other stems unchanged, including vocals.")
+    return dict(weakest_role=role, diagnosis=diagnosis, edit_prompt=prompt)
+
+
 def build_lyria_blueprint(
     decoded: dict[str, Any] | None = None,
     *,
@@ -84,6 +133,7 @@ def build_lyria_blueprint(
     bpm: float | None = None,
     key: str | None = None,
     meter: str | None = None,
+    taste_profile: dict[str, Any] | None = None,
 ) -> str:
     """Generate a 0-CU, filter-safe, timestamped Lyria 4 / Flow Music producer blueprint."""
     d = decoded or {}
@@ -122,6 +172,14 @@ def build_lyria_blueprint(
         "",
         f"Production & Mix: {', '.join(str(t) for t in tags)}, {dyn_note}, {width_note}, solid centered mono sub bass below 140 Hz, hardware analog saturation, crisp biting transients, no muddy reverb wash.",
     ]
+    profile = taste_profile or {}
+    guardrails = []
+    if profile.get("preferred_tags"):
+        guardrails.append("Prefer: " + ", ".join(profile["preferred_tags"]))
+    if profile.get("avoid_rules"):
+        guardrails.append("Avoid: " + "; ".join(rule.removeprefix("Avoid ") for rule in profile["avoid_rules"]))
+    if guardrails:
+        lines.append("Taste Guardrails: " + " | ".join(guardrails))
     return "\n".join(lines)
 
 

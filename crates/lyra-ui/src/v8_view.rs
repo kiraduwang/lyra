@@ -1,52 +1,44 @@
 use super::*;
 
-const TASKS: [&str; 4] = ["Cover", "Lego", "Repaint", "Text2Music"];
-const ENGINES: [&str; 5] = [
-    "Local",
-    "Stable Audio 3 · Colab Medium",
-    "Stable Audio 3 · API Large ($0.08)",
-    "ACE-Step 1.5 XL · Colab",
-    "Lyria 4 · API ($0.10)",
+const ENGINES: [&str; 2] = ["Local", "Lyria 4 · API ($0.10)"];
+const REJECTION_REASONS: [(&str, &str); 4] = [
+    ("robotic", "Robotic"),
+    ("off_groove", "Off-Groove"),
+    ("weak_hook", "Weak Hook"),
+    ("muddy_mix", "Muddy Mix"),
 ];
 const COMPOSERS: [&str; 3] = ["Offline V8 (0 CU)", "Astra Audio Soul", "Gemini Audio Soul"];
 const PROVIDERS: [&str; 3] = ["offline_v8", "astra", "gemini"];
-const STRENGTHS: [&str; 3] = ["0.45", "0.65", "0.80"];
 
 #[derive(Default)]
 pub(super) struct AceSettings {
-    task: usize,
     engine: usize,
     lyria_unlink: bool,
     composer: usize,
-    strength: usize,
+    reject_reason: usize,
     review: Option<String>,
     show_runs: bool,
 }
 
 impl AceSettings {
     fn branch_parent<'a>(&self, id: Option<&'a str>) -> Option<&'a str> {
-        id.filter(|_| self.engine == 4 && !self.lyria_unlink)
+        id.filter(|_| self.engine == 1 && !self.lyria_unlink)
     }
 
     fn display_name(&self) -> &'static str {
-        const SHORT: [&str; ENGINES.len()] = [
-            "Local",
-            "Stable · Medium",
-            "Stable · Large",
-            "ACE · Colab",
-            "Lyria 4 · API",
-        ];
         if self.engine == 0 {
             COMPOSERS[self.composer]
         } else {
-            SHORT[self.engine]
+            "Lyria 4 · API"
         }
     }
+
     fn needs_audio(&self) -> bool {
-        !matches!(self.engine, 4) && (self.engine != 3 || self.task != 3)
+        self.engine == 0
     }
+
     fn remote(&self) -> bool {
-        self.engine != 0 || self.composer != 0
+        self.engine == 1 || self.composer != 0
     }
 
     fn summary(
@@ -56,61 +48,27 @@ impl AceSettings {
         key: &str,
         prompt: &str,
     ) -> Result<String, &'static str> {
-        if self.engine == 0 {
+        if self.needs_audio() {
             let audio = reference.ok_or("Open reference audio first.")?;
-            return Ok(format!(
-                "{} · Remote listening and bounded repair · API charges may apply · {meter} · {key} · Reference {audio}\nPrompt: {prompt}",
-                COMPOSERS[self.composer]
-            ));
-        }
-        if matches!(self.engine, 1 | 2) {
-            let audio = reference.ok_or("Open guide audio first.")?;
-            if prompt.trim().is_empty() {
-                return Err("Enter an instrument prompt.");
-            }
-            let duration = if self.engine == 1 {
-                "30 s"
+            let mode = if self.remote() {
+                "Remote listening and bounded repair · API charges may apply"
             } else {
-                "Guide duration"
+                "Local"
             };
             return Ok(format!(
-                "{} · {duration} · Noise {} · Guide {audio}\nPrompt: {prompt}",
-                ENGINES[self.engine], STRENGTHS[self.strength]
+                "{} · {mode} · {meter} · {key} · Reference {audio}\nPrompt: {prompt}",
+                self.display_name()
             ));
         }
-        if self.engine == 4 {
-            if prompt.trim().is_empty() {
-                return Err("Enter a filter-safe prompt (or click Lyria 4 Blueprint).");
-            }
-            let ref_note = reference
-                .map(|r| format!(" · Instrumental bed from {r}"))
-                .unwrap_or_else(|| " · Text-only (48 kHz WAV)".to_string());
-            return Ok(format!(
-                "{} · {meter} · {key}{ref_note} · $0.10/call\nPrompt: {prompt}",
-                ENGINES[self.engine]
-            ));
+        if prompt.trim().is_empty() {
+            return Err("Enter a filter-safe prompt (or click Lyria 4 Blueprint).");
         }
-        let source = if self.needs_audio() {
-            format!(
-                " · Strength {} · Reference {}",
-                STRENGTHS[self.strength],
-                reference.ok_or("Open reference audio first.")?
-            )
-        } else {
-            if prompt.trim().is_empty() {
-                return Err("Enter a creative brief for Text2Music.");
-            }
-            String::new()
-        };
+        let ref_note = reference
+            .map(|r| format!(" · Instrumental bed from {r}"))
+            .unwrap_or_else(|| " · Text-only (48 kHz WAV)".to_string());
         Ok(format!(
-            "{} · {} · {meter} · {key}{source}\nPrompt: {}",
-            ENGINES[self.engine],
-            TASKS[self.task],
-            if prompt.trim().is_empty() {
-                "(empty)"
-            } else {
-                prompt
-            }
+            "{} · {meter} · {key}{ref_note}\nPrompt: {prompt}",
+            ENGINES[self.engine]
         ))
     }
 }
@@ -239,58 +197,6 @@ impl LyraStudio {
                 },
             ));
         }
-        if self.ace.engine == 3 {
-            controls = controls.child(self.btn(
-                format!("Task  {}  ›", TASKS[self.ace.task]),
-                "task",
-                None,
-                cx,
-                |s, _, _| {
-                    s.invalidate_review();
-                    s.ace.task = (s.ace.task + 1) % TASKS.len();
-                },
-            ));
-        }
-        if !local && self.ace.needs_audio() {
-            let name = if self.ace.engine == 3 {
-                "Strength"
-            } else {
-                "Noise"
-            };
-            controls = controls.child(self.btn(
-                format!("{name}  {}  ›", STRENGTHS[self.ace.strength]),
-                "strength",
-                None,
-                cx,
-                |s, _, _| {
-                    s.invalidate_review();
-                    s.ace.strength = (s.ace.strength + 1) % STRENGTHS.len();
-                },
-            ));
-        }
-        if matches!(self.ace.engine, 1 | 3) && !self.busy {
-            let stable = self.ace.engine == 1;
-            controls = controls.child(self.btn(
-                if stable {
-                    "Check Stable Audio"
-                } else {
-                    "Check Colab"
-                },
-                "health",
-                None,
-                cx,
-                move |s, _, cx| {
-                    s.job("Checking server · 0 CU", cx, move || {
-                        let (_, detail) = if stable {
-                            v8_bridge::check_stable_audio_health(&root())?
-                        } else {
-                            v8_bridge::check_colab_health(&root())?
-                        };
-                        Ok(Done::Message(detail))
-                    });
-                },
-            ));
-        }
         if !self.v8_runs.is_empty() {
             let open = self.ace.show_runs || self.v8_summary.is_some();
             controls = controls.child(self.btn(
@@ -391,6 +297,19 @@ impl LyraStudio {
                     });
                 },
             ))
+            .when_some(self.decoded.as_ref(), |d, decoded| {
+                let dir = decoded.out_dir.clone();
+                d.child(
+                    self.btn("Suggest Stem Fix", "stem-fix", None, cx, move |s, _, cx| {
+                        let dir = dir.clone();
+                        let prompt = s.text.clone();
+                        s.job("Diagnosing stems · 0 CU", cx, move || {
+                            v8_bridge::suggest_lyria_stem_edit_offline(&root(), &dir, &prompt)
+                                .map(Done::StemFix)
+                        });
+                    }),
+                )
+            })
             .child(self.btn(
                 if self.ace.remote() {
                     "Review Job"
@@ -417,16 +336,14 @@ impl LyraStudio {
                             .child(m3_body().whitespace_normal().child(review.clone())),
                     )
                     .when(!self.busy, |d| {
-                        d.child(self.btn(
-                            "Confirm & Send",
-                            "colab-confirm",
-                            None,
-                            cx,
-                            |s, _, cx| s.confirm_job(cx),
-                        ))
+                        d.child(
+                            self.btn("Confirm & Send", "job-confirm", None, cx, |s, _, cx| {
+                                s.dispatch_remote(cx)
+                            }),
+                        )
                         .child(self.btn(
                             "Cancel",
-                            "colab-cancel",
+                            "job-cancel",
                             None,
                             cx,
                             |s, _, _| {
@@ -439,7 +356,7 @@ impl LyraStudio {
         }
         dock
     }
-    fn confirm_job(&mut self, cx: &mut Context<Self>) {
+    fn dispatch_remote(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -450,55 +367,31 @@ impl LyraStudio {
             self.status_line = "Settings changed. Review the job again.".into();
             return;
         }
-        match self.ace.engine {
-            0 => self.run_v8(cx),
-            1 | 2 => {
-                let req = v8_bridge::V8StableAudioRequest {
-                    guide_audio: self.original.clone(),
-                    out_dir: session::v8_output(),
-                    title: self.title.clone(),
-                    mode: if self.ace.engine == 1 {
-                        "colab_medium"
-                    } else {
-                        "api_large"
-                    }
-                    .into(),
-                    prompt: self.text.clone(),
-                    init_noise_level: STRENGTHS[self.ace.strength].parse().unwrap_or(0.65),
-                    seconds_total: 30.,
-                };
-                self.job("Sending approved Stable Audio job…", cx, move || {
-                    Ok(Done::V8Complete(v8_bridge::run_stable_audio_approved(
-                        &root(),
-                        &req,
-                    )?))
-                });
-            }
-            4 => {
-                let interaction = self
-                    .v8_summary
-                    .as_ref()
-                    .and_then(|run| run.lyria_interaction_id.as_deref());
-                let prev_id = self.ace.branch_parent(interaction).map(str::to_owned);
-                let req = v8_bridge::V8LyriaRequest {
-                    prompt: self.text.clone(),
-                    out_dir: session::v8_output(),
-                    title: self.title.clone(),
-                    reference: self.original.clone(),
-                    decoded_dir: self.decoded.as_ref().map(|d| d.out_dir.clone()),
-                    previous_interaction_id: prev_id,
-                    target_meter: V8_METERS[self.v8_meter_idx % V8_METERS.len()].to_string(),
-                    target_key: V8_KEYS[self.v8_key_idx % V8_KEYS.len()].to_string(),
-                    target_bpm: self.decoded.as_ref().map(|d| d.bpm),
-                };
-                self.job("Sending approved Lyria 4 job ($0.10)…", cx, move || {
-                    Ok(Done::V8Complete(v8_bridge::run_lyria_4_approved(
-                        &root(),
-                        &req,
-                    )?))
-                });
-            }
-            _ => self.dispatch_colab(cx),
+        if self.ace.engine == 0 {
+            self.run_v8(cx);
+        } else {
+            let interaction = self
+                .v8_summary
+                .as_ref()
+                .and_then(|run| run.lyria_interaction_id.as_deref());
+            let prev_id = self.ace.branch_parent(interaction).map(str::to_owned);
+            let req = v8_bridge::V8LyriaRequest {
+                prompt: self.text.clone(),
+                out_dir: session::v8_output(),
+                title: self.title.clone(),
+                reference: self.original.clone(),
+                decoded_dir: self.decoded.as_ref().map(|d| d.out_dir.clone()),
+                previous_interaction_id: prev_id,
+                target_meter: V8_METERS[self.v8_meter_idx % V8_METERS.len()].to_string(),
+                target_key: V8_KEYS[self.v8_key_idx % V8_KEYS.len()].to_string(),
+                target_bpm: self.decoded.as_ref().map(|d| d.bpm),
+            };
+            self.job("Sending approved Lyria 4 job ($0.10)…", cx, move || {
+                Ok(Done::V8Complete(v8_bridge::run_lyria_4_approved(
+                    &root(),
+                    &req,
+                )?))
+            });
         }
     }
 
@@ -551,61 +444,6 @@ impl LyraStudio {
                     &req,
                     &prompt,
                     decoded.as_deref(),
-                )?))
-            },
-        );
-    }
-
-    fn dispatch_colab(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let ref_audio = if self.ace.needs_audio() {
-            let Some(p) = self.original.clone() else {
-                self.status_line = "Open reference audio first.".into();
-                return;
-            };
-            Some(p)
-        } else {
-            None
-        };
-        let task_type = TASKS[self.ace.task].to_lowercase();
-        let strength = STRENGTHS[self.ace.strength].parse::<f64>().unwrap_or(0.65);
-        let meter_s = V8_METERS[self.v8_meter_idx % V8_METERS.len()].to_string();
-        let key_s = V8_KEYS[self.v8_key_idx % V8_KEYS.len()].to_string();
-        let title_s = if self.title.trim().is_empty() || self.title == "New session" {
-            "Lyra Colab".to_string()
-        } else {
-            self.title.clone()
-        };
-        let prompt_s = self.text.clone();
-        let bpm = self.decoded.as_ref().map(|study| study.bpm);
-        let ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let out_dir = root()
-            .join("exports/v8_runs")
-            .join(format!("v8_colab_{ns}"));
-        let repo = root();
-        self.ace.review = None;
-        self.job(
-            "Dispatching approved ACE-Step job to Colab…",
-            cx,
-            move || {
-                let req = V8ColabRequest {
-                    reference_audio: ref_audio,
-                    out_dir,
-                    title: title_s,
-                    task_type,
-                    prompt: prompt_s,
-                    strength,
-                    target_meter: meter_s,
-                    target_key: key_s,
-                    target_bpm: bpm,
-                };
-                Ok(Done::V8Complete(v8_bridge::run_v8_colab_approved(
-                    &repo, &req,
                 )?))
             },
         );
@@ -701,7 +539,7 @@ impl LyraStudio {
                     open_in_explorer(preview.as_deref().filter(|p| p.is_file()).unwrap_or(&dir));
                 }),
             );
-        if self.ace.engine == 4
+        if self.ace.engine == 1
             && let Some(id) = &run.lyria_interaction_id
         {
             let fresh = self.ace.branch_parent(Some(id)).is_none();
@@ -817,6 +655,21 @@ impl LyraStudio {
                     });
                 }),
             );
+            let (reason_key, label) = REJECTION_REASONS[self.ace.reject_reason];
+            let dir = run.run_dir.clone();
+            gate = gate.child(self.btn(format!("Reason: {label} ›"), "reject-reason", None, cx, |s, _, _| {
+                s.ace.reject_reason = (s.ace.reject_reason + 1) % REJECTION_REASONS.len();
+            })).child(self.btn("Reject (Slop)", "v8-reject", None, cx, move |s, _, cx| {
+                let dir = dir.clone();
+                s.job("Recording rejection · 0 CU", cx, move || {
+                    let recorded = v8_bridge::record_v8_rejection(&root(), &dir, reason_key)?;
+                    Ok(Done::Message(if recorded {
+                        format!("Rejected as {label} — Taste Memory updated for future Blueprints & Soul prompts.")
+                    } else {
+                        format!("Already rejected as {label} — Taste Memory unchanged.")
+                    }))
+                });
+            }));
         }
         gate = gate.child(self.btn(
             if self.details {
@@ -1127,7 +980,7 @@ mod tests {
     #[test]
     fn lyria_new_song_omits_parent_until_relinked() {
         let mut settings = AceSettings {
-            engine: 4,
+            engine: 1,
             ..Default::default()
         };
         assert_eq!(settings.branch_parent(None), None);
@@ -1141,7 +994,7 @@ mod tests {
     #[test]
     fn lyria_has_a_transport_label_and_needs_confirmation() {
         let settings = AceSettings {
-            engine: 4,
+            engine: 1,
             ..Default::default()
         };
         assert_eq!(settings.display_name(), "Lyria 4 · API");
@@ -1180,75 +1033,64 @@ mod tests {
     }
 
     #[test]
-    fn remote_routes_require_review_and_identify_audio() {
-        assert!(!AceSettings::default().remote());
-        for (engine, composer) in [(0, 1), (0, 2), (1, 0), (2, 0), (3, 0)] {
+    fn local_defaults_to_offline_and_requires_audio() {
+        let settings = AceSettings::default();
+        assert_eq!(ENGINES, ["Local", "Lyria 4 · API ($0.10)"]);
+        assert!(!settings.remote());
+        assert!(settings.needs_audio());
+        assert_eq!(settings.branch_parent(Some("parent")), None);
+        assert!(settings.summary(None, "4/4", "C", "").is_err());
+        assert!(
+            settings
+                .summary(Some("ref.wav"), "4/4", "C", "")
+                .unwrap()
+                .contains("0 CU")
+        );
+    }
+
+    #[test]
+    fn audio_composers_require_review_and_identify_reference() {
+        for (composer, name) in COMPOSERS.iter().enumerate().skip(1) {
             let settings = AceSettings {
-                engine,
                 composer,
                 ..Default::default()
             };
             assert!(settings.remote());
-            assert!(settings.summary(None, "4/4", "C", "strings").is_err());
-            let summary = settings
-                .summary(Some("guide.wav"), "4/4", "C", "strings")
+            assert!(settings.summary(None, "4/4", "C", "").is_err());
+            let review = settings
+                .summary(Some("ref.wav"), "4/4", "C", "strings")
                 .unwrap();
-            assert!(summary.contains("guide.wav") && summary.contains("strings"));
-            assert!(summary.contains(if engine == 0 {
-                COMPOSERS[composer]
-            } else {
-                ENGINES[engine]
-            }));
-            if matches!(engine, 1 | 2) {
-                assert!(
-                    settings
-                        .summary(Some("guide.wav"), "4/4", "C", " ")
-                        .is_err()
-                );
+            for field in [*name, "Remote listening", "ref.wav", "strings"] {
+                assert!(review.contains(field));
             }
         }
     }
 
     #[test]
-    fn remote_review_includes_selected_parameters() {
+    fn lyria_requires_prompt_and_distinguishes_text_from_bed() {
         let settings = AceSettings {
-            engine: 3,
-            lyria_unlink: false,
-            composer: 0,
-            task: 2,
-            strength: 2,
-            review: None,
-            show_runs: false,
-        };
-        assert!(settings.summary(None, "5/8", "G Major", "strings").is_err());
-        let summary = settings
-            .summary(Some("take.wav"), "5/8", "G Major", "strings")
-            .unwrap();
-        for expected in [
-            "ACE-Step 1.5 XL · Colab",
-            "Repaint",
-            "0.80",
-            "take.wav",
-            "5/8",
-            "G Major",
-            "strings",
-        ] {
-            assert!(summary.contains(expected));
-        }
-    }
-
-    #[test]
-    fn text_to_music_requires_prompt_and_omits_reference_and_strength() {
-        let settings = AceSettings {
-            engine: 3,
-            task: 3,
+            engine: 1,
             ..Default::default()
         };
-        assert!(settings.summary(None, "3/4", "E Minor", " ").is_err());
-        let summary = settings
-            .summary(Some("old.wav"), "3/4", "E Minor", "piano")
+        assert!(!settings.needs_audio());
+        assert!(
+            settings
+                .summary(Some("ref.wav"), "3/4", "E Minor", " ")
+                .is_err()
+        );
+        let text = settings.summary(None, "3/4", "E Minor", "piano").unwrap();
+        assert!(text.contains("Text-only"));
+        let bed = settings
+            .summary(Some("ref.wav"), "3/4", "E Minor", "piano")
             .unwrap();
-        assert!(summary.contains("Colab") && summary.contains("Text2Music"));
-        assert!(!summary.contains("old.wav") && !summary.contains("Strength"));
+        for field in [
+            ENGINES[1],
+            "3/4",
+            "E Minor",
+            "Instrumental bed from ref.wav",
+            "piano",
+        ] {
+            assert!(bed.contains(field));
+        }
     }
 }

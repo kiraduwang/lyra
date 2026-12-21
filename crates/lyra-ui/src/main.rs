@@ -10,7 +10,7 @@ use gpui::{
     Window, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, rgba,
 };
 use lyra_audio::WasapiWavPlayer;
-use lyra_backend::v8_bridge::{self, V8ColabRequest, V8DecodeSummary, V8RunRequest, V8RunSummary};
+use lyra_backend::v8_bridge::{self, V8DecodeSummary, V8RunRequest, V8RunSummary};
 use serde_json::{Value, json};
 use session::{output, root};
 use std::{
@@ -148,6 +148,7 @@ fn transport_shortcut(key: &str, editing: bool, held: bool) -> bool {
 
 enum Done {
     Blueprint(PathBuf, String),
+    StemFix(v8_bridge::LyriaStemEditSuggestion),
     Decoded(V8DecodeSummary, Vec<Vec<[f32; 2]>>, u32),
     Loaded(session::Session, bool),
     Message(String),
@@ -464,6 +465,17 @@ impl LyraStudio {
                         }
                     }
                     Ok(Done::Message(t)) => s.status_line = t.into(),
+                    Ok(Done::StemFix(suggestion)) => {
+                        s.select_all = true;
+                        s.insert_text(&suggestion.edit_prompt);
+                        s.invalidate_review();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(s.text.clone()));
+                        s.status_line = format!(
+                            "Stem fix ({}) copied — {}",
+                            suggestion.weakest_role, suggestion.diagnosis
+                        )
+                        .into();
+                    }
                     Ok(Done::Blueprint(_path, text)) => {
                         s.text = text.clone();
                         s.cursor = s.text.chars().count();
@@ -780,7 +792,7 @@ impl LyraStudio {
             .min_w_0()
             .gap_1()
             .child(
-                label("LYRA", M3_TEXT)
+                label("LYRA 9.7.0", M3_TEXT)
                     .font_weight(gpui::FontWeight::BOLD)
                     .mr_1(),
             )

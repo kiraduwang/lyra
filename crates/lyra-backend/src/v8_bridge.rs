@@ -420,6 +420,51 @@ pub fn record_v8_approval(repo: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LyriaStemEditSuggestion {
+    pub weakest_role: String,
+    pub diagnosis: String,
+    pub edit_prompt: String,
+}
+
+fn pipeline_json<T: serde::de::DeserializeOwned>(cmd: &mut Command) -> Result<T> {
+    let output = cmd.output().context("Running offline Lyra pipeline")?;
+    if !output.status.success() {
+        bail!(
+            "Offline pipeline failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("Invalid offline pipeline response")
+}
+
+pub fn record_v8_rejection(repo_root: &Path, run_dir: &Path, reason: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Rejection {
+        recorded: bool,
+    }
+    let mut cmd = pipeline(repo_root)?;
+    cmd.arg("--record-rejection")
+        .arg(run_dir)
+        .arg("--reason")
+        .arg(reason);
+    Ok(pipeline_json::<Rejection>(&mut cmd)?.recorded)
+}
+
+pub fn suggest_lyria_stem_edit_offline(
+    repo_root: &Path,
+    decoded_dir: &Path,
+    goal: &str,
+) -> Result<LyriaStemEditSuggestion> {
+    let mut cmd = pipeline(repo_root)?;
+    cmd.arg("--lyria-stem-edit").arg(decoded_dir);
+    if !goal.trim().is_empty() {
+        cmd.arg("--prompt").arg(goal);
+    }
+    pipeline_json(&mut cmd)
+}
+
 /// Execute the unified offline Lyra V8 pipeline (0 CU) and return a typed native summary.
 pub fn run_v8_pipeline_offline(repo_root: &Path, req: &V8RunRequest) -> Result<V8RunSummary> {
     if !matches!(req.composer.as_deref(), None | Some("offline_v8")) {

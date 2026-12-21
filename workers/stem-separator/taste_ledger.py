@@ -1,6 +1,55 @@
 """Only an explicit human decision can mark an eligible winner."""
 import json
+from collections import Counter, deque
 from pathlib import Path
+from typing import Any
+
+REJECTION_REASONS = ("robotic", "off_groove", "weak_hook", "muddy_mix")
+_AVOID = {
+    "robotic": "Avoid quantized robotic MIDI feel; use human micro-timing pocket and dynamic phrasing",
+    "off_groove": "Avoid loose drifting groove; lock transients tightly to the bar grid",
+    "weak_hook": "Avoid meandering filler melodies; commit to one memorable repeating hook motif",
+    "muddy_mix": "Avoid muddy low-mid buildup (200-450 Hz); keep sub mono below 140 Hz and carve clean spectral separation",
+}
+
+
+def _rows(path):
+    if not path.is_file():
+        return
+    with path.open("rb") as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
+def summarize_taste_profile(ledger: Path | str, *, max_recent: int = 50) -> dict[str, Any]:
+    tags, keys, reasons = Counter(), Counter(), Counter()
+    approved = rejected = 0
+    for row in deque(_rows(Path(ledger)), maxlen=max(0, max_recent)):
+        if row.get("verdict") in ("hook_approved", "winner"):
+            approved += 1
+            key = row.get("key")
+            if isinstance(key, str) and key.strip():
+                keys[key.strip()] += 1
+            signature = row.get("sound_signature")
+            if isinstance(signature, dict):
+                master = signature.get("master")
+                traits = signature.get("prompt_tags") or (master.get("prompt_tags") if isinstance(master, dict) else None)
+                if isinstance(traits, list):
+                    tags.update(t.strip() for t in traits if isinstance(t, str) and t.strip())
+        elif row.get("verdict") in ("hook_rejected", "rejected"):
+            rejected += 1
+            reason = row.get("rejection_reason")
+            if reason in REJECTION_REASONS:
+                reasons[reason] += 1
+    return dict(approved_count=approved, rejected_count=rejected,
+                preferred_tags=[tag for tag, _ in tags.most_common(8)],
+                preferred_keys=[key for key, _ in keys.most_common(3)],
+                rejection_counts=dict(reasons), avoid_rules=[_AVOID[r] for r, _ in reasons.most_common()])
 
 
 def append_entry(path, *, run_id, manifest_path, verdict, rights_cleared, audio_path,
@@ -114,24 +163,49 @@ def record_hook_approval(run_dir, ledger):
     graph = json.loads((folder/"session_graph.json").read_text(encoding="utf8"))
     if graph.get("hook_approved_by_human") is not True:
         return False
+    return _record_hook(folder, Path(ledger), graph)
+
+
+def record_hook_rejection(run_dir: Path | str, ledger: Path | str, reason: str) -> bool:
+    if reason not in REJECTION_REASONS:
+        raise ValueError(f"Expected one of {REJECTION_REASONS}")
+    folder = Path(run_dir)
+    session = folder / "session_graph.json"
+    graph = json.loads(session.read_text(encoding="utf8")) if session.is_file() else {}
+    return _record_hook(folder, Path(ledger), graph, reason)
+
+
+def _record_hook(folder, ledger, graph, reason=None):
     manifest = folder/"run_manifest_v8.json"
     run = json.loads(manifest.read_text(encoding="utf8"))
     verification = run.get("verification", {})
     audio = folder/(run.get("artifacts", {}).get("preview_wav") or "preview_v8.wav")
     signature = run.get("sound_signature") or verification.get("audio_metrics", {}).get("sound_signature")
-    if not signature and audio.is_file():
+    if not signature and reason is None and audio.is_file():
         from decode_engine_v8 import _load, sound_signature
         signature = sound_signature(_load(audio))
-    row = dict(run_id=folder.name, manifest_path=str(manifest.resolve()), verdict="hook_approved",
-               rights_cleared=False, title=run.get("title"), score=verification.get("overall_score"),
-               key=graph.get("keyscale"), meter=graph.get("timesignature"), sound_signature=signature)
+    row = dict(run_id=folder.name, manifest_path=str(manifest.resolve()),
+               verdict="hook_rejected" if reason else "hook_approved",
+               rights_cleared=False, title=run.get("title") or graph.get("title"),
+               score=verification.get("overall_score", run.get("score", run.get("overall_score"))),
+               key=graph.get("keyscale") or graph.get("key") or run.get("key") or run.get("keyscale"),
+               meter=graph.get("timesignature") or graph.get("meter") or run.get("meter") or run.get("timesignature"),
+               sound_signature=signature or graph.get("sound_signature"))
+    if reason:
+        row["rejection_reason"] = reason
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with ledger.open("a+", encoding="utf8") as stream:
-        stream.seek(0)
-        for line in stream:
-            if line.strip():
-                prior = json.loads(line)
-                if prior.get("manifest_path") == row["manifest_path"] and prior.get("verdict") == row["verdict"]:
-                    return False
-        stream.write(json.dumps(row, allow_nan=False) + "\n")
-    return True
+    lock = ledger.parent / ".selection.lock"
+    lock.mkdir()
+    try:
+        fields = ("manifest_path", "verdict", "rejection_reason")
+        if any(all(prior.get(k) == row.get(k) for k in fields) for prior in _rows(ledger)):
+            return False
+        with ledger.open("a+b") as stream:
+            if stream.tell():
+                stream.seek(-1, 2)
+                if stream.read(1) != b"\n":
+                    stream.write(b"\n")
+            stream.write((json.dumps(row, allow_nan=False) + "\n").encode("utf8"))
+        return True
+    finally:
+        lock.rmdir()

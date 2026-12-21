@@ -881,3 +881,146 @@ def test_master_and_bed_operations_exclusive(tmp_path):
     with pytest.raises(SystemExit) as exc:
         pipe.main(["--master-match", str(tmp_path), "--export-instrumental-bed", str(tmp_path)])
     assert exc.value.code == 2
+
+
+def test_critic_gate_and_axis_veto(tmp_path):
+    import pytest
+    from unittest.mock import Mock
+    import audio_critic_v9 as critic
+
+    wav = tmp_path / "render.wav"
+    sf.write(wav, np.zeros(64), 48000)
+    backend = Mock(is_ai_model=True, supports_native_audio_tokens=True)
+    for model in ("gpt-4.1", "claude-sonnet", "o3-mini"):
+        backend.model_id = model
+        with pytest.raises(critic.AudioTokensRequiredError):
+            critic.critique_audio_render(wav, backend=backend)
+    backend.model_id = "gpt-6.3-astra"
+    empty = tmp_path / "empty.wav"
+    empty.touch()
+    for clip in (empty, tmp_path / "missing.wav"):
+        for render, reference in ((clip, None), (wav, clip)):
+            with pytest.raises(critic.AudioTokensRequiredError):
+                critic.critique_audio_render(render, backend=backend, reference_wav=reference)
+    backend.critique.assert_not_called()
+    scores = dict(hook_catchiness=5.5, human_pocket=8., timbral_realism=8.5)
+    backend.critique.return_value = dict(scores=scores, passed=True)
+    result = critic.critique_audio_render(wav, backend=backend)
+    assert not result["passed"] and result["verdict"] == "slop_rejected"
+    assert result["weakest_axis"] == "hook_catchiness"
+    assert result["overall_score"] == 7.33 and result["min_axis_score"] == 5.5
+    backend.critique.return_value = json.dumps(dict(scores, hook_catchiness=7))
+    result = critic.critique_audio_render(str(wav), backend=backend, reference_wav=str(wav), reference_dna={})
+    backend.critique.assert_called_with(rendered_wav=wav, reference_wav=wav, reference_dna={})
+    assert result["passed"] and result["verdict"] == "producer_approved"
+    for bad in (None, True, "8", float("nan"), float("inf"), 0, 11):
+        with pytest.raises(ValueError):
+            critic.parse_critic_verdict(dict(scores, human_pocket=bad))
+
+
+def test_critic_requests_offline(tmp_path, monkeypatch):
+    import base64
+    from unittest.mock import Mock
+    import audio_critic_v9 as critic
+
+    post = Mock()
+    monkeypatch.setattr(critic.requests, "post", post)
+    wav = tmp_path / "clip.wav"
+    sf.write(wav, np.zeros(32), 48000)
+    encoded = base64.b64encode(wav.read_bytes()).decode()
+    answer = json.dumps(dict.fromkeys(critic.CRITIC_AXES, 8))
+    for backend, variable in ((critic.GeminiAudioCriticBackend(), "GEMINI_API_KEY"),
+                              (critic.AstraAudioCriticBackend(), "OPENAI_API_KEY")):
+        monkeypatch.setenv(variable, "offline")
+        post.return_value.json.return_value = {
+            "choices": [{"message": {"content": answer}}],
+            "candidates": [{"content": {"parts": [{"text": answer}]}}],
+        }
+        assert critic.critique_audio_render(wav, backend=backend, reference_wav=wav)["passed"]
+        kwargs = post.call_args.kwargs
+        assert kwargs["timeout"] == 90 and kwargs["allow_redirects"] is False
+        body = kwargs["json"]
+        if "contents" in body:
+            assert [p["inlineData"]["data"] for p in body["contents"][0]["parts"][1:]] == [encoded] * 2
+        else:
+            assert [p["input_audio"] for p in body["messages"][0]["content"][1:]] == [
+                {"format": "wav", "data": encoded}] * 2
+
+
+def test_pro_vault_priority(tmp_path):
+    import pro_vault_v9 as vault
+
+    empty = vault.scan_pro_vault(tmp_path)
+    assert not empty["exists"] and not empty["prefer_vault_over_raw_synth"]
+    assert vault.resolve_role_asset(tmp_path, "drums") is None
+    root = Path(empty["vault_dir"])
+    (root / "bass").mkdir(parents=True)
+    for name in ("bass/a.sfz", "bass/z.vital", "Kick_02.WAV", "notes.txt", "unknown.wav"):
+        (root / name).touch()
+    scan = vault.scan_pro_vault(tmp_path)
+    assert scan["total_assets"] == 4 and scan["prefer_vault_over_raw_synth"]
+    assert vault.resolve_role_asset(tmp_path, "Drums") == root / "Kick_02.WAV"
+    assert vault.resolve_role_asset(tmp_path, "bass") == root / "bass/z.vital"
+    assert vault.resolve_role_asset(tmp_path, "bass", preferred_exts=(".sfz",)) == root / "bass/a.sfz"
+
+
+def test_single_stem_followup(tmp_path, capsys):
+    import lyra_v8_pipeline as pipe
+    import lyria_4_client as l4
+
+    stems = {"Vocals": {"spectral_tilt": {"mid": 1}}, "Drums": {"crest_db": 12},
+             "Guitar": {"spectral_tilt": {"mid": .93, "high": .01}}}
+    manifest = {"sound_signature": {"stems": stems, "master": {"low_mono_corr": .2}}}
+    result = l4.suggest_single_stem_edit(manifest, user_goal="warmer")
+    assert result["weakest_role"] == "Guitar" and "muddy" in result["diagnosis"]
+    for term in ("ONLY the Guitar stem", "warmer", "tempo", "key", "groove", "all other stems unchanged"):
+        assert term in result["edit_prompt"]
+    (tmp_path / "decode_manifest.json").write_text(json.dumps(manifest))
+    assert pipe.main(["--lyria-stem-edit", str(tmp_path), "--prompt", "warmer"]) == 0
+    assert json.loads(capsys.readouterr().out) == result
+    stems.clear()
+    assert l4.suggest_single_stem_edit(manifest)["weakest_role"] == "Bass"
+    stems.update(Drums={"crest_db": 25}, Bass={"low_mono_corr": .99})
+    assert l4.suggest_single_stem_edit(manifest)["weakest_role"] == "Drums"
+
+
+def test_active_taste_memory(tmp_path, monkeypatch, capsys):
+    import pytest
+    import lyra_v8_pipeline as pipe
+    import lyras_soul as soul
+    import lyria_4_client as l4
+    import taste_ledger as taste
+
+    monkeypatch.setattr(pipe, "REPO_ROOT", tmp_path)
+    ledger = tmp_path / "exports/taste_ledger.jsonl"
+    assert taste.summarize_taste_profile(ledger)["approved_count"] == 0
+    with pytest.raises(ValueError):
+        taste.record_hook_rejection(tmp_path, ledger, "unknown")
+    ledger.parent.mkdir()
+    ledger.write_text(json.dumps(dict(verdict="winner", key="Dm", sound_signature={"prompt_tags": ["silky"]}))
+                      + "\n{broken")
+    run = dict(title="Demo", verification={"overall_score": 88, "audio_metrics": {"sound_signature": {"crest_db": 13}}})
+    (tmp_path / "run_manifest_v8.json").write_text(json.dumps(run))
+    (tmp_path / "session_graph.json").write_text(json.dumps(dict(keyscale="Am", timesignature="3/4")))
+    args = ["--record-rejection", str(tmp_path), "--reason", "robotic"]
+    for expected in (True, False):
+        assert pipe.main(args) == 0
+        assert json.loads(capsys.readouterr().out) == dict(recorded=expected, reason="robotic")
+    row = json.loads(ledger.read_text().splitlines()[-1])
+    assert row["rights_cleared"] is False and row["key"] == "Am" and row["meter"] == "3/4"
+    assert row["score"] == 88 and row["sound_signature"]["crest_db"] == 13
+    assert taste.record_hook_rejection(tmp_path, ledger, "muddy_mix")
+    assert taste.summarize_taste_profile(ledger, max_recent=1)["rejection_counts"] == {"muddy_mix": 1}
+    profile = taste.summarize_taste_profile(ledger)
+    assert profile["approved_count"] == 1 and profile["rejected_count"] == 2
+    assert profile["preferred_keys"] == ["Dm"] and profile["preferred_tags"] == ["silky"]
+    dossier = soul.build_soul_dossier(tmp_path, {}, {}, 120)
+    assert dossier["taste_memory"] == profile
+    for formatter in (soul.format_call1_soul_prompt, soul.format_call2_soul_prompt):
+        prompt = formatter(dossier)
+        assert "[ACTIVE TASTE MEMORY & ANTI-SLOP GUARDRAILS]" in prompt
+        assert "silky" in prompt and all(rule in prompt for rule in profile["avoid_rules"])
+    blueprint = l4.build_lyria_blueprint(taste_profile=profile)
+    assert "Taste Guardrails: Prefer: silky" in blueprint and "robotic" in blueprint and "muddy low-mid" in blueprint
+    assert pipe.main(["--lyria-blueprint", "--out-dir", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["blueprint"] == blueprint

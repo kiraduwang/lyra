@@ -487,6 +487,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--colab", action="store_true", help="Dispatch explicitly approved ACE-Step 1.5 XL job to Colab")
     ap.add_argument("--task", default="cover")
     ap.add_argument("--prompt", default="")
+    from taste_ledger import REJECTION_REASONS, record_hook_rejection, summarize_taste_profile
+    ap.add_argument("--record-rejection", type=Path, metavar="RUN_DIR")
+    ap.add_argument("--reason", choices=REJECTION_REASONS)
+    ap.add_argument("--lyria-stem-edit", type=Path, metavar="DECODED_DIR")
     ap.add_argument("--strength", type=float, default=0.65)
     ap.add_argument("--reference", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=None)
@@ -500,8 +504,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if sum(map(bool, [args.record_approval, args.decode, args.check_colab_health, args.check_stable_audio_health,
                       args.colab, args.stable_audio, args.lyria_blueprint, args.lyria_4, args.render_reaper,
-                      args.master_match, args.export_instrumental_bed])) > 1:
+                      args.master_match, args.export_instrumental_bed, args.record_rejection,
+                      args.lyria_stem_edit])) > 1:
         ap.error("Choose one operation per invocation")
+    if bool(args.reason) != bool(args.record_rejection):
+        ap.error("--record-rejection and --reason must be used together")
+    ledger = REPO_ROOT / "exports" / "taste_ledger.jsonl"
+    if args.record_rejection:
+        recorded = record_hook_rejection(args.record_rejection, ledger, args.reason)
+        print(json.dumps(dict(recorded=recorded, reason=args.reason)))
+        return 0
+    if args.lyria_stem_edit:
+        import lyria_4_client as l4
+        manifest = args.lyria_stem_edit / "decode_manifest.json"
+        if not manifest.exists():
+            manifest = args.lyria_stem_edit / "decoded_notes.json"
+        decoded = json.loads(manifest.read_text(encoding="utf8"))
+        print(json.dumps(l4.suggest_single_stem_edit(decoded, user_goal=args.prompt)))
+        return 0
     if args.master_match:
         import reference_master_v9
 
@@ -551,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
             }
         bp_text = l4.build_lyria_blueprint(
             decoded_obj,
+            taste_profile=summarize_taste_profile(ledger),
             user_prompt=args.prompt,
             bpm=args.bpm,
             key=args.key,
