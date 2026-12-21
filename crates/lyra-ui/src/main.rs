@@ -119,9 +119,9 @@ enum Done {
     Decoded(V8DecodeSummary, Vec<Vec<[f32; 2]>>, u32),
     Loaded(session::Session, bool),
     Message(String),
-    Preview(Vec<Vec<[f32; 2]>>, u32, PathBuf),
+    Preview(Vec<Vec<[f32; 2]>>, u32, PathBuf, bool),
     V8Complete(V8RunSummary),
-    V8Approved(V8RunSummary),
+    V8Approved(V8RunSummary, &'static str),
 }
 struct LyraStudio {
     visual: Arc<viz::Data>,
@@ -130,6 +130,9 @@ struct LyraStudio {
     mode: StudioMode,
     playing: bool,
     loop_on: bool,
+    loop_a: Option<f32>,
+    loop_b: Option<f32>,
+    preview_master: bool,
     tick_running: bool,
     decoded: Option<V8DecodeSummary>,
     original: Option<PathBuf>,
@@ -175,6 +178,9 @@ impl LyraStudio {
             mode: StudioMode::Studio,
             playing: false,
             loop_on: false,
+            loop_a: None,
+            loop_b: None,
+            preview_master: false,
             tick_running: false,
             decoded: None,
             original: None,
@@ -290,7 +296,7 @@ impl LyraStudio {
                             format!("{friendly}: {short_err}").into()
                         };
                     }
-                    Ok(Done::Preview(data, rate, dir)) => {
+                    Ok(Done::Preview(data, rate, dir, master)) => {
                         if s.mode == StudioMode::Studio
                             && s.v8_summary.as_ref().is_some_and(|run| run.run_dir == dir)
                         {
@@ -300,6 +306,10 @@ impl LyraStudio {
                                         p.set_playing(false);
                                     }
                                     player.set_loop(s.loop_on);
+                                    if let Some(current) = &s.preview {
+                                        player.seek_fraction(current.progress());
+                                    }
+                                    s.preview_master = master;
                                     s.preview = Some(player);
                                     s.playing = false;
                                     s.toggle_play(cx);
@@ -341,6 +351,8 @@ impl LyraStudio {
                                 s.dir = bank.dir;
                                 s.paths = bank.paths;
                                 s.half_speed = false;
+                                s.loop_a = None;
+                                s.loop_b = None;
                                 if let Some(study) = &decoded {
                                     s.adopt_decoded_grid(&study.meter, &study.key);
                                 } else if !mix && s.grid_from_decode {
@@ -429,7 +441,7 @@ impl LyraStudio {
                         s.mode = StudioMode::Studio;
                         s.status_line = format!("Lyra V9 complete · {status}").into();
                     }
-                    Ok(Done::V8Approved(summary)) => {
+                    Ok(Done::V8Approved(summary, status)) => {
                         if s.v8_summary
                             .as_ref()
                             .is_some_and(|run| run.run_dir == summary.run_dir)
@@ -437,7 +449,7 @@ impl LyraStudio {
                             s.v8_summary = Some(summary);
                         }
                         s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
-                        s.status_line = "Hook approved.".into();
+                        s.status_line = status.into();
                     }
                 }
                 cx.notify()
@@ -487,6 +499,8 @@ impl LyraStudio {
         self.original = None;
         self.decoded = None;
         self.half_speed = false;
+        self.loop_a = None;
+        self.loop_b = None;
         self.dir = PathBuf::new();
         self.title = "New session".into();
         self.notes.clear();
@@ -714,14 +728,23 @@ impl LyraStudio {
                 cx,
                 |s, _, cx| s.toggle_play(cx),
             ))
-            .child(
-                self.btn("↻", "loop", self.loop_on.then_some(ICE), cx, |s, _, _| {
-                    s.loop_on = !s.loop_on;
+            .child(self.btn(
+                "↻",
+                "loop",
+                (self.loop_on || self.section_active()).then_some(ICE),
+                cx,
+                |s, _, _| {
+                    if s.section_active() {
+                        s.set_section(None, None);
+                        s.loop_on = false;
+                    } else {
+                        s.loop_on = !s.loop_on;
+                    }
                     for p in s.player.iter().chain(&s.preview) {
                         p.set_loop(s.loop_on);
                     }
-                }),
-            );
+                },
+            ));
         let left = row()
             .flex_1()
             .min_w_0()
@@ -923,6 +946,32 @@ impl LyraStudio {
             }
         }
 
+        if self.player.is_some() && self.preview.is_none() {
+            head = head
+                .child(self.btn(
+                    "Set A",
+                    "loop-a",
+                    self.loop_a.map(|_| ICE),
+                    cx,
+                    |s, _, _| {
+                        s.set_section(s.player.as_ref().map(|p| p.progress()), s.loop_b);
+                    },
+                ))
+                .child(self.btn(
+                    "Set B",
+                    "loop-b",
+                    self.loop_b.map(|_| ICE),
+                    cx,
+                    |s, _, _| {
+                        s.set_section(s.loop_a, s.player.as_ref().map(|p| p.progress()));
+                    },
+                ));
+            if self.loop_a.is_some() || self.loop_b.is_some() {
+                head = head.child(self.btn("Clear A-B", "loop-clear", None, cx, |s, _, _| {
+                    s.set_section(None, None)
+                }));
+            }
+        }
         if self.visual.bpm > 0. {
             head = head.child(label(format!("{:.1} BPM", self.visual.bpm), DIM));
         }
@@ -934,6 +983,22 @@ impl LyraStudio {
             );
         }
         head
+    }
+    fn section_active(&self) -> bool {
+        self.preview.is_none() && self.loop_a.is_some() && self.loop_b.is_some()
+    }
+    fn set_section(&mut self, a: Option<f32>, b: Option<f32>) {
+        if let (Some(a), Some(b)) = (a, b)
+            && a >= b
+        {
+            self.status_line = "Set B after A.".into();
+            return;
+        }
+        self.loop_a = a;
+        self.loop_b = b;
+        if let Some(player) = &self.player {
+            player.set_loop_region(self.loop_a, self.loop_b);
+        }
     }
     fn track(&self, i: usize, name: &str, color: u32, gain: f32, cx: &Context<Self>) -> gpui::Div {
         let t = &self.stems[i];
@@ -997,7 +1062,7 @@ impl LyraStudio {
         let tint = if gain == 0. { 0x536076 } else { color };
         lane(
             head,
-            region(&t.name, tint).flex_1().child(viz::plot(
+            viz::seekable(region(&t.name, tint).flex_1(), cx).child(viz::plot(
                 bars,
                 if self.preview.is_none() { pos } else { -1. },
                 tint,
@@ -1027,6 +1092,25 @@ impl LyraStudio {
             },
         ));
         if study.separation_mode == "htdemucs_6s" {
+            if !self.busy {
+                let dir = study.out_dir.clone();
+                passes = passes.child(self.btn(
+                    "Instrumental Bed · 0 CU",
+                    "study-bed",
+                    None,
+                    cx,
+                    move |s, _, cx| {
+                        let dir = dir.clone();
+                        s.job("Exporting instrumental bed…", cx, move || {
+                            let wav = v8_bridge::export_instrumental_bed_offline(&root(), &dir)?;
+                            open_in_explorer(&wav);
+                            Ok(Done::Message(
+                                "Instrumental bed ready (0 CU, no vocals)".into(),
+                            ))
+                        });
+                    },
+                ));
+            }
             for (name, roles) in [
                 ("Low + Attacks", &["Bass", "Drums"][..]),
                 ("Accompaniment", &["Guitar", "Piano", "Other"][..]),
@@ -1113,7 +1197,7 @@ impl LyraStudio {
                     16
                 }
             });
-        let mut body = viz::arrangement_grid(bars, studio);
+        let mut body = viz::arrangement_grid(bars, studio, cx);
         if self.stems.is_empty() && self.decoded.is_none() {
             if let Some((run, path)) = run.and_then(|r| r.preview_wav.as_ref().map(|p| (r, p))) {
                 body = body.child(self.preview_lane(run, path.clone(), cx));
@@ -1169,6 +1253,11 @@ impl LyraStudio {
         }
         if let Some(run) = run.filter(|r| !r.sections.is_empty()) {
             body = body.child(self.score_lanes(run, bars));
+        }
+        if self.preview.is_none()
+            && let (Some(a), Some(b)) = (self.loop_a, self.loop_b)
+        {
+            body = body.child(viz::loop_band(a, b));
         }
         if !studio && !self.stems.is_empty() && self.analysis {
             body = body

@@ -468,6 +468,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--init-noise-level", type=float, default=.55)
     ap.add_argument("--seconds-total", type=float, default=30.)
     ap.add_argument("--decode", type=Path)
+    ap.add_argument("--master-match", type=Path, metavar="RUN_DIR", help="Master preview_v8.wav locally")
+    ap.add_argument("--target-rms", type=float, default=-10., help="Master RMS in dBFS (-16 to -8)")
+    ap.add_argument("--export-instrumental-bed", type=Path, metavar="DECODED_DIR")
+    ap.add_argument("--out-file", type=Path, help="Instrumental bed WAV destination")
     ap.add_argument("--decoded-notes", type=Path, help="Reuse a decoded_notes.json for this reference")
     ap.add_argument("--composer", choices=("offline_v8", "astra", "gemini"), default="offline_v8",
                     help="Selecting astra or gemini authorizes remote listening and bounded repair")
@@ -495,8 +499,35 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if sum(map(bool, [args.record_approval, args.decode, args.check_colab_health, args.check_stable_audio_health,
-                      args.colab, args.stable_audio, args.lyria_blueprint, args.lyria_4, args.render_reaper])) > 1:
+                      args.colab, args.stable_audio, args.lyria_blueprint, args.lyria_4, args.render_reaper,
+                      args.master_match, args.export_instrumental_bed])) > 1:
         ap.error("Choose one operation per invocation")
+    if args.master_match:
+        import reference_master_v9
+
+        folder = args.master_match
+        path = folder / "run_manifest_v8.json"
+        manifest = json.loads(path.read_text(encoding="utf8"))
+        dna = json.loads(args.decoded_notes.read_text(encoding="utf8")) if args.decoded_notes else None
+        output = folder / "mastered_v9.wav"
+        metrics = reference_master_v9.match_master_to_reference(
+            folder / "preview_v8.wav", output, target_dna=dna, target_rms_dbfs=args.target_rms)
+        manifest.setdefault("artifacts", {})["mastered_wav"] = output.name
+        manifest["master_metrics"] = {**metrics, "out_wav": output.name}
+        pending = path.with_suffix(".json.tmp")
+        pending.write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf8")
+        pending.replace(path)
+        print(json.dumps({"ok": True, **metrics}, allow_nan=False))
+        return 0
+    if args.export_instrumental_bed:
+        import soundfile as sf
+        import lyria_4_client
+
+        folder = args.export_instrumental_bed
+        output = args.out_file or folder / "instrumental_bed.wav"
+        wav = lyria_4_client.build_instrumental_only_bed(folder, output)
+        print(json.dumps(dict(ok=True, wav_path=str(wav), duration_sec=sf.info(wav).duration)))
+        return 0
     if args.lyria_blueprint:
         import lyria_4_client as l4
         if not args.out_dir:

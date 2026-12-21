@@ -6,7 +6,55 @@ use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 pub(super) const TRACK_WIDTH: f32 = 210.;
 const RULER_HEIGHT: f32 = 23.;
 
-pub(super) fn arrangement_grid(bars: u32, studio: bool) -> gpui::Div {
+pub(super) fn seekable(view: gpui::Div, cx: &Context<LyraStudio>) -> gpui::Div {
+    let geometry = Rc::new(Cell::new((0f32, 0f32)));
+    let read = geometry.clone();
+    view.relative()
+        .cursor_pointer()
+        .child(
+            canvas(
+                move |b, _, _| geometry.set((b.origin.x.into(), b.size.width.into())),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, e: &gpui::MouseDownEvent, _, cx| {
+                let (left, width) = read.get();
+                if width > 0.
+                    && let Some(p) = s.transport()
+                {
+                    p.seek_fraction(((f32::from(e.position.x) - left) / width).clamp(0., 1.));
+                    cx.notify();
+                }
+            }),
+        )
+}
+
+pub(super) fn loop_band(a: f32, b: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(TRACK_WIDTH))
+        .right_0()
+        .top_0()
+        .bottom_0()
+        .child(
+            div()
+                .absolute()
+                .left(relative(a))
+                .w(relative(b - a))
+                .h_full()
+                .bg(rgba((ICE << 8) | 32))
+                .border_l_1()
+                .border_r_1()
+                .border_t_2()
+                .border_color(rgb(ICE)),
+        )
+}
+
+pub(super) fn arrangement_grid(bars: u32, studio: bool, cx: &Context<LyraStudio>) -> gpui::Div {
     let mut ruler = row().flex_1().gap_0().h_full().overflow_hidden();
     let mut grid = row()
         .absolute()
@@ -50,7 +98,7 @@ pub(super) fn arrangement_grid(bars: u32, studio: bool) -> gpui::Div {
             } else {
                 "TRACKS"
             }))
-            .child(ruler),
+            .child(seekable(ruler, cx)),
     )
 }
 
@@ -347,7 +395,10 @@ impl LyraStudio {
                         .cursor_pointer()
                         .opacity(if active { 1. } else { 0.45 })
                         .child(label(title, color).w(px(84.)))
-                        .child(div().flex_1().child(plot(bars, pos, color, 25., 0., None)))
+                        .child(
+                            seekable(div().flex_1(), cx)
+                                .child(plot(bars, pos, color, 25., 0., None)),
+                        )
                         .child(
                             label(
                                 if active && self.playing {

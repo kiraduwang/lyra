@@ -179,6 +179,7 @@ pub struct WasapiWavPlayer {
     playing: Arc<AtomicBool>,
     loop_on: Arc<AtomicBool>,
     half_speed: Arc<AtomicBool>,
+    region: Arc<AtomicU64>,
     cursor: Arc<AtomicUsize>,
     pending_seek: Arc<AtomicUsize>,
     stop_at: Arc<AtomicUsize>,
@@ -188,9 +189,62 @@ pub struct WasapiWavPlayer {
     level_r: Arc<AtomicU32>,
 }
 
-fn study_frame(track: &[[f32; 2]], pos: usize, midpoint: bool) -> Option<[f32; 2]> {
+fn seek_target(frac: f32, frames: usize) -> usize {
+    ((frac.clamp(0., 1.) * frames as f32) as usize).min(frames.saturating_sub(1))
+}
+
+// Publish both endpoints together. Zero means no section loop.
+fn pack_region(a: Option<f32>, b: Option<f32>) -> u64 {
+    match (a, b) {
+        (Some(a), Some(b)) if 0. <= a && a < b && b <= 1. => {
+            (u64::from(a.to_bits()) << 32) | u64::from(b.to_bits())
+        }
+        _ => 0,
+    }
+}
+
+fn loop_bounds(bits: u64, frames: usize) -> (usize, usize) {
+    if bits == 0 {
+        return (0, frames);
+    }
+    let start = seek_target(f32::from_bits((bits >> 32) as u32), frames);
+    let end = (f32::from_bits(bits as u32) * frames as f32).round() as usize;
+    (start, end.clamp(start + 1, frames))
+}
+
+// Taper discontinuous cuts without moving either endpoint or shortening the loop.
+fn section_gain(pos: usize, (a, b): (usize, usize), rate: u32) -> f32 {
+    let ramp = (rate as usize / 1000).min((b - a) / 4);
+    if ramp == 0 {
+        return 1.;
+    }
+    (pos - a).min(b - 1 - pos).min(ramp) as f32 / ramp as f32
+}
+
+fn advance(pos: &mut usize, midpoint: &mut bool, half: bool, wrap: Option<(usize, usize)>) {
+    *midpoint = half && !*midpoint;
+    if !*midpoint {
+        *pos += 1;
+        if let Some((start, end)) = wrap
+            && *pos >= end
+        {
+            *pos = start;
+        }
+    }
+}
+
+fn study_frame(
+    track: &[[f32; 2]],
+    pos: usize,
+    midpoint: bool,
+    wrap: Option<(usize, usize)>,
+) -> Option<[f32; 2]> {
     let sample = *track.get(pos)?;
-    if midpoint && let Some(next) = track.get(pos + 1) {
+    let next_pos = match wrap {
+        Some((start, end)) if pos + 1 >= end => start,
+        _ => pos + 1,
+    };
+    if midpoint && let Some(next) = track.get(next_pos) {
         return Some([(sample[0] + next[0]) * 0.5, (sample[1] + next[1]) * 0.5]);
     }
     Some(sample)
@@ -199,12 +253,50 @@ fn study_frame(track: &[[f32; 2]], pos: usize, midpoint: bool) -> Option<[f32; 2
 #[test]
 fn half_speed_interpolates_in_source_coordinates() {
     let track = [[0., 1.], [1., 0.]];
-    assert_eq!(study_frame(&track, 0, true), Some([0.5, 0.5]));
-    assert_eq!(study_frame(&track, 1, true), Some(track[1]));
-    assert_eq!(study_frame(&track, 2, false), None);
+    assert_eq!(study_frame(&track, 0, true, None), Some([0.5, 0.5]));
+    assert_eq!(study_frame(&track, 1, true, None), Some(track[1]));
+    assert_eq!(study_frame(&track, 2, false, None), None);
+}
+
+#[test]
+fn seek_fraction_clamps_to_playable_frames() {
+    for (frac, target) in [(-1., 0), (0.5, 4), (1., 7), (2., 7), (f32::NAN, 0)] {
+        assert_eq!(seek_target(frac, 8), target);
+    }
+}
+
+#[test]
+fn section_edges_are_tapered_without_muting_short_loops() {
+    assert_eq!(section_gain(100, (100, 1100), 48000), 0.);
+    assert_eq!(section_gain(1099, (100, 1100), 48000), 0.);
+    assert_eq!(section_gain(600, (100, 1100), 48000), 1.);
+    assert_eq!(section_gain(100, (100, 101), 48000), 1.);
+}
+
+#[test]
+fn section_loop_wraps_at_b_at_both_speeds() {
+    let bounds = loop_bounds(pack_region(Some(0.25), Some(0.75)), 8);
+    assert_eq!(bounds, (2, 6));
+    for half in [false, true] {
+        let (mut pos, mut mid) = (2, false);
+        for i in 0..24 {
+            assert_eq!(pos, 2 + (if half { i / 2 } else { i }) % 4);
+            assert_eq!(mid, half && i % 2 == 1);
+            advance(&mut pos, &mut mid, half, Some(bounds));
+        }
+    }
+    let track = std::array::from_fn::<_, 8, _>(|i| [i as f32; 2]);
+    assert_eq!(study_frame(&track, 5, true, Some(bounds)), Some([3.5; 2]));
+    for b in [None, Some(0.25), Some(1.1)] {
+        assert_eq!(loop_bounds(pack_region(Some(0.5), b), 8), (0, 8));
+    }
 }
 
 impl WasapiWavPlayer {
+    pub fn set_loop_region(&self, start_frac: Option<f32>, end_frac: Option<f32>) {
+        self.region
+            .store(pack_region(start_frac, end_frac), Ordering::Release);
+    }
     pub fn set_half_speed(&self, enabled: bool) {
         self.half_speed.store(enabled, Ordering::Release);
     }
@@ -360,6 +452,8 @@ impl WasapiWavPlayer {
         let half_speed = Arc::new(AtomicBool::new(false));
         let slow = half_speed.clone();
         let mut midpoint = false;
+        let region = Arc::new(AtomicU64::new(0));
+        let section = region.clone();
         let cur = cursor.clone();
         let stop_at = Arc::new(AtomicUsize::new(usize::MAX));
         let end = stop_at.clone();
@@ -401,31 +495,29 @@ impl WasapiWavPlayer {
                 } else {
                     cur.load(Ordering::Relaxed)
                 };
-                let looping = l_flag.load(Ordering::Relaxed);
+                let bits = section.load(Ordering::Acquire);
+                let looping = (bits != 0 || l_flag.load(Ordering::Relaxed))
+                    && end.load(Ordering::Acquire) == usize::MAX;
+                let wrap = looping.then(|| loop_bounds(bits, total_frames));
+                if let Some((a, b)) = wrap
+                    && (pos < a || pos >= b)
+                {
+                    pos = a;
+                    midpoint = false;
+                }
                 let mut max_l = 0.0_f32;
                 let mut max_r = 0.0_f32;
                 for frame in out.chunks_mut(out_ch) {
-                    if pos >= end.load(Ordering::Relaxed) {
+                    if pos >= end.load(Ordering::Relaxed) || pos >= total_frames {
                         p_flag.store(false, Ordering::Release);
                         frame.fill(0.);
                         continue;
-                    }
-                    if pos >= total_frames {
-                        if looping {
-                            pos = 0;
-                        } else {
-                            p_flag.store(false, Ordering::Relaxed);
-                            for s in frame.iter_mut() {
-                                *s = 0.0;
-                            }
-                            continue;
-                        }
                     }
                     let mut mix = [0f32; 2];
                     for (idx, track) in data.iter().enumerate() {
                         let target = f32::from_bits(levels[idx].load(Ordering::Relaxed));
                         current[idx].to(target, fade);
-                        if let Some(pair) = study_frame(track, pos, midpoint) {
+                        if let Some(pair) = study_frame(track, pos, midpoint, wrap) {
                             for ch in 0..2 {
                                 mix[ch] += pair[ch] * current[idx].value;
                             }
@@ -434,14 +526,18 @@ impl WasapiWavPlayer {
                     let a = blend.to(if lane.load(Ordering::Relaxed) { 1. } else { 0. }, fade);
                     let gain = transport.to(if active { 1. } else { 0. }, fade);
                     let stop = end.load(Ordering::Acquire).min(total_frames);
-                    let tail = if looping && stop == total_frames {
-                        1.
+                    let tail = if let Some(bounds) = wrap {
+                        if bits == 0 {
+                            1.
+                        } else {
+                            section_gain(pos, bounds, out_sr)
+                        }
                     } else {
                         (stop.saturating_sub(pos) as f32 / fade as f32).min(1.)
                     };
                     remaining = remaining.saturating_sub(1);
                     let old = remaining as f32 / fade as f32;
-                    let other = study_frame(&reference, pos, midpoint).unwrap_or_default();
+                    let other = study_frame(&reference, pos, midpoint, wrap).unwrap_or_default();
                     last = std::array::from_fn(|c| {
                         let v = (mix[c] * (1. - a) + other[c] * a) * gain * tail * (1. - old)
                             + previous[c] * old;
@@ -461,10 +557,7 @@ impl WasapiWavPlayer {
                         frame[0] = 0.5 * (l + r);
                     }
                     if active || gain > 0. {
-                        midpoint = half && !midpoint;
-                        if !midpoint {
-                            pos += 1;
-                        }
+                        advance(&mut pos, &mut midpoint, half, wrap);
                     }
                 }
                 time.store((pos as f64 / out_sr as f64).to_bits(), Ordering::Release);
@@ -495,6 +588,7 @@ impl WasapiWavPlayer {
             loop_on,
             half_speed,
             cursor,
+            region,
             pending_seek,
             stop_at,
             total_frames,
@@ -553,8 +647,7 @@ impl WasapiWavPlayer {
 
     pub fn seek_fraction(&self, frac: f32) {
         self.stop_at.store(usize::MAX, Ordering::Release);
-        let target = ((frac.clamp(0.0, 1.0) * self.total_frames as f32) as usize)
-            .min(self.total_frames.saturating_sub(1));
+        let target = seek_target(frac, self.total_frames);
         self.pending_seek.store(target, Ordering::Release);
         if !self.is_playing() {
             self.seconds.store(

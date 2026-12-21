@@ -49,6 +49,9 @@ pub struct V8RunSummary {
     pub inter_role_pocket_ms: f64,
     pub hook_approved_by_human: bool,
     pub preview_wav: Option<PathBuf>,
+    pub mastered_wav: Option<PathBuf>,
+    pub lyria_interaction_id: Option<String>,
+    pub previous_interaction_id: Option<String>,
     pub axis_scores: Vec<(String, f64)>,
     pub duration_sec: Option<f64>,
     pub rms_dbfs: Option<f64>,
@@ -248,6 +251,38 @@ pub fn decode_song_offline(
     decode_summary(out_dir)
 }
 
+pub fn run_master_match_offline(
+    repo_root: &Path,
+    run_dir: &Path,
+    decoded_notes: Option<&Path>,
+) -> Result<V8RunSummary> {
+    let mut cmd = pipeline(repo_root)?;
+    cmd.arg("--master-match").arg(run_dir);
+    if let Some(notes) = decoded_notes {
+        cmd.arg("--decoded-notes").arg(notes);
+    }
+    if !cmd.output()?.status.success() {
+        bail!("Local master match failed. Check the preview WAV and reference notes.");
+    }
+    let summary = load_v8_run_summary(run_dir)?;
+    if summary.mastered_wav.is_none() {
+        bail!("Master match did not produce a WAV.");
+    }
+    Ok(summary)
+}
+
+pub fn export_instrumental_bed_offline(repo_root: &Path, decoded_dir: &Path) -> Result<PathBuf> {
+    let output = pipeline(repo_root)?
+        .arg("--export-instrumental-bed")
+        .arg(decoded_dir)
+        .output()?;
+    let wav = decoded_dir.join("instrumental_bed.wav");
+    if !output.status.success() || !wav.is_file() {
+        bail!("Instrumental bed export failed. Check the six separated stems.");
+    }
+    Ok(wav)
+}
+
 pub fn check_stable_audio_health(repo_root: &Path) -> Result<(bool, String)> {
     let output = pipeline(repo_root)?
         .arg("--check-stable-audio-health")
@@ -445,10 +480,12 @@ pub fn load_v8_run_summary(run_dir: &Path) -> Result<V8RunSummary> {
         }
     }
 
-    let preview_wav = m["artifacts"]["preview_wav"]
-        .as_str()
-        .map(|rel| run_dir.join(rel))
-        .filter(|p| p.is_file());
+    let artifact = |name: &str| {
+        m["artifacts"][name]
+            .as_str()
+            .map(|rel| run_dir.join(rel))
+            .filter(|p| p.is_file())
+    };
 
     let run_id = run_dir
         .file_name()
@@ -471,7 +508,13 @@ pub fn load_v8_run_summary(run_dir: &Path) -> Result<V8RunSummary> {
         macro_lift_db: ver["macro_lift_db"].as_f64().unwrap_or(0.0),
         inter_role_pocket_ms: ver["inter_role_pocket_ms"].as_f64().unwrap_or(0.0),
         hook_approved_by_human: hook_approved,
-        preview_wav,
+        preview_wav: artifact("preview_wav"),
+        mastered_wav: artifact("mastered_wav"),
+        lyria_interaction_id: m["lyria_interaction_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned),
+        previous_interaction_id: m["previous_interaction_id"].as_str().map(str::to_owned),
         axis_scores,
         duration_sec: metrics["duration_sec"].as_f64().filter(|v| *v > 0.),
         rms_dbfs: metrics["rms_dbfs"].as_f64(),
@@ -841,7 +884,9 @@ mod tests {
               "preset_id": "opera_belico",
               "elapsed_sec": 1.25,
               "hook_approved_by_human": false,
-              "artifacts": {"preview_wav": null},
+              "artifacts": {"preview_wav": null,"mastered_wav":"master.wav"},
+"lyria_interaction_id":"child",
+"previous_interaction_id":"parent",
               "verification": {
                 "passed": true,
                 "audio_passed": true,
@@ -859,6 +904,15 @@ mod tests {
 
         let s1 = load_v8_run_summary(&dir).unwrap();
         assert_eq!(s1.title, "Test V8");
+        assert_eq!(s1.lyria_interaction_id.as_deref(), Some("child"));
+        assert_eq!(s1.previous_interaction_id.as_deref(), Some("parent"));
+        assert!(s1.mastered_wav.is_none());
+        let master = dir.join("master.wav");
+        fs::write(&master, []).unwrap();
+        assert_eq!(
+            load_v8_run_summary(&dir).unwrap().mastered_wav,
+            Some(master)
+        );
         assert!(s1.passed);
         assert!(!s1.hook_approved_by_human);
         assert_eq!(s1.axis_scores.len(), 2);

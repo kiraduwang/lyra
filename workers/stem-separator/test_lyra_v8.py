@@ -770,3 +770,114 @@ def test_lyria_4_permission_gate_and_mocked_pipeline(tmp_path, monkeypatch):
     assert res["lyria_interaction_id"] == "int_child_2"
     assert res["verification"]["passed"] is True
     assert (tmp_path / "lyria_run/preview_v8.wav").is_file()
+
+
+def _master_fixture(sr):
+    t = np.arange(sr) / sr
+    bass = .08 * np.sin(2*np.pi*65*t)
+    center = .025 * np.sin(2*np.pi*90*t) + .04 * np.sin(2*np.pi*680*t)
+    side = .015 * np.sin(2*np.pi*6100*t)
+    return np.column_stack((center+bass+side, center-bass-side))
+
+
+def test_master_match_pcm_and_bass(tmp_path):
+    from scipy import signal
+    import reference_master_v9 as master
+
+    src, dst = tmp_path/"source.wav", tmp_path/"master.wav"
+    sf.write(src, _master_fixture(44100), 44100, subtype="FLOAT")
+    result = master.match_master_to_reference(src, dst, target_dna={
+        "spectral_tilt": {"low": .999999, "mid": .000001, "high": 0}})
+    assert result["before"]["low_mono_corr"] < 0
+    gains = result["applied_band_gains_db"]
+    assert min(gains.values()) == -4 and max(gains.values()) == 4
+    assert sf.info(dst).subtype == "PCM_24"
+    y, sr = sf.read(dst)
+    assert sr == 48000 and y.shape == (48000, 2) and np.isfinite(y).all()
+    peak = 20*np.log10(np.abs(signal.resample_poly(y, 4, 1, axis=0)).max())
+    assert peak <= -1 and result["passed_true_peak"]
+    assert abs(peak - result["after"]["true_peak_dbtp"]) < 1e-6
+    assert abs(10*np.log10(np.mean(y*y)) + 10) < .5
+    low = signal.sosfiltfilt(signal.butter(6, 130, fs=sr, output="sos"), y, axis=0)
+    assert np.corrcoef(low.T)[0, 1] >= .99
+    assert result["after"]["low_mono_corr"] >= .99
+    assert np.std(y[:, 0] - y[:, 1]) > .001
+    json.dumps(result, allow_nan=False)
+
+
+def test_master_levels_and_inter_sample_peak(tmp_path):
+    from scipy import signal
+    import reference_master_v9 as master
+
+    src = tmp_path/"preview.wav"
+    data = _master_fixture(48000)
+    data[23999:24001] = .98
+    sf.write(src, data, 48000)
+    for requested, expected in [(-40, -16), (0, -8)]:
+        dst = tmp_path/f"{requested}.wav"
+        report = master.match_master_to_reference(src, dst, target_rms_dbfs=requested, ceiling_dbtp=-2)
+        y, _ = sf.read(dst)
+        assert 20*np.log10(np.abs(signal.resample_poly(y, 4, 1, axis=0)).max()) <= -2
+        assert abs(report["after"]["rms_dbfs"] - expected) < 2.5
+        assert not any(report["applied_band_gains_db"].values())
+
+
+def test_master_rejects_invalid_samples(tmp_path):
+    import pytest
+    import reference_master_v9 as master
+
+    src, dst = tmp_path/"invalid.wav", tmp_path/"out.wav"
+    for samples in (np.empty((0, 2)), np.full((40, 2), np.nan), np.full((40, 2), np.inf)):
+        sf.write(src, samples, 48000, subtype="FLOAT")
+        with pytest.raises(ValueError, match="Empty or non-finite"):
+            master.match_master_to_reference(src, dst)
+        assert not dst.exists()
+
+
+def test_master_match_cli(tmp_path, capsys):
+    import lyra_v8_pipeline as pipe
+
+    preview = tmp_path/"preview_v8.wav"
+    sf.write(preview, _master_fixture(48000), 48000)
+    original = preview.read_bytes()
+    path = tmp_path/"run_manifest_v8.json"
+    path.write_text(json.dumps(dict(title="Demo", artifacts=dict(preview_wav=preview.name))))
+    notes = tmp_path/"decoded_notes.json"
+    notes.write_text(json.dumps({"sound_signature": {"master": {
+        "spectral_tilt": {"low": .3, "mid": .4, "high": .3}}}}))
+    assert pipe.main(["--master-match", str(tmp_path), "--decoded-notes", str(notes),
+                      "--target-rms", "-14"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    manifest = json.loads(path.read_text())
+    assert manifest["title"] == "Demo" and preview.read_bytes() == original
+    assert manifest["artifacts"] == dict(preview_wav=preview.name, mastered_wav="mastered_v9.wav")
+    assert (tmp_path/"mastered_v9.wav").is_file()
+    assert summary["ok"] and manifest["master_metrics"]["after"] == summary["after"]
+    assert summary["applied_band_gains_db"]["high"] > 0
+    assert abs(summary["after"]["rms_dbfs"] + 14) < .5
+
+
+def test_export_instrumental_bed_cli(tmp_path, capsys):
+    import lyra_v8_pipeline as pipe
+
+    stems = tmp_path/"stems"
+    stems.mkdir()
+    data = _master_fixture(48000)
+    sf.write(stems/"Vocals.wav", data * 4, 48000, subtype="FLOAT")
+    sf.write(stems/"Bass.wav", data, 48000, subtype="FLOAT")
+    sf.write(stems/"Piano.wav", data * .5, 48000, subtype="FLOAT")
+    for name in ("instrumental_bed.wav", "custom.wav"):
+        out = tmp_path/name
+        extra = [] if name == "instrumental_bed.wav" else ["--out-file", str(out)]
+        assert pipe.main(["--export-instrumental-bed", str(tmp_path), *extra]) == 0
+        assert json.loads(capsys.readouterr().out) == dict(ok=True, wav_path=str(out), duration_sec=1.)
+        np.testing.assert_allclose(sf.read(out)[0], data * 1.5, atol=2e-7)
+
+
+def test_master_and_bed_operations_exclusive(tmp_path):
+    import pytest
+    import lyra_v8_pipeline as pipe
+
+    with pytest.raises(SystemExit) as exc:
+        pipe.main(["--master-match", str(tmp_path), "--export-instrumental-bed", str(tmp_path)])
+    assert exc.value.code == 2

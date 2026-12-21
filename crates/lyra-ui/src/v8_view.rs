@@ -16,12 +16,17 @@ const STRENGTHS: [&str; 3] = ["0.45", "0.65", "0.80"];
 pub(super) struct AceSettings {
     task: usize,
     engine: usize,
+    lyria_unlink: bool,
     composer: usize,
     strength: usize,
     review: Option<String>,
 }
 
 impl AceSettings {
+    fn branch_parent<'a>(&self, id: Option<&'a str>) -> Option<&'a str> {
+        id.filter(|_| self.engine == 4 && !self.lyria_unlink)
+    }
+
     fn display_name(&self) -> &'static str {
         const SHORT: [&str; ENGINES.len()] = [
             "Local",
@@ -114,6 +119,7 @@ impl LyraStudio {
         self.stop_preview();
         self.details = false;
         self.invalidate_review();
+        self.ace.lyria_unlink = false;
         self.v8_summary = run;
         self.score = self
             .v8_summary
@@ -459,13 +465,11 @@ impl LyraStudio {
                 });
             }
             4 => {
-                let prev_id = self.v8_summary.as_ref().and_then(|r| {
-                    fs::read_to_string(r.run_dir.join("run_manifest_v8.json"))
-                        .ok()
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                        .and_then(|v| v["lyria_interaction_id"].as_str().map(String::from))
-                        .filter(|s| !s.is_empty())
-                });
+                let interaction = self
+                    .v8_summary
+                    .as_ref()
+                    .and_then(|run| run.lyria_interaction_id.as_deref());
+                let prev_id = self.ace.branch_parent(interaction).map(str::to_owned);
                 let req = v8_bridge::V8LyriaRequest {
                     prompt: self.text.clone(),
                     out_dir: session::v8_output(),
@@ -597,15 +601,26 @@ impl LyraStudio {
         );
     }
 
-    fn preview_action(&self, path: PathBuf, dir: PathBuf, cx: &Context<Self>) -> impl IntoElement {
-        let active = self.preview.is_some() && self.playing;
+    fn preview_action(
+        &self,
+        path: PathBuf,
+        dir: PathBuf,
+        master: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.preview.is_some() && self.playing && self.preview_master == master;
         self.btn(
-            if active {
-                "Stop Preview"
-            } else {
-                "Play Preview"
+            match (master, active) {
+                (true, true) => "Stop Master",
+                (true, false) => "Play Master",
+                (false, true) => "Stop Preview",
+                (false, false) => "Play Preview",
             },
-            "preview-action",
+            if master {
+                "master-action"
+            } else {
+                "preview-action"
+            },
             Some(ICE),
             cx,
             move |s, _, cx| {
@@ -618,7 +633,7 @@ impl LyraStudio {
                 s.job("Opening preview…", cx, move || {
                     let rate = WasapiWavPlayer::output_rate()?;
                     let tracks = WasapiWavPlayer::decode_tracks(&[path], rate)?;
-                    Ok(Done::Preview(tracks, rate, dir))
+                    Ok(Done::Preview(tracks, rate, dir, master))
                 });
             },
         )
@@ -652,14 +667,13 @@ impl LyraStudio {
             })
             .child(score_chip(run))
             .when(!self.busy, |d| {
-                d.child(self.preview_action(path.clone(), run.run_dir.clone(), cx))
-                    .child(self.btn(
-                        "Load into Arrangement",
-                        "load-preview",
-                        None,
-                        cx,
-                        move |s, _, cx| s.run("import", vec![path.clone()], cx),
-                    ))
+                d.child(self.btn(
+                    "Load into Arrangement",
+                    "load-preview",
+                    None,
+                    cx,
+                    move |s, _, cx| s.run("import", vec![path.clone()], cx),
+                ))
             });
         lane(head, content)
     }
@@ -677,12 +691,64 @@ impl LyraStudio {
                     open_in_explorer(preview.as_deref().filter(|p| p.is_file()).unwrap_or(&dir));
                 }),
             );
-        if let Some(path) = run.preview_wav.clone() {
-            if !self.busy && !self.stems.is_empty() {
-                gate = gate.child(self.preview_action(path, run.run_dir.clone(), cx));
-            }
-        } else {
+        if self.ace.engine == 4
+            && let Some(id) = &run.lyria_interaction_id
+        {
+            let fresh = self.ace.branch_parent(Some(id)).is_none();
+            let label = if fresh {
+                "Fresh Song".to_owned()
+            } else {
+                format!("Branching · {}", id.chars().take(8).collect::<String>())
+            };
+            gate = gate.child(m3_chip(label, ICE, M3_OUTLINE)).child(self.btn(
+                if fresh { "Link Branch" } else { "New Song" },
+                "lyria-branch",
+                None,
+                cx,
+                |s, _, _| {
+                    s.invalidate_review();
+                    s.ace.lyria_unlink = !s.ace.lyria_unlink;
+                },
+            ));
+        }
+        if run.preview_wav.is_none() {
             gate = gate.child(label("Preview WAV unavailable", M3_WARNING));
+        }
+        if !self.busy {
+            for (path, master) in [(&run.preview_wav, false), (&run.mastered_wav, true)] {
+                if let Some(path) = path {
+                    gate = gate.child(self.preview_action(
+                        path.clone(),
+                        run.run_dir.clone(),
+                        master,
+                        cx,
+                    ));
+                }
+            }
+            if run.preview_wav.is_some() {
+                let dir = run.run_dir.clone();
+                gate = gate.child(self.btn(
+                    "Master Match · 0 CU",
+                    "master-match",
+                    Some(ICE),
+                    cx,
+                    move |s, _, cx| {
+                        let dir = dir.clone();
+                        let decoded_notes = s
+                            .decoded
+                            .as_ref()
+                            .map(|d| d.out_dir.join("decoded_notes.json"));
+                        s.job("Matching master…", cx, move || {
+                            let summary = v8_bridge::run_master_match_offline(
+                                &root(),
+                                &dir,
+                                decoded_notes.as_deref(),
+                            )?;
+                            Ok(Done::V8Approved(summary, "Master match ready (0 CU)"))
+                        });
+                    },
+                ));
+            }
         }
         if run.hook_approved_by_human {
             gate = gate.child(m3_chip("Hook approved", M3_SUCCESS, M3_OUTLINE));
@@ -734,7 +800,10 @@ impl LyraStudio {
                     s.job("Approving hook atomically…", cx, move || {
                         v8_bridge::approve_v8_hook_atomic(&dir)?;
                         let _ = v8_bridge::record_v8_approval(&root(), &dir);
-                        Ok(Done::V8Approved(v8_bridge::load_v8_run_summary(&dir)?))
+                        Ok(Done::V8Approved(
+                            v8_bridge::load_v8_run_summary(&dir)?,
+                            "Hook approved.",
+                        ))
                     });
                 }),
             );
@@ -1046,6 +1115,20 @@ mod tests {
         assert_eq!(metric(Some(0.0), 1), "0.0");
     }
     #[test]
+    fn lyria_new_song_omits_parent_until_relinked() {
+        let mut settings = AceSettings {
+            engine: 4,
+            ..Default::default()
+        };
+        assert_eq!(settings.branch_parent(None), None);
+        assert_eq!(settings.branch_parent(Some("parent")), Some("parent"));
+        settings.lyria_unlink = true;
+        assert_eq!(settings.branch_parent(Some("parent")), None);
+        settings.lyria_unlink = false;
+        assert_eq!(settings.branch_parent(Some("parent")), Some("parent"));
+    }
+
+    #[test]
     fn lyria_has_a_transport_label_and_needs_confirmation() {
         let settings = AceSettings {
             engine: 4,
@@ -1120,6 +1203,7 @@ mod tests {
     fn remote_review_includes_selected_parameters() {
         let settings = AceSettings {
             engine: 3,
+            lyria_unlink: false,
             composer: 0,
             task: 2,
             strength: 2,
