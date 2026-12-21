@@ -1,14 +1,16 @@
 //! Native workstation surfaces and compact GPUI controls.
 use gpui::{Div, SharedString, div, prelude::*, px, rgb};
 
-pub const LCD: u32 = 0x0A0D12;
-pub const HEADER: u32 = 0x1A1D24;
+pub const LCD: u32 = 0x080B10;
+pub const HEADER: u32 = 0x171C26;
+pub const COLORS: [u32; 7] = [
+    M3_PRIMARY, 0x4785FF, 0xA78BFA, 0x34D399, 0xFB83AA, 0xFBBF24, 0x90B4CD,
+];
 pub const STEPS: [u32; 4] = [0x2DD4BF, 0x3B82F6, 0x6366F1, 0xA855F7];
-pub const M3_BG: u32 = 0x101218;
-pub const M3_SURFACE: u32 = 0x1C1F26;
-pub const M3_SURFACE_1: u32 = 0x161920;
-pub const M3_SURFACE_2: u32 = 0x1F2430;
-pub const M3_SURFACE_3: u32 = 0x282E3D;
+pub const M3_BG: u32 = 0x0D1017;
+pub const M3_SURFACE_1: u32 = 0x121721;
+pub const M3_SURFACE_2: u32 = 0x242C3A;
+pub const M3_SURFACE_3: u32 = 0x303C50;
 pub const M3_OUTLINE: u32 = 0x3A4154;
 pub const M3_OUTLINE_SOFT: u32 = 0x2C313C;
 
@@ -20,6 +22,14 @@ pub const M3_WARNING: u32 = 0xFBBF24;
 pub const M3_ERROR: u32 = 0xF87171;
 pub const M3_TEXT: u32 = 0xE6E9F2;
 pub const M3_TEXT_MUTED: u32 = 0x9AA3B8;
+
+pub fn graphite() -> gpui::Background {
+    gpui::linear_gradient(
+        180.,
+        gpui::linear_color_stop(rgb(0x222A37), 0.),
+        gpui::linear_color_stop(rgb(HEADER), 1.),
+    )
+}
 
 pub fn glow(color: u32, opacity: u32, radius: f32) -> gpui::BoxShadow {
     gpui::BoxShadow::new(px(0.), px(0.), gpui::rgba((color << 8) | opacity).into())
@@ -51,7 +61,7 @@ pub fn m3_button(accent: Option<u32>) -> Div {
         .flex_shrink_0()
         .h(px(26.))
         .px_2()
-        .rounded_full()
+        .rounded(px(6.))
         .whitespace_nowrap()
         .cursor_pointer()
         .border_1()

@@ -112,11 +112,24 @@ pub struct RegionSlice {
 pub struct Data {
     pub bpm: f64,
     regions: Vec<RegionSlice>,
+    pub stereo: Vec<Vec<[f32; 2]>>,
     pub stems: Vec<Bars>,
     master: Bars,
     old: Bars,
     spectrum: Vec<Arc<[u8]>>,
     cuts: Vec<(f32, f32, String)>,
+}
+pub(super) const PEAK_FRAMES: usize = 1024;
+// Keep both channels at playback resolution independently of the zoomed-out waveform.
+pub(super) fn stereo_peaks(frames: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    frames
+        .chunks(PEAK_FRAMES)
+        .map(|chunk| {
+            chunk.iter().fold([0.0_f32; 2], |[l, r], frame| {
+                [l.max(frame[0].abs()), r.max(frame[1].abs())]
+            })
+        })
+        .collect()
 }
 impl Data {
     pub fn build(info: Value, paths: &[PathBuf], pcm: &[Vec<[f32; 2]>], old: &[[f32; 2]]) -> Self {
@@ -128,6 +141,7 @@ impl Data {
             ..Default::default()
         };
         for (p, frames) in paths.iter().zip(pcm) {
+            data.stereo.push(stereo_peaks(frames));
             data.stems
                 .push(cached(p).unwrap_or_else(|_| buckets(frames)))
         }

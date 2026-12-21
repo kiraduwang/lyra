@@ -265,7 +265,7 @@ impl LyraStudio {
                 cx.notify();
             }));
 
-        let mut dock = col().gap_2();
+        let mut dock = col().gap_2().child(self.recent(cx));
         if let Some(run) = &self.v8_summary {
             dock = dock.child(self.v8_dashboard(run, cx));
         }
@@ -899,7 +899,7 @@ impl LyraStudio {
         let time = self.preview.as_ref().map(|p| p.position_secs().0 as f64);
         let cursor = time.and_then(|t| self.score.bar_position(t));
         for (i, name) in ["Bass", "Guitar", "Choir / Brass"].iter().enumerate() {
-            let color = COLORS[i + 1];
+            let color = COLORS[[2, 1, 5][i]];
             let mut clips = div()
                 .relative()
                 .flex_1()
