@@ -21,9 +21,18 @@ const COLORS: [u32; 7] = [
     ICE, 0x3B82F6, 0x8B5CF6, 0x14B8A6, 0xE59AB7, 0xF4D680, 0x90B4CD,
 ];
 const V8_METERS: [&str; 5] = ["3/4", "6/8", "4/4", "5/8", "7/8"];
-const V8_KEYS: [&str; 6] = [
-    "E Minor", "D Minor", "C Minor", "A Minor", "C Major", "G Major",
+/// All 24 keys, spelled exactly like `PITCH_CLASSES` in `reference_deconstructor.py`.
+const V8_KEYS: [&str; 24] = [
+    "E Minor", "F Minor", "F# Minor", "G Minor", "G# Minor", "A Minor", "A# Minor", "B Minor",
+    "C Minor", "C# Minor", "D Minor", "D# Minor", "E Major", "F Major", "F# Major", "G Major",
+    "G# Major", "A Major", "A# Major", "B Major", "C Major", "C# Major", "D Major", "D# Major",
 ];
+
+fn option_index(options: &[&str], value: &str) -> Option<usize> {
+    options
+        .iter()
+        .position(|option| option.eq_ignore_ascii_case(value.trim()))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StudioMode {
@@ -129,6 +138,8 @@ struct LyraStudio {
     select_all: bool,
     v8_meter_idx: usize,
     v8_key_idx: usize,
+    /// True while Meter/Key hold decoded values rather than a manual pick.
+    grid_from_decode: bool,
     preview: Option<WasapiWavPlayer>,
     score: v8_view::Score,
     v8_summary: Option<V8RunSummary>,
@@ -171,6 +182,7 @@ impl LyraStudio {
             select_all: false,
             v8_meter_idx: 0,
             v8_key_idx: 0,
+            grid_from_decode: false,
             preview: None,
             score: Default::default(),
             v8_summary: None,
@@ -307,6 +319,11 @@ impl LyraStudio {
                                 s.dir = bank.dir;
                                 s.paths = bank.paths;
                                 s.half_speed = false;
+                                if let Some(study) = &decoded {
+                                    s.adopt_decoded_grid(&study.meter, &study.key);
+                                } else if !mix && s.grid_from_decode {
+                                    s.reset_grid();
+                                }
                                 s.decoded = decoded;
                                 if s.decoded.is_none() {
                                     s.title = bank.title;
@@ -412,7 +429,24 @@ impl LyraStudio {
             }
         }
     }
+    /// Point the Meter and Key pickers, and so every generation job, at the decoded song.
+    fn adopt_decoded_grid(&mut self, meter: &str, key: &str) {
+        self.reset_grid();
+        if let Some(idx) = option_index(&V8_METERS, meter) {
+            self.v8_meter_idx = idx;
+        }
+        if let Some(idx) = option_index(&V8_KEYS, key) {
+            self.v8_key_idx = idx;
+        }
+        self.grid_from_decode = true;
+    }
+    fn reset_grid(&mut self) {
+        self.v8_meter_idx = 0;
+        self.v8_key_idx = 0;
+        self.grid_from_decode = false;
+    }
     fn clear_session(&mut self) {
+        self.reset_grid();
         self.playing = false;
         self.player = None;
         self.visual = Default::default();
@@ -691,6 +725,7 @@ impl LyraStudio {
                 |s, _, _| {
                     s.invalidate_review();
                     s.v8_meter_idx = (s.v8_meter_idx + 1) % V8_METERS.len();
+                    s.grid_from_decode = false;
                 },
             ))
             .child(self.btn(
@@ -701,6 +736,7 @@ impl LyraStudio {
                 |s, _, _| {
                     s.invalidate_review();
                     s.v8_key_idx = (s.v8_key_idx + 1) % V8_KEYS.len();
+                    s.grid_from_decode = false;
                 },
             ))
             .child(self.engine_pill(cx));
@@ -1554,6 +1590,24 @@ fn render_job(file: PathBuf) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_decoder_key_and_meter_is_selectable() {
+        for tonic in [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ] {
+            for mode in ["Major", "Minor"] {
+                let key = format!("{tonic} {mode}");
+                let idx = option_index(&V8_KEYS, &key).expect("decoder key missing from picker");
+                assert_eq!(V8_KEYS[idx], key);
+            }
+        }
+        for meter in ["3/4", "4/4"] {
+            assert!(option_index(&V8_METERS, meter).is_some());
+        }
+        assert_eq!(V8_KEYS[0], "E Minor");
+        assert_eq!(option_index(&V8_KEYS, "H Minor"), None);
+    }
+
     #[test]
     fn study_solos_switch_live_without_resetting_faders() {
         let mut tracks =
