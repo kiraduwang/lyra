@@ -1320,7 +1320,7 @@ impl LyraStudio {
         d.child(
             label(self.status_line.clone(), if self.busy { ICE } else { DIM })
                 .truncate()
-                .px_2()
+                .px_4()
                 .py_1()
                 .bg(rgb(LCD)),
         )

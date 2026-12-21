@@ -421,18 +421,22 @@ impl LyraStudio {
             .border_color(rgb(M3_OUTLINE))
             .child(
                 row()
-                    .px_3()
-                    .py_1()
+                    .px_4()
+                    .py_2()
                     .bg(graphite())
                     .border_b_1()
                     .border_color(rgb(M3_OUTLINE_SOFT))
-                    .child(tabs),
+                    .child(tabs)
+                    .child(div().flex_1())
+                    .when(self.drawer == Drawer::Ai, |d| {
+                        d.child(self.ai_header_controls(cx))
+                    }),
             )
             .child(
                 div()
                     .id(("drawer", self.drawer as usize))
-                    .px_3()
-                    .py_1()
+                    .px_4()
+                    .py_2()
                     .max_h(px(
                         (f32::from(window.viewport_size().height) * 0.42).min(335.)
                     ))

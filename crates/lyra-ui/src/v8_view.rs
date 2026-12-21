@@ -20,6 +20,7 @@ pub(super) struct AceSettings {
     composer: usize,
     strength: usize,
     review: Option<String>,
+    show_runs: bool,
 }
 
 impl AceSettings {
@@ -201,12 +202,11 @@ impl LyraStudio {
             ));
         }
         row()
-            .px_3()
             .py_1()
             .flex_shrink_0()
-            .child(m3_caption().child("Recent runs"))
+            .child(m3_caption().child("History"))
             .when(self.v8_runs.is_empty(), |d| {
-                d.child(m3_caption().child("No local runs yet"))
+                d.child(m3_caption().child("No runs yet"))
             })
             .child(
                 div()
@@ -217,58 +217,13 @@ impl LyraStudio {
                     .child(strip),
             )
             .when(self.v8_summary.is_some(), |d| {
-                d.child(self.btn("Close run", "close-run", None, cx, |s, _, _| {
+                d.child(self.btn("Close", "close-run", None, cx, |s, _, _| {
                     s.show_v8_run(None)
                 }))
             })
     }
-    pub(super) fn v8_workspace(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn ai_header_controls(&self, cx: &Context<Self>) -> gpui::Div {
         let local = self.ace.engine == 0;
-        let mut prompt = self.text.clone();
-        if prompt.is_empty() {
-            prompt = "Describe the arrangement, instruments and mood…".into();
-        } else if !self.select_all && self.prompt_focus.is_focused(window) {
-            prompt.insert(char_to_byte(&prompt, self.cursor), '│');
-        }
-        let input = m3_body()
-            .id("brief")
-            .track_focus(&self.prompt_focus)
-            .on_mouse_down_out(cx.listener(|s, _, w, cx| {
-                if s.prompt_focus.is_focused(w) {
-                    s.select_all = false;
-                    w.focus(&s.focus, cx);
-                    cx.notify();
-                }
-            }))
-            .flex_1()
-            .min_w_0()
-            .h(px(38.))
-            .overflow_y_scroll()
-            .px_2()
-            .py_1()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(M3_OUTLINE))
-            .bg(rgb(if self.select_all {
-                M3_PRIMARY_CONTAINER
-            } else {
-                LCD
-            }))
-            .text_color(rgb(if self.text.is_empty() { DIM } else { M3_TEXT }))
-            .cursor_text()
-            .whitespace_normal()
-            .child(prompt)
-            .on_click(cx.listener(|s, _, w, cx| {
-                s.cursor = s.text.chars().count();
-                s.select_all = false;
-                w.focus(&s.prompt_focus, cx);
-                cx.notify();
-            }));
-
-        let mut dock = col().gap_2().child(self.recent(cx));
-        if let Some(run) = &self.v8_summary {
-            dock = dock.child(self.v8_dashboard(run, cx));
-        }
         let mut controls = row().gap_1().flex_wrap().child(self.btn(
             format!("Engine  {}  ›", ENGINES[self.ace.engine]),
             "engine",
@@ -340,59 +295,118 @@ impl LyraStudio {
                 },
             ));
         }
+        if !self.v8_runs.is_empty() {
+            let open = self.ace.show_runs || self.v8_summary.is_some();
+            controls = controls.child(self.btn(
+                format!("History ({})", self.v8_runs.len()),
+                "toggle-runs",
+                open.then_some(ICE),
+                cx,
+                |s, _, _| {
+                    s.ace.show_runs = !s.ace.show_runs;
+                    if !s.ace.show_runs {
+                        s.show_v8_run(None);
+                    }
+                },
+            ));
+        }
         if self.ace.remote() {
             controls = controls.child(m3_caption().child("0 CU / $0 until confirmed"));
         }
-        dock = dock
-            .child(controls.border_t_1().border_color(rgb(M3_OUTLINE)).pt_2())
-            .child(
-                row()
-                    .child(label("Prompt", DIM))
-                    .child(input)
-                    .when(!self.busy, |d| {
-                        d.child(self.btn(
-                            "Lyria 4 Blueprint",
-                            "lyria-blueprint",
-                            None,
-                            cx,
-                            |s, _, cx| {
-                                let repo = root();
-                                let ref_p = s.original.clone();
-                                let dec_dir = s.decoded.as_ref().map(|d| d.out_dir.clone());
-                                let bpm = s.decoded.as_ref().map(|d| d.bpm);
-                                let meter = V8_METERS[s.v8_meter_idx % V8_METERS.len()].to_string();
-                                let key = V8_KEYS[s.v8_key_idx % V8_KEYS.len()].to_string();
-                                let prompt = s.text.clone();
-                                let out_dir = session::v8_output();
-                                s.job("Building 0-CU Lyria 4 blueprint…", cx, move || {
-                                    let req = v8_bridge::V8LyriaBlueprintRequest {
-                                        reference: ref_p.as_deref(),
-                                        decoded_dir: dec_dir.as_deref(),
-                                        out_dir: &out_dir,
-                                        prompt: &prompt,
-                                        meter: &meter,
-                                        key: &key,
-                                        bpm,
-                                    };
-                                    let (path, text) =
-                                        v8_bridge::generate_lyria_blueprint_offline(&repo, &req)?;
-                                    Ok(Done::Blueprint(path, text))
-                                });
-                            },
-                        ))
-                        .child(self.btn(
-                            if self.ace.remote() {
-                                "Review Job"
-                            } else {
-                                "Run Local"
-                            },
-                            "primary",
-                            Some(ICE),
-                            cx,
-                            |s, _, cx| s.primary_action(cx),
-                        ))
-                    }),
-            );
+        controls
+    }
+    pub(super) fn v8_workspace(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let mut prompt = self.text.clone();
+        if prompt.is_empty() {
+            prompt = "Describe the arrangement, instruments and mood…".into();
+        } else if !self.select_all && self.prompt_focus.is_focused(window) {
+            prompt.insert(char_to_byte(&prompt, self.cursor), '│');
+        }
+        let input = m3_body()
+            .id("brief")
+            .track_focus(&self.prompt_focus)
+            .on_mouse_down_out(cx.listener(|s, _, w, cx| {
+                if s.prompt_focus.is_focused(w) {
+                    s.select_all = false;
+                    w.focus(&s.focus, cx);
+                    cx.notify();
+                }
+            }))
+            .flex_1()
+            .min_w_0()
+            .h(px(38.))
+            .overflow_y_scroll()
+            .px_3()
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(M3_OUTLINE))
+            .bg(rgb(if self.select_all {
+                M3_PRIMARY_CONTAINER
+            } else {
+                LCD
+            }))
+            .text_color(rgb(if self.text.is_empty() { DIM } else { M3_TEXT }))
+            .cursor_text()
+            .whitespace_normal()
+            .child(prompt)
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.cursor = s.text.chars().count();
+                s.select_all = false;
+                w.focus(&s.prompt_focus, cx);
+                cx.notify();
+            }));
+
+        let mut dock = col().gap_2();
+        if self.ace.show_runs || self.v8_summary.is_some() {
+            dock = dock.child(self.recent(cx));
+        }
+        if let Some(run) = &self.v8_summary {
+            dock = dock.child(self.v8_dashboard(run, cx));
+        }
+        dock = dock.child(row().gap_2().child(input).when(!self.busy, |d| {
+            d.child(self.btn(
+                "Lyria 4 Blueprint",
+                "lyria-blueprint",
+                None,
+                cx,
+                |s, _, cx| {
+                    let repo = root();
+                    let ref_p = s.original.clone();
+                    let dec_dir = s.decoded.as_ref().map(|d| d.out_dir.clone());
+                    let bpm = s.decoded.as_ref().map(|d| d.bpm);
+                    let meter = V8_METERS[s.v8_meter_idx % V8_METERS.len()].to_string();
+                    let key = V8_KEYS[s.v8_key_idx % V8_KEYS.len()].to_string();
+                    let prompt = s.text.clone();
+                    let out_dir = session::v8_output();
+                    s.job("Building 0-CU Lyria 4 blueprint…", cx, move || {
+                        let req = v8_bridge::V8LyriaBlueprintRequest {
+                            reference: ref_p.as_deref(),
+                            decoded_dir: dec_dir.as_deref(),
+                            out_dir: &out_dir,
+                            prompt: &prompt,
+                            meter: &meter,
+                            key: &key,
+                            bpm,
+                        };
+                        let (path, text) =
+                            v8_bridge::generate_lyria_blueprint_offline(&repo, &req)?;
+                        Ok(Done::Blueprint(path, text))
+                    });
+                },
+            ))
+            .child(self.btn(
+                if self.ace.remote() {
+                    "Review Job"
+                } else {
+                    "Run Local"
+                },
+                "primary",
+                Some(ICE),
+                cx,
+                |s, _, cx| s.primary_action(cx),
+            ))
+        }));
         if let Some(review) = &self.ace.review {
             dock = dock.child(
                 row()
@@ -1208,6 +1222,7 @@ mod tests {
             task: 2,
             strength: 2,
             review: None,
+            show_runs: false,
         };
         assert!(settings.summary(None, "5/8", "G Major", "strings").is_err());
         let summary = settings
