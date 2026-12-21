@@ -6,6 +6,166 @@ use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 pub(super) const TRACK_WIDTH: f32 = 210.;
 const RULER_HEIGHT: f32 = 23.;
 
+pub(super) fn playhead(pos: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, w, _| {
+            let x = f32::from(b.origin.x) + pos.clamp(0., 1.) * f32::from(b.size.width);
+            let y = f32::from(b.origin.y);
+            rect(w, x - 0.75, y, 1.5, f32::from(b.size.height), 0xffffffff);
+            let mut tip = gpui::PathBuilder::fill();
+            tip.move_to(point(px(x - 7.), px(y + 2.)));
+            tip.line_to(point(px(x + 7.), px(y + 2.)));
+            tip.line_to(point(px(x), px(y + 13.)));
+            tip.close();
+            if let Ok(path) = tip.build() {
+                w.paint_path(path, rgb(0xffffff));
+            }
+        },
+    )
+    .absolute()
+    .left(px(TRACK_WIDTH))
+    .right_0()
+    .top_0()
+    .bottom_0()
+}
+
+impl LyraStudio {
+    pub(super) fn piano_roll(&self, cx: &Context<Self>) -> gpui::Div {
+        const KEYS: f32 = 34.;
+        const HEIGHT: f32 = 136.;
+        let Some(study) = self.decoded.clone() else {
+            return div();
+        };
+        let (low, high) = study
+            .notes
+            .iter()
+            .fold((32, 76), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+        let dy = HEIGHT / f32::from(high - low + 1);
+        let top = move |pitch: u8| f32::from(high - pitch) * dy;
+        let duration = self.player.as_ref().map_or(0., |p| p.position_secs().1);
+        let pos = self.transport().map_or(0., |p| p.progress());
+        let (num, den) = meter_parts(V8_METERS[self.v8_meter_idx]);
+        let bars = duration * study.bpm as f32 * den as f32 / (240. * num as f32);
+        let solos: Vec<_> = self
+            .stems
+            .iter()
+            .filter(|s| s.solo)
+            .map(|s| s.name.clone())
+            .collect();
+        let lanes = canvas(
+            |_, _, _| (),
+            move |b, _, w, _| {
+                let x = f32::from(b.origin.x);
+                let y = f32::from(b.origin.y);
+                let width = f32::from(b.size.width) - KEYS;
+                let start = x + KEYS;
+                if width <= 0. {
+                    return;
+                }
+                rect(w, x, y, KEYS, HEIGHT, 0xdde3edff);
+                for pitch in low..=high {
+                    let black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
+                    let line = y + top(pitch);
+                    if black {
+                        rect(w, x, line, 18., dy, 0x303745ff);
+                    } else {
+                        rect(w, x, line + dy - 0.5, KEYS, 0.5, 0x65718280);
+                    }
+                    rect(
+                        w,
+                        start,
+                        line,
+                        width,
+                        dy,
+                        if black { 0x111723ff } else { 0x192130ff },
+                    );
+                    if pitch % 12 == 0 {
+                        rect(w, start, line + dy - 0.7, width, 0.7, 0x829ec251);
+                    }
+                }
+                let step = (bars * 5. / width).ceil().max(1.) as usize;
+                for i in (0..(bars.ceil() as usize).min(100000)).step_by(step) {
+                    rect(
+                        w,
+                        start + width * i as f32 / bars,
+                        y,
+                        1.,
+                        HEIGHT,
+                        if i % 4 == 0 { 0x9eb0cd66 } else { 0x879bbb2e },
+                    );
+                }
+                if duration > 0. {
+                    // Paint the solo layer last so overlapping notes stay legible.
+                    for active in [false, true] {
+                        for n in &study.notes {
+                            if n.start_sec >= duration
+                                || active
+                                    != (solos.is_empty()
+                                        || solos.iter().any(|s| s.eq_ignore_ascii_case(&n.role)))
+                            {
+                                continue;
+                            }
+                            let u = width * (n.start_sec / duration);
+                            let length = (width
+                                * ((n.end_sec.min(duration) - n.start_sec) / duration))
+                                .max(1.5)
+                                .min(width - u);
+                            let line = y + top(n.pitch);
+                            let color = console::role(&n.role).0 << 8;
+                            if active {
+                                rect(w, start + u, line - 1., length, dy + 2., color | 42);
+                            }
+                            rect(
+                                w,
+                                start + u,
+                                line,
+                                length,
+                                (dy - 0.4).max(1.),
+                                color
+                                    | if active {
+                                        128 + u32::from(n.velocity)
+                                    } else {
+                                        34
+                                    },
+                            );
+                        }
+                    }
+                }
+                rect(w, start + pos * (width - 1.5), y, 1.5, HEIGHT, 0xffffffff);
+            },
+        )
+        .absolute()
+        .size_full();
+        div()
+            .relative()
+            .h(px(HEIGHT))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded_md()
+            .child(lanes)
+            .children((2..=5).map(|oct| {
+                div()
+                    .absolute()
+                    .left(px(19.))
+                    .top(px(top((oct + 1) * 12) + dy / 2. - 5.))
+                    .text_size(px(9.))
+                    .line_height(px(10.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(LCD))
+                    .child(format!("C{oct}"))
+            }))
+            .child(
+                seekable(div(), cx)
+                    .absolute()
+                    .left(px(KEYS))
+                    .right_0()
+                    .top_0()
+                    .bottom_0(),
+            )
+    }
+}
+
 pub(super) fn seekable(view: gpui::Div, cx: &Context<LyraStudio>) -> gpui::Div {
     let geometry = Rc::new(Cell::new((0f32, 0f32)));
     let read = geometry.clone();
@@ -244,13 +404,19 @@ fn rect(w: &mut Window, x: f32, y: f32, width: f32, height: f32, c: u32) {
         rgba(c),
     ));
 }
-pub fn plot(
+pub(super) fn region_plot(bars: Bars, pos: f32, color: u32) -> impl IntoElement {
+    // The arrangement draws one continuous cursor across all track lanes.
+    plot(bars, pos, color, 58., 0., None, false)
+}
+
+fn plot(
     bars: Bars,
     pos: f32,
     color: u32,
     h: f32,
     beats: f32,
     mark: Option<(usize, usize)>,
+    cursor: bool,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -282,19 +448,21 @@ pub fn plot(
                 )
             }
             let step = width / bars.len().max(1) as f32;
+            let center = y + height * 0.5;
             for (i, [lo, hi]) in bars.iter().enumerate() {
                 let t = i as f32 * step;
-                let top = hi.max(0.).sqrt().min(1.) * height * 0.48;
+                let peak = lo.abs().max(hi.abs()).sqrt().min(1.) * height * 0.48;
                 rect(
                     w,
                     x + t,
-                    y + height * 0.5 - top,
-                    step.max(1.),
-                    (top + (-lo).max(0.).sqrt().min(1.) * height * 0.48).max(1.),
-                    (color << 8) | if t <= pos * width { 255 } else { 100 },
+                    center - peak,
+                    (step - 0.35).max(1.),
+                    2. * peak,
+                    (color << 8) | if t <= pos * width { 255 } else { 185 },
                 );
             }
-            if pos >= 0. {
+            rect(w, x, center, width, 1., 0xffffff88);
+            if cursor && pos >= 0. {
                 rect(w, x + pos * width, y, 1.5, height, 0xffffffff)
             }
         },
@@ -366,6 +534,7 @@ impl LyraStudio {
                 78.,
                 end * data.bpm as f32 / 60.,
                 self.mark,
+                true,
             ))
             .child(
                 canvas(
@@ -421,7 +590,7 @@ impl LyraStudio {
                         .child(label(title, color).w(px(84.)))
                         .child(
                             seekable(div().flex_1(), cx)
-                                .child(plot(bars, pos, color, 25., 0., None)),
+                                .child(plot(bars, pos, color, 25., 0., None, true)),
                         )
                         .child(
                             label(

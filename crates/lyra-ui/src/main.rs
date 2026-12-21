@@ -105,6 +105,43 @@ fn open_in_explorer(target: &Path) {
     let _ = explorer.arg(target).spawn();
 }
 
+fn meter_parts(meter: &str) -> (u32, u32) {
+    meter
+        .split_once('/')
+        .and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?)))
+        .filter(|&(n, d)| n > 0 && d > 0)
+        .unwrap_or((4, 4))
+}
+
+fn bar_beat(sec: f32, bpm: f64, meter: &str) -> (u64, u64) {
+    let (num, den) = meter_parts(meter);
+    let beat = (f64::from(sec) * bpm * f64::from(den) / 240.) as u64;
+    (
+        1u64.saturating_add(beat / u64::from(num)),
+        1 + beat % u64::from(num),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelShortcut {
+    Inspector,
+    Drawer(Drawer),
+}
+
+fn panel_shortcut(key: &str, editing: bool, held: bool) -> Option<PanelShortcut> {
+    if editing || held {
+        return None;
+    }
+    Some(match key {
+        "i" => PanelShortcut::Inspector,
+        "x" => PanelShortcut::Drawer(Drawer::Mixer),
+        "p" => PanelShortcut::Drawer(Drawer::Study),
+        "a" => PanelShortcut::Drawer(Drawer::Ai),
+        "e" => PanelShortcut::Drawer(Drawer::Export),
+        _ => return None,
+    })
+}
+
 fn transport_shortcut(key: &str, editing: bool, held: bool) -> bool {
     key == "space" && !editing && !held
 }
@@ -124,13 +161,14 @@ struct LyraStudio {
     visible: bool,
     inspector: bool,
     drawer: Drawer,
+    collapsed: bool,
     playing: bool,
     loop_on: bool,
     loop_a: Option<f32>,
     loop_b: Option<f32>,
     preview_master: bool,
     tick_running: bool,
-    decoded: Option<V8DecodeSummary>,
+    decoded: Option<Arc<V8DecodeSummary>>,
     original: Option<PathBuf>,
     half_speed: bool,
     player: Option<WasapiWavPlayer>,
@@ -173,6 +211,7 @@ impl LyraStudio {
             visible: true,
             inspector: true,
             drawer: Drawer::Ai,
+            collapsed: false,
             playing: false,
             loop_on: false,
             loop_a: None,
@@ -356,9 +395,9 @@ impl LyraStudio {
                                     s.reset_grid();
                                 }
                                 if decoded.is_some() {
-                                    s.drawer = Drawer::Study;
+                                    s.open_drawer(Drawer::Study);
                                 }
-                                s.decoded = decoded;
+                                s.decoded = decoded.map(Arc::new);
                                 if s.decoded.is_none() {
                                     s.title = bank.title;
                                     s.original = s.paths.first().cloned();
@@ -378,7 +417,7 @@ impl LyraStudio {
                                 s.sync();
                                 s.show_v8_run(None);
                                 if mix {
-                                    s.drawer = Drawer::Mixer;
+                                    s.open_drawer(Drawer::Mixer);
                                 }
                                 s.status_line = "Audio ready.".into();
                                 s.parent = None;
@@ -438,7 +477,7 @@ impl LyraStudio {
                         let status = v8_view::verification_label(&summary);
                         s.show_v8_run(Some(summary));
                         s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
-                        s.drawer = Drawer::Ai;
+                        s.open_drawer(Drawer::Ai);
                         s.status_line = format!("Lyra V9 complete · {status}").into();
                     }
                     Ok(Done::V8Approved(summary, status)) => {
@@ -513,7 +552,7 @@ impl LyraStudio {
         self.show_notes = false;
         self.selected = 0;
         self.show_v8_run(None);
-        self.drawer = Drawer::Ai;
+        self.open_drawer(Drawer::Ai);
         let _ = fs::remove_file(root().join("exports/current.txt"));
         self.status_line = "Session cleared. Drop audio or open a file.".into();
     }
@@ -669,6 +708,14 @@ impl LyraStudio {
         cx.notify();
     }
 
+    fn open_drawer(&mut self, tab: Drawer) {
+        if !tab.studio() {
+            self.stop_preview();
+        }
+        self.drawer = tab;
+        self.collapsed = false;
+    }
+
     fn transport(&self) -> Option<&WasapiWavPlayer> {
         self.preview.as_ref().or(self.player.as_ref())
     }
@@ -680,7 +727,8 @@ impl LyraStudio {
         }
     }
 
-    fn render_titlebar(&self, cx: &Context<Self>) -> gpui::Div {
+    fn render_titlebar(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let compact = window.viewport_size().width < px(1140.);
         let p = self.transport();
         let (now, end) = p.map_or((0., 0.), |p| p.position_secs());
         let (l, r) = p
@@ -755,6 +803,7 @@ impl LyraStudio {
         } else {
             "— BPM".into()
         };
+        let (bar, beat) = bar_beat(now, self.visual.bpm, V8_METERS[self.v8_meter_idx]);
         let lcd = row()
             .bg(rgb(LCD))
             .border_1()
@@ -766,11 +815,21 @@ impl LyraStudio {
             .px_2()
             .py_1()
             .child(
-                label(
-                    format!("{} / {}", format_mm_ss(now), format_mm_ss(end)),
-                    M3_TEXT,
-                )
-                .font_family("Consolas"),
+                row()
+                    .gap_1()
+                    .when(compact, |d| d.flex_col().gap_0().line_height(px(15.)))
+                    .child(
+                        label(format!("BAR {bar:02} · {beat:1}"), ICE)
+                            .font_family("Consolas")
+                            .font_weight(gpui::FontWeight::BOLD),
+                    )
+                    .child(
+                        label(
+                            format!("{} / {}", format_mm_ss(now), format_mm_ss(end)),
+                            M3_TEXT,
+                        )
+                        .font_family("Consolas"),
+                    ),
             )
             .child(
                 m3_caption()
@@ -1093,13 +1152,10 @@ impl LyraStudio {
         let tint = if gain == 0. { 0x536076 } else { color };
         lane(
             head,
-            viz::seekable(region(name, tint).flex_1(), cx).child(viz::plot(
+            viz::seekable(region(name, tint).flex_1(), cx).child(viz::region_plot(
                 bars,
                 if self.preview.is_none() { pos } else { -1. },
                 tint,
-                58.,
-                0.,
-                None,
             )),
         )
     }
@@ -1190,15 +1246,8 @@ impl LyraStudio {
         let run = self.v8_summary.as_ref().filter(|_| studio);
         let (now, end) = self.player.as_ref().map_or((0., 0.), |p| p.position_secs());
         let pos = self.player.as_ref().map_or(0., |p| p.progress());
-        let beats = self
-            .decoded
-            .as_ref()
-            .and_then(|study| {
-                let (num, den) = study.meter.split_once('/')?;
-                Some(num.parse::<f32>().ok()? * 4. / den.parse::<f32>().ok()?)
-            })
-            .filter(|beats| beats.is_finite() && *beats > 0.)
-            .unwrap_or([3., 3., 4., 2.5, 3.5][self.v8_meter_idx]);
+        let (num, den) = meter_parts(V8_METERS[self.v8_meter_idx]);
+        let beats = num as f32 * 4. / den as f32;
         let bars = run
             .and_then(|r| r.sections.iter().map(|s| s.end_bar).max())
             .filter(|n| *n > 0)
@@ -1268,6 +1317,9 @@ impl LyraStudio {
             body = body
                 .child(self.waveform(cx, pos, end))
                 .child(self.graphs(now, pos, cx));
+        }
+        if let Some(p) = self.transport() {
+            body = body.child(viz::playhead(p.progress()));
         }
         body
     }
@@ -1352,16 +1404,7 @@ fn lane(head: gpui::Div, content: gpui::Div) -> gpui::Div {
         .border_b_1()
         .border_color(rgb(0x2A2F3A))
         .child(head)
-        .child(
-            row()
-                .flex_1()
-                .min_w_0()
-                .border_l_1()
-                .border_color(rgb(0x2A2F3A))
-                .px_1()
-                .h_full()
-                .child(content),
-        )
+        .child(row().flex_1().min_w_0().h_full().child(content))
 }
 fn region(name: &str, color: u32) -> gpui::Div {
     col()
@@ -1369,15 +1412,17 @@ fn region(name: &str, color: u32) -> gpui::Div {
         .min_w_0()
         .overflow_hidden()
         .rounded_md()
-        .bg(rgba((color << 8) | 0x39))
+        .border_1()
+        .border_color(rgba((color << 8) | 0xc0))
+        .bg(rgba((color << 8) | 0x2c))
         .child(
             label(name.to_owned(), LCD)
                 .truncate()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(gpui::FontWeight::BOLD)
                 .text_size(px(12.))
                 .px_2()
                 .h(px(20.))
-                .bg(rgb(color)),
+                .bg(rgb(color).blend(rgba(0xffffff26))),
         )
 }
 fn led(name: &'static str, peak: f32) -> gpui::Div {
@@ -1510,7 +1555,22 @@ impl Render for LyraStudio {
             }))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 let k = &e.keystroke;
-                let editing = s.drawer == Drawer::Ai && s.prompt_focus.is_focused(w);
+                let editing =
+                    !s.collapsed && s.drawer == Drawer::Ai && s.prompt_focus.is_focused(w);
+                if k.modifiers == gpui::Modifiers::default()
+                    && let Some(action) = panel_shortcut(&k.key, editing, e.is_held)
+                {
+                    match action {
+                        PanelShortcut::Inspector => s.inspector = !s.inspector,
+                        PanelShortcut::Drawer(tab) if tab == s.drawer && !s.collapsed => {
+                            s.collapsed = true
+                        }
+                        PanelShortcut::Drawer(tab) => s.open_drawer(tab),
+                    }
+                    w.focus(&s.focus, cx);
+                    cx.notify();
+                    return;
+                }
                 if k.key == "escape" {
                     s.select_all = false;
                     s.mark = None;
@@ -1616,7 +1676,7 @@ impl Render for LyraStudio {
                 s.cursor = s.cursor.min(s.text.chars().count());
                 cx.notify()
             }))
-            .child(self.render_titlebar(cx))
+            .child(self.render_titlebar(window, cx))
             .child(
                 row()
                     .gap_0()
@@ -1746,6 +1806,29 @@ fn render_job(file: PathBuf) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn musical_position_follows_meter_and_tempo() {
+        assert_eq!(bar_beat(0., 120., "4/4"), (1, 1));
+        assert_eq!(bar_beat(1.99, 120., "4/4"), (1, 4));
+        assert_eq!(bar_beat(2., 120., "4/4"), (2, 1));
+        assert_eq!(bar_beat(4., 60., "3/4"), (2, 2));
+        assert_eq!(bar_beat(1.5, 120., "6/8"), (2, 1));
+    }
+    #[test]
+    fn panel_keys_leave_prompt_typing_alone() {
+        use PanelShortcut::{Drawer as Open, Inspector};
+        for (key, action) in [
+            ("i", Inspector),
+            ("x", Open(Drawer::Mixer)),
+            ("p", Open(Drawer::Study)),
+            ("a", Open(Drawer::Ai)),
+            ("e", Open(Drawer::Export)),
+        ] {
+            assert!(panel_shortcut(key, false, false) == Some(action));
+            assert!(panel_shortcut(key, true, false).is_none());
+            assert!(panel_shortcut(key, false, true).is_none());
+        }
+    }
     #[test]
     fn space_toggles_once_only_outside_the_editor() {
         assert!(transport_shortcut("space", false, false));

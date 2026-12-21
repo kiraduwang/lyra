@@ -169,6 +169,72 @@ pub fn resolve_lyra_python() -> Result<PathBuf> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecodedNote {
+    #[serde(default)]
+    pub role: String,
+    pub pitch: u8,
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub velocity: u8,
+}
+
+fn decoded_notes(value: &Value) -> Vec<DecodedNote> {
+    const LIMIT: usize = 2_000;
+    let mut groups: Vec<_> = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(role, notes)| (Some(role), notes))
+        .chain(std::iter::once((None, value)))
+        .filter_map(|(role, notes)| Some((role, notes.as_array()?.as_slice())))
+        .filter(|(_, notes)| !notes.is_empty())
+        .collect();
+    // Give sparse stems their full share first, then distribute the remaining
+    // slots evenly across denser stems and across each stem's timeline.
+    groups.sort_by_key(|(_, notes)| notes.len());
+    let mut result = Vec::new();
+    for (i, &(role, notes)) in groups.iter().enumerate() {
+        let count = notes.len().min((LIMIT - result.len()) / (groups.len() - i));
+        for j in 0..count {
+            let index = j * (notes.len() - 1) / count.saturating_sub(1).max(1);
+            let Ok(mut note) = DecodedNote::deserialize(&notes[index]) else {
+                continue;
+            };
+            if let Some(role) = role {
+                note.role.clone_from(role);
+            }
+            if !note.role.is_empty()
+                && note.pitch <= 127
+                && note.velocity <= 127
+                && note.start_sec >= 0.
+                && note.end_sec.is_finite()
+                && note.end_sec > note.start_sec
+            {
+                result.push(note);
+            }
+        }
+    }
+    result
+}
+
+fn spectral_tilt(value: &Value) -> Option<[f32; 3]> {
+    let bands = if value.is_object() {
+        ["low", "mid", "high"].map(|key| &value[key])
+    } else {
+        let [low, mid, high] = value.as_array()?.as_slice() else {
+            return None;
+        };
+        [low, mid, high]
+    };
+    let [Some(low), Some(mid), Some(high)] =
+        bands.map(|v| v.as_f64().map(|n| n as f32).filter(|n| n.is_finite()))
+    else {
+        return None;
+    };
+    Some([low, mid, high])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V8DecodeSummary {
     pub out_dir: PathBuf,
     pub bpm: f64,
@@ -178,6 +244,10 @@ pub struct V8DecodeSummary {
     pub midi_path: PathBuf,
     pub stems: Vec<(String, PathBuf)>,
     pub bar_chords: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<DecodedNote>,
+    #[serde(default)]
+    pub spectral_tilt: Option<[f32; 3]>,
     pub prompt_tags: Vec<String>,
 }
 
@@ -227,7 +297,10 @@ fn decode_summary(out: &Path) -> Result<V8DecodeSummary> {
         meter: serde_json::from_value(v["meter"].clone())?,
         midi_path: serde_json::from_value(v["midi_path"].clone())?,
         bar_chords: serde_json::from_value(v["bar_chords"].clone())?,
-        prompt_tags: serde_json::from_value(v["sound_signature"]["master"]["prompt_tags"].clone())?,
+        notes: decoded_notes(&v["notes"]),
+        spectral_tilt: spectral_tilt(&v["sound_signature"]["master"]["spectral_tilt"]),
+        prompt_tags: serde_json::from_value(v["sound_signature"]["master"]["prompt_tags"].clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -864,9 +937,48 @@ mod tests {
         assert_eq!(study.stems.len(), 6);
         assert_eq!(study.prompt_tags, ["bright"]);
         assert_eq!(study.bar_chords, ["Dm", "A"]);
+        assert!(study.notes.is_empty());
+        assert_eq!(study.spectral_tilt, None);
+        let mut data = data;
+        let note = serde_json::json!({"pitch":60,"start_sec":0.5,"end_sec":1.25,"velocity":90});
+        data["notes"] = serde_json::json!({"Piano":[null, note]});
+        data["sound_signature"]["master"]["spectral_tilt"] =
+            serde_json::json!({"low":0.2,"mid":0.5,"high":0.3});
+        fs::write(dir.join("decoded_notes.json"), data.to_string()).unwrap();
+        let parsed = decode_summary(&dir).unwrap();
+        assert_eq!(parsed.spectral_tilt, Some([0.2, 0.5, 0.3]));
+        assert_eq!(parsed.notes.len(), 1);
+        let n = &parsed.notes[0];
+        assert_eq!(
+            (&*n.role, n.pitch, n.start_sec, n.end_sec, n.velocity),
+            ("Piano", 60, 0.5, 1.25, 90)
+        );
+        let mut flat = note;
+        flat["role"] = "Bass".into();
+        assert_eq!(decoded_notes(&Value::Array(vec![flat; 2001])).len(), 2000);
+        assert_eq!(
+            spectral_tilt(&serde_json::json!([1, 2, 3])),
+            Some([1., 2., 3.])
+        );
+        assert_eq!(spectral_tilt(&serde_json::json!([1, "bad", 3])), None);
         fs::remove_file(wav).unwrap();
         assert!(decode_summary(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dense_notes_keep_sparse_stems_and_late_events() {
+        let note = serde_json::json!({"pitch":42,"start_sec":0.0,"end_sec":0.5,"velocity":80});
+        let mut dense = vec![note.clone(); 2500];
+        dense.push(serde_json::json!({"pitch":40,"start_sec":240.0,"end_sec":240.5,"velocity":70}));
+        let notes = decoded_notes(&serde_json::json!({"Bass":dense,"Vocals":[note]}));
+        assert_eq!(notes.len(), 2000);
+        assert!(notes.iter().any(|n| n.role == "Vocals"));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.role == "Bass" && n.start_sec == 240.)
+        );
     }
 
     #[test]

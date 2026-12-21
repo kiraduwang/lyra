@@ -18,16 +18,76 @@ impl Drawer {
 }
 
 pub(super) fn role(name: &str) -> (u32, &'static str) {
-    match name.to_ascii_lowercase().as_str() {
-        "vocals" => (COLORS[0], "Lead melody & phrasing"),
-        "guitar" => (COLORS[1], "Chords & rhythmic drive"),
-        "bass" => (COLORS[2], "Low-end anchor (<130 Hz mono)"),
-        "drums" => (COLORS[3], "Pocket & transient punch"),
-        "piano" => (COLORS[4], "Harmonic body & voicings"),
-        "other" => (COLORS[5], "Synths, brass & texture"),
-        "reference" => (COLORS[6], "Original mix · click Decode to split"),
+    match name {
+        s if s.eq_ignore_ascii_case("vocals") => (COLORS[0], "Lead melody & phrasing"),
+        s if s.eq_ignore_ascii_case("guitar") => (COLORS[1], "Chords & rhythmic drive"),
+        s if s.eq_ignore_ascii_case("bass") => (COLORS[2], "Low-end anchor (<130 Hz mono)"),
+        s if s.eq_ignore_ascii_case("drums") => (COLORS[3], "Pocket & transient punch"),
+        s if s.eq_ignore_ascii_case("piano") => (COLORS[4], "Harmonic body & voicings"),
+        s if s.eq_ignore_ascii_case("other") => (COLORS[5], "Synths, brass & texture"),
+        s if s.eq_ignore_ascii_case("reference") => {
+            (COLORS[6], "Original mix · click Decode to split")
+        }
         _ => (COLORS[6], "Solo to hear this part alone"),
     }
+}
+
+fn spectral_graph(tilt: Option<[f32; 3]>) -> Div {
+    col()
+        .h(px(56.))
+        .gap_0()
+        .flex_shrink_0()
+        .rounded_md()
+        .bg(rgb(LCD))
+        .border_1()
+        .border_color(rgb(M3_OUTLINE))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |b, _, w, _| {
+                    let x = f32::from(b.origin.x);
+                    let y = f32::from(b.origin.y);
+                    let width = f32::from(b.size.width);
+                    let h = f32::from(b.size.height);
+                    let at = |u: f32, v: f32| point(px(x + width * u), px(y + h * v));
+                    for v in [0.25, 0.5, 0.75] {
+                        w.paint_quad(fill(
+                            Bounds::new(at(0., v), size(px(width), px(1.))),
+                            rgba(0x869cc62a),
+                        ));
+                    }
+                    // The decoder reports normalized band energies. Equal energy sits at center.
+                    let levels = tilt.unwrap_or([1. / 3.; 3]).map(|v| {
+                        let v = v.clamp(0., 1.);
+                        0.9 - 1.6 * v / (1. + v)
+                    });
+                    let mut path = gpui::PathBuilder::stroke(px(1.8));
+                    path.move_to(at(0., levels[0]));
+                    path.line_to(at(1. / 6., levels[0]));
+                    for i in 0..2 {
+                        let mid = (i + 1) as f32 / 3.;
+                        path.cubic_bezier_to(
+                            at(mid + 1. / 6., levels[i + 1]),
+                            at(mid, levels[i]),
+                            at(mid, levels[i + 1]),
+                        );
+                    }
+                    path.line_to(at(1., levels[2]));
+                    if let Ok(path) = path.build() {
+                        w.paint_path(path, rgb(if tilt.is_some() { ICE } else { DIM }));
+                    }
+                },
+            )
+            .w_full()
+            .flex_1(),
+        )
+        .child(row().gap_0().children(["LOW", "MID", "HIGH"].map(|s| {
+            m3_caption()
+                .text_size(px(10.))
+                .text_center()
+                .flex_1()
+                .child(s)
+        })))
 }
 
 const HEIGHT: f32 = 120.;
@@ -311,6 +371,9 @@ impl LyraStudio {
             .border_r_1()
             .border_color(rgb(M3_OUTLINE))
             .child(m3_caption().child("CHANNEL STRIP"))
+            .child(spectral_graph(
+                self.decoded.as_ref().and_then(|s| s.spectral_tilt),
+            ))
             .child(if self.stems.is_empty() {
                 col()
                     .p_2()
@@ -340,13 +403,14 @@ impl LyraStudio {
         for tag in &study.prompt_tags {
             tags = tags.child(m3_chip(tag.clone(), M3_TEXT, M3_OUTLINE));
         }
-        let mut cards = row().gap_1().flex_wrap();
+        let mut cards = row().gap_1();
         let mut colors = std::collections::HashMap::new();
         for (i, chord) in study.bar_chords.iter().enumerate() {
             let next = COLORS[colors.len() % COLORS.len()];
             let color = *colors.entry(chord).or_insert(next);
             cards = cards.child(
                 col()
+                    .flex_shrink_0()
                     .w(px(84.))
                     .gap_0()
                     .px_2()
@@ -361,7 +425,6 @@ impl LyraStudio {
         }
         col()
             .child(self.loop_controls(passes, "study", cx))
-            .child(tags)
             .child(label(
                 format!(
                     "Bar-by-bar chords    ·    {:.1} BPM    ·    {}    ·    {}",
@@ -369,7 +432,9 @@ impl LyraStudio {
                 ),
                 M3_TEXT,
             ))
-            .child(cards)
+            .child(div().id("study-chords").overflow_x_scroll().child(cards))
+            .child(self.piano_roll(cx))
+            .child(tags)
     }
 
     pub(super) fn drawer_panel(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -388,38 +453,38 @@ impl LyraStudio {
             tabs = tabs.child(self.btn(
                 title,
                 title,
-                (self.drawer == tab).then_some(SELECTED),
+                (!self.collapsed && self.drawer == tab).then_some(SELECTED),
                 cx,
                 move |s, w, cx| {
-                    if !tab.studio() {
-                        s.stop_preview();
-                    }
-                    s.drawer = tab;
+                    s.open_drawer(tab);
                     w.focus(&s.focus, cx);
                 },
             ));
         }
-        let content = match self.drawer {
-            Drawer::Export => self.export_panel(cx),
-            Drawer::Ai => self.v8_workspace(window, cx),
-            Drawer::Study => self.decoded.as_ref().map_or_else(
-                || {
-                    m3_body()
-                        .child("Open audio and click Decode to see chords and study the stems.")
-                },
-                |study| self.study_bar(study, cx),
-            ),
-            Drawer::Mixer if self.stems.is_empty() => {
-                m3_body().child("Open audio to mix tracks. Decode to get separate channel strips.")
-            }
-            Drawer::Mixer => {
-                let strips = row().flex_shrink_0().children(
-                    gains(&self.stems)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, g)| self.strip(i, g, false, cx).w(px(136.))),
-                );
-                div().child(div().id("mix-scroll").overflow_x_scroll().child(strips))
+        let content = if self.collapsed {
+            div()
+        } else {
+            match self.drawer {
+                Drawer::Export => self.export_panel(cx),
+                Drawer::Ai => self.v8_workspace(window, cx),
+                Drawer::Study => self.decoded.as_ref().map_or_else(
+                    || {
+                        m3_body()
+                            .child("Open audio and click Decode to see chords and study the stems.")
+                    },
+                    |study| self.study_bar(study, cx),
+                ),
+                Drawer::Mixer if self.stems.is_empty() => m3_body()
+                    .child("Open audio to mix tracks. Decode to get separate channel strips."),
+                Drawer::Mixer => {
+                    let strips = row().flex_shrink_0().children(
+                        gains(&self.stems)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, g)| self.strip(i, g, false, cx).w(px(136.))),
+                    );
+                    div().child(div().id("mix-scroll").overflow_x_scroll().child(strips))
+                }
             }
         };
         col()
@@ -437,24 +502,27 @@ impl LyraStudio {
                     .border_color(rgb(M3_OUTLINE_SOFT))
                     .child(tabs)
                     .child(div().flex_1())
-                    .when(self.drawer == Drawer::Ai, |d| {
+                    .when(!self.collapsed && self.drawer == Drawer::Ai, |d| {
                         d.child(self.ai_header_controls(cx))
                     })
-                    .when(!self.drawer.studio() && !self.stems.is_empty(), |d| {
-                        d.child(self.mix_controls(cx))
-                    }),
+                    .when(
+                        !self.collapsed && !self.drawer.studio() && !self.stems.is_empty(),
+                        |d| d.child(self.mix_controls(cx)),
+                    ),
             )
-            .child(
-                div()
-                    .id(("drawer", self.drawer as usize))
-                    .px_4()
-                    .py_2()
-                    .max_h(px(
-                        (f32::from(window.viewport_size().height) * 0.42).min(335.)
-                    ))
-                    .overflow_y_scroll()
-                    .child(content),
-            )
+            .when(!self.collapsed, |panel| {
+                panel.child(
+                    div()
+                        .id(("drawer", self.drawer as usize))
+                        .px_4()
+                        .py_2()
+                        .max_h(px(
+                            (f32::from(window.viewport_size().height) * 0.42).min(335.)
+                        ))
+                        .overflow_y_scroll()
+                        .child(content),
+                )
+            })
     }
 }
 
