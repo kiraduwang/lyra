@@ -39,11 +39,6 @@ fn option_index(options: &[&str], value: &str) -> Option<usize> {
         .position(|option| option.eq_ignore_ascii_case(value.trim()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StudioMode {
-    Studio,
-    MixExport,
-}
 #[derive(Clone)]
 struct StemChannel {
     name: String,
@@ -129,7 +124,6 @@ struct LyraStudio {
     visible: bool,
     inspector: bool,
     drawer: Drawer,
-    mode: StudioMode,
     playing: bool,
     loop_on: bool,
     loop_a: Option<f32>,
@@ -179,7 +173,6 @@ impl LyraStudio {
             visible: true,
             inspector: true,
             drawer: Drawer::Ai,
-            mode: StudioMode::Studio,
             playing: false,
             loop_on: false,
             loop_a: None,
@@ -301,7 +294,7 @@ impl LyraStudio {
                         };
                     }
                     Ok(Done::Preview(data, rate, dir, master)) => {
-                        if s.mode == StudioMode::Studio
+                        if s.drawer.studio()
                             && s.v8_summary.as_ref().is_some_and(|run| run.run_dir == dir)
                         {
                             match WasapiWavPlayer::from_tracks(data, rate) {
@@ -385,7 +378,6 @@ impl LyraStudio {
                                 s.sync();
                                 s.show_v8_run(None);
                                 if mix {
-                                    s.mode = StudioMode::MixExport;
                                     s.drawer = Drawer::Mixer;
                                 }
                                 s.status_line = "Audio ready.".into();
@@ -446,7 +438,6 @@ impl LyraStudio {
                         let status = v8_view::verification_label(&summary);
                         s.show_v8_run(Some(summary));
                         s.v8_runs = v8_bridge::list_v8_runs(&root().join("exports/v8_runs"));
-                        s.mode = StudioMode::Studio;
                         s.drawer = Drawer::Ai;
                         s.status_line = format!("Lyra V9 complete · {status}").into();
                     }
@@ -522,7 +513,6 @@ impl LyraStudio {
         self.show_notes = false;
         self.selected = 0;
         self.show_v8_run(None);
-        self.mode = StudioMode::Studio;
         self.drawer = Drawer::Ai;
         let _ = fs::remove_file(root().join("exports/current.txt"));
         self.status_line = "Session cleared. Drop audio or open a file.".into();
@@ -596,7 +586,7 @@ impl LyraStudio {
         accent: Option<u32>,
         cx: &Context<Self>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let id: SharedString = id.into();
         m3_button(accent)
             .id(id)
@@ -696,29 +686,6 @@ impl LyraStudio {
         let (l, r) = p
             .filter(|_| self.playing)
             .map_or((0., 0.), |p| p.live_levels());
-        let mut modes = row().gap_0().p(px(2.)).bg(rgb(LCD)).rounded_md();
-        for (mode, name) in [
-            (StudioMode::Studio, "Studio"),
-            (StudioMode::MixExport, "Mix & Export"),
-        ] {
-            modes = modes.child(self.btn(
-                name,
-                name,
-                (mode == self.mode).then_some(ICE),
-                cx,
-                move |s, _, _| {
-                    if s.mode != mode {
-                        s.stop_preview();
-                        s.mode = mode;
-                    }
-                    s.drawer = if mode == StudioMode::Studio {
-                        Drawer::Ai
-                    } else {
-                        Drawer::Mixer
-                    };
-                },
-            ));
-        }
         let transport = row()
             .gap(px(2.))
             .p(px(3.))
@@ -746,7 +713,7 @@ impl LyraStudio {
             .child(self.btn(
                 "↻",
                 "loop",
-                (self.loop_on || self.section_active()).then_some(ICE),
+                (self.loop_on || self.section_active()).then_some(SELECTED),
                 cx,
                 |s, _, _| {
                     if s.section_active() {
@@ -763,7 +730,19 @@ impl LyraStudio {
         let left = row()
             .flex_1()
             .min_w_0()
-            .child(modes)
+            .gap_1()
+            .child(
+                label("LYRA", M3_TEXT)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .mr_1(),
+            )
+            .child(self.btn(
+                "Inspector",
+                "inspector",
+                self.inspector.then_some(SELECTED),
+                cx,
+                |s, _, _| s.inspector = !s.inspector,
+            ))
             .child(transport)
             .child(
                 div()
@@ -771,11 +750,18 @@ impl LyraStudio {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             );
+        let bpm = if self.visual.bpm > 0. {
+            format!("{:.1} BPM", self.visual.bpm)
+        } else {
+            "— BPM".into()
+        };
         let lcd = row()
             .bg(rgb(LCD))
             .border_1()
-            .border_color(rgb(0x42566B))
-            .shadow(vec![glow(ICE, 0x24, 8.)])
+            .border_color(rgb(M3_OUTLINE))
+            .gap_1()
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .rounded_lg()
             .px_2()
             .py_1()
@@ -786,29 +772,47 @@ impl LyraStudio {
                 )
                 .font_family("Consolas"),
             )
-            .child(self.btn(
-                format!("Meter  {}", V8_METERS[self.v8_meter_idx]),
-                "meter",
-                None,
-                cx,
-                |s, _, _| {
-                    s.invalidate_review();
-                    s.v8_meter_idx = (s.v8_meter_idx + 1) % V8_METERS.len();
-                    s.grid_from_decode = false;
-                },
-            ))
-            .child(self.btn(
-                format!("Key  {}", V8_KEYS[self.v8_key_idx]),
-                "key",
-                None,
-                cx,
-                |s, _, _| {
-                    s.invalidate_review();
-                    s.v8_key_idx = (s.v8_key_idx + 1) % V8_KEYS.len();
-                    s.grid_from_decode = false;
-                },
-            ))
-            .child(self.engine_pill(cx));
+            .child(
+                m3_caption()
+                    .pl_2()
+                    .border_l_1()
+                    .border_color(rgb(M3_OUTLINE))
+                    .child(bpm),
+            )
+            .child(
+                self.btn(
+                    format!("Meter  {}", V8_METERS[self.v8_meter_idx]),
+                    "meter",
+                    None,
+                    cx,
+                    |s, _, _| {
+                        s.invalidate_review();
+                        s.v8_meter_idx = (s.v8_meter_idx + 1) % V8_METERS.len();
+                        s.grid_from_decode = false;
+                    },
+                )
+                .bg(rgb(LCD))
+                .border_0()
+                .border_l_1()
+                .rounded_none(),
+            )
+            .child(
+                self.btn(
+                    format!("Key  {}", V8_KEYS[self.v8_key_idx]),
+                    "key",
+                    None,
+                    cx,
+                    |s, _, _| {
+                        s.invalidate_review();
+                        s.v8_key_idx = (s.v8_key_idx + 1) % V8_KEYS.len();
+                        s.grid_from_decode = false;
+                    },
+                )
+                .bg(rgb(LCD))
+                .border_0()
+                .border_l_1()
+                .rounded_none(),
+            );
         row()
             .h(px(48.))
             .flex_shrink_0()
@@ -830,10 +834,15 @@ impl LyraStudio {
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     )
+                    .gap_1()
+                    .min_w(px(370.))
+                    .child(self.file_controls(cx))
                     .child(
                         col()
                             .gap_0()
-                            .w(px(145.))
+                            .flex_1()
+                            .min_w(px(76.))
+                            .max_w(px(145.))
                             .child(led("L", l))
                             .child(led("R", r)),
                     )
@@ -843,7 +852,7 @@ impl LyraStudio {
                             .child(
                                 div()
                                     .id("win-min")
-                                    .w(px(38.0))
+                                    .w(px(30.0))
                                     .h(px(32.0))
                                     .rounded(px(6.0))
                                     .flex()
@@ -860,7 +869,7 @@ impl LyraStudio {
                             .child(
                                 div()
                                     .id("win-max")
-                                    .w(px(38.0))
+                                    .w(px(30.0))
                                     .h(px(32.0))
                                     .rounded(px(6.0))
                                     .flex()
@@ -877,7 +886,7 @@ impl LyraStudio {
                             .child(
                                 div()
                                     .id("win-close")
-                                    .w(px(38.0))
+                                    .w(px(30.0))
                                     .h(px(32.0))
                                     .rounded(px(6.0))
                                     .flex()
@@ -909,32 +918,17 @@ impl LyraStudio {
         })
         .detach();
     }
-    fn toolbar(&self, cx: &Context<Self>) -> gpui::Div {
-        let mut head = row()
-            .flex_shrink_0()
-            .px_3()
-            .h(px(40.))
-            .bg(rgb(M3_SURFACE_1))
-            .child(label("LYRA  9.4.0", ICE).font_weight(gpui::FontWeight::BOLD))
-            .child(self.btn(
-                "Inspector",
-                "inspector",
-                self.inspector.then_some(ICE),
-                cx,
-                |s, _, _| s.inspector = !s.inspector,
-            ))
-            .child(
-                m3_body()
-                    .min_w_0()
-                    .truncate()
-                    .flex_1()
-                    .child(self.title.clone()),
-            );
+    fn file_controls(&self, cx: &Context<Self>) -> gpui::Div {
+        let mut head = row().gap_1().flex_shrink_0();
         if !self.busy {
-            head = head.child(self.btn("Open Audio", "open", None, cx, Self::open_audio));
+            head = head.child(self.btn("Open", "open", None, cx, Self::open_audio));
             if let Some(source) = self.original.clone() {
-                head = head.child(
-                    self.btn("Decode", "decode", Some(ICE), cx, move |s, _, cx| {
+                head = head.child(self.btn(
+                    "Decode",
+                    "decode",
+                    self.decoded.is_none().then_some(ICE),
+                    cx,
+                    move |s, _, cx| {
                         let source = source.clone();
                         s.invalidate_review();
                         s.job("Decoding locally…", cx, move || {
@@ -946,17 +940,27 @@ impl LyraStudio {
                             let pcm = WasapiWavPlayer::decode_tracks(&paths, rate)?;
                             Ok(Done::Decoded(summary, pcm, rate))
                         });
-                    }),
-                );
+                    },
+                ));
             }
             if !self.paths.is_empty() {
-                head =
-                    head.child(
-                        self.btn("Clear session", "clear_session", None, cx, |s, _, _| {
-                            s.clear_session();
-                        }),
-                    );
+                head = head.child(self.btn("Clear", "clear_session", None, cx, |s, _, _| {
+                    s.clear_session();
+                }));
             }
+        }
+        head
+    }
+
+    fn mix_controls(&self, cx: &Context<Self>) -> gpui::Div {
+        let mut head = row().gap_1().flex_wrap().child(self.btn(
+            "Waveform & analysis",
+            "analysis",
+            self.analysis.then_some(SELECTED),
+            cx,
+            |s, _, _| s.analysis = !s.analysis,
+        ));
+        if !self.busy {
             if let Some(parent) = self.parent.clone() {
                 head =
                     head.child(
@@ -968,23 +972,11 @@ impl LyraStudio {
                         }),
                     )
             }
-            if self.paths.len() == 1 && self.mode == StudioMode::MixExport {
-                head = head.child(self.btn("Split stems", "split", Some(ICE), cx, |s, _, cx| {
+            if self.paths.len() == 1 {
+                head = head.child(self.btn("Split stems", "split", None, cx, |s, _, cx| {
                     s.run("split", s.paths.clone(), cx)
                 }));
             }
-        }
-
-        head = self.loop_controls(head, "top", cx);
-        if self.visual.bpm > 0. {
-            head = head.child(label(format!("{:.1} BPM", self.visual.bpm), DIM));
-        }
-        if self.preview.is_some() {
-            head = head.child(
-                self.btn("Close preview", "close-preview", None, cx, |s, _, _| {
-                    s.stop_preview()
-                }),
-            );
         }
         head
     }
@@ -994,7 +986,7 @@ impl LyraStudio {
                 .child(self.btn(
                     "Set A",
                     format!("{prefix}-loop-a"),
-                    self.loop_a.map(|_| ICE),
+                    self.loop_a.map(|_| SELECTED),
                     cx,
                     |s, _, _| {
                         s.set_section(s.player.as_ref().map(|p| p.progress()), s.loop_b);
@@ -1003,7 +995,7 @@ impl LyraStudio {
                 .child(self.btn(
                     "Set B",
                     format!("{prefix}-loop-b"),
-                    self.loop_b.map(|_| ICE),
+                    self.loop_b.map(|_| SELECTED),
                     cx,
                     |s, _, _| {
                         s.set_section(s.loop_a, s.player.as_ref().map(|p| p.progress()));
@@ -1011,7 +1003,11 @@ impl LyraStudio {
                 ));
             if self.loop_a.is_some() || self.loop_b.is_some() {
                 head = head.child(self.btn(
-                    "Clear A-B",
+                    if prefix == "study" {
+                        "Clear A-B"
+                    } else {
+                        "Clear"
+                    },
                     format!("{prefix}-loop-clear"),
                     None,
                     cx,
@@ -1078,9 +1074,7 @@ impl LyraStudio {
         }
         let head = header(name, color)
             .cursor_pointer()
-            .when(self.selected == i, |d| {
-                d.border_1().border_color(rgb(ICE)).bg(rgb(0x193040))
-            })
+            .when(self.selected == i, |d| d.bg(rgb(SELECTED)))
             .hover(|d| d.bg(rgb(M3_SURFACE_3)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1109,6 +1103,27 @@ impl LyraStudio {
             )),
         )
     }
+    fn speed_button(
+        &self,
+        id: &'static str,
+        caption: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.btn(
+            caption,
+            id,
+            self.half_speed.then_some(SELECTED),
+            cx,
+            |s, _, _| {
+                s.stop_preview();
+                s.half_speed = !s.half_speed;
+                if let Some(player) = &s.player {
+                    player.set_half_speed(s.half_speed);
+                }
+            },
+        )
+    }
+
     fn study_bar(&self, study: &V8DecodeSummary, cx: &Context<Self>) -> gpui::Div {
         let midi = study.midi_path.clone();
         let dir = study.out_dir.clone();
@@ -1154,7 +1169,7 @@ impl LyraStudio {
                 passes = passes.child(self.btn(
                     name,
                     name,
-                    selected.then_some(ICE),
+                    selected.then_some(SELECTED),
                     cx,
                     move |s, _, _| {
                         s.stop_preview();
@@ -1166,24 +1181,12 @@ impl LyraStudio {
         } else {
             passes = passes.child(label("Mix only", M3_WARNING));
         }
-        passes = passes.child(self.btn(
-            "0.5× Half-Speed",
-            "half",
-            self.half_speed.then_some(ICE),
-            cx,
-            |s, _, _| {
-                s.stop_preview();
-                s.half_speed = !s.half_speed;
-                if let Some(player) = &s.player {
-                    player.set_half_speed(s.half_speed);
-                }
-            },
-        ));
+        passes = passes.child(self.speed_button("half", "0.5× Half-Speed", cx));
         self.study_grid(study, passes, cx)
     }
 
     fn arrangement(&self, cx: &Context<Self>) -> gpui::Div {
-        let studio = self.mode == StudioMode::Studio;
+        let studio = self.drawer.studio();
         let run = self.v8_summary.as_ref().filter(|_| studio);
         let (now, end) = self.player.as_ref().map_or((0., 0.), |p| p.position_secs());
         let pos = self.player.as_ref().map_or(0., |p| p.progress());
@@ -1206,19 +1209,16 @@ impl LyraStudio {
                     16
                 }
             });
-        let mut body = viz::arrangement_grid(bars, studio, cx);
+        let mut body = viz::arrangement_grid(
+            bars,
+            (!self.paths.is_empty()).then_some(self.title.as_str()),
+            cx,
+        );
         if self.stems.is_empty() && self.decoded.is_none() {
             if let Some((run, path)) = run.and_then(|r| r.preview_wav.as_ref().map(|p| (r, p))) {
                 body = body.child(self.preview_lane(run, path.clone(), cx));
             } else if run.is_none_or(|r| r.sections.is_empty()) {
                 let card = col()
-                    .child(row().justify_center().gap_1().children(
-                        COLORS[..6].iter().zip([14., 24., 36., 28., 18., 10.]).map(
-                            |(&color, height)| {
-                                div().rounded_sm().w(px(5.)).h(px(height)).bg(rgb(color))
-                            },
-                        ),
-                    ))
                     .items_center()
                     .rounded_xl()
                     .border_1()
@@ -1227,21 +1227,15 @@ impl LyraStudio {
                     .shadow_lg()
                     .px_6()
                     .py_4()
-                    .child(m3_title().child("Drop any audio file or click Open Audio"))
+                    .child(m3_title().child("Drop audio here"))
                     .child(m3_caption().child(
                         "WAV · MP3 · FLAC · OGG · OPUS · M4A · AIFF · AIF · AAC · WMA · WEBM · MP4",
                     ))
                     .when(!self.busy, |d| {
-                        d.child(self.btn(
-                            "Open Audio",
-                            "drop-open",
-                            Some(ICE),
-                            cx,
-                            Self::open_audio,
-                        ))
+                        d.child(self.btn("Open Audio", "drop-open", None, cx, Self::open_audio))
                     })
-                    .when(studio, |d| {
-                        d.child(m3_caption().child("Or select a Recent Run below"))
+                    .when(self.drawer == Drawer::Ai && !self.v8_runs.is_empty(), |d| {
+                        d.child(m3_caption().child("Find previous runs in History"))
                     });
                 return body.child(
                     col()
@@ -1277,52 +1271,59 @@ impl LyraStudio {
         }
         body
     }
-    fn dock(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
-        let mut d = self.drawer_panel(window, cx);
-        if self.mode == StudioMode::MixExport && !self.stems.is_empty() {
-            d = d.child(
-                row()
-                    .flex_wrap()
-                    .child(self.btn(
-                        "Waveform & analysis",
-                        "analysis",
-                        self.analysis.then_some(ICE),
-                        cx,
-                        |s, _, _| s.analysis = !s.analysis,
-                    ))
-                    .child(m3_caption().child("24-bit WAV  ·  48 kHz  ·  −1 dBTP ceiling"))
-                    .child(div().flex_1())
-                    .child(self.btn(
-                        "−14 LUFS",
-                        "stream",
-                        (!self.club).then_some(ICE),
-                        cx,
-                        |s, _, _| s.club = false,
-                    ))
-                    .child(self.btn(
-                        "−9 LUFS",
-                        "club",
-                        self.club.then_some(ICE),
-                        cx,
-                        |s, _, _| s.club = true,
-                    ))
-                    .when(!self.busy, |d| {
-                        d.child(self.btn(
-                            "Export WAV + REAPER project",
-                            "export",
-                            Some(LILAC),
-                            cx,
-                            |s, _, cx| s.run("export", s.paths.clone(), cx),
-                        ))
-                    }),
-            );
+    fn export_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        if self.stems.is_empty() {
+            return m3_body().child("Open audio to export a mix.");
         }
-        d.child(
-            label(self.status_line.clone(), if self.busy { ICE } else { DIM })
-                .truncate()
+        row()
+            .flex_wrap()
+            .child(m3_caption().child("24-bit WAV  ·  48 kHz  ·  −1 dBTP ceiling"))
+            .child(div().flex_1())
+            .child(self.btn(
+                "−14 LUFS",
+                "stream",
+                (!self.club).then_some(SELECTED),
+                cx,
+                |s, _, _| s.club = false,
+            ))
+            .child(self.btn(
+                "−9 LUFS",
+                "club",
+                self.club.then_some(SELECTED),
+                cx,
+                |s, _, _| s.club = true,
+            ))
+            .when(!self.busy, |d| {
+                d.child(self.btn(
+                    "Export WAV + REAPER project",
+                    "export",
+                    None,
+                    cx,
+                    |s, _, cx| s.run("export", s.paths.clone(), cx),
+                ))
+            })
+    }
+
+    fn dock(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        self.drawer_panel(window, cx).child(
+            row()
                 .px_4()
-                .py_1()
-                .bg(rgb(LCD)),
+                .h(px(30.))
+                .bg(rgb(LCD))
+                .child(
+                    label(self.status_line.clone(), if self.busy { ICE } else { DIM })
+                        .text_size(px(12.))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when(self.preview.is_some(), |d| {
+                    d.child(
+                        self.btn("Close preview", "close-preview", None, cx, |s, _, _| {
+                            s.stop_preview()
+                        }),
+                    )
+                }),
         )
     }
 }
@@ -1382,7 +1383,7 @@ fn region(name: &str, color: u32) -> gpui::Div {
 fn led(name: &'static str, peak: f32) -> gpui::Div {
     let db = 20. * peak.max(0.001).log10();
     let mut strip = row()
-        .gap(px(2.))
+        .gap(px(1.))
         .child(m3_caption().text_size(px(10.)).w(px(10.)).child(name));
     for i in 0..24 {
         let threshold = (i - 23) as f32 * 2.;
@@ -1509,9 +1510,7 @@ impl Render for LyraStudio {
             }))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 let k = &e.keystroke;
-                let editing = s.drawer == Drawer::Ai
-                    && s.mode == StudioMode::Studio
-                    && s.prompt_focus.is_focused(w);
+                let editing = s.drawer == Drawer::Ai && s.prompt_focus.is_focused(w);
                 if k.key == "escape" {
                     s.select_all = false;
                     s.mark = None;
@@ -1618,7 +1617,6 @@ impl Render for LyraStudio {
                 cx.notify()
             }))
             .child(self.render_titlebar(cx))
-            .child(self.toolbar(cx))
             .child(
                 row()
                     .gap_0()
@@ -1627,7 +1625,7 @@ impl Render for LyraStudio {
                     .when(self.inspector, |d| d.child(self.inspector_panel(cx)))
                     .child(
                         div()
-                            .id(("arrangement", self.mode as usize))
+                            .id(("arrangement", self.drawer.studio() as usize))
                             .flex()
                             .flex_col()
                             .flex_1()

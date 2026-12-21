@@ -168,15 +168,6 @@ impl LyraStudio {
         s.invalidate_review();
         s.ace.engine = (s.ace.engine + 1) % ENGINES.len();
     }
-    pub(super) fn engine_pill(&self, cx: &Context<Self>) -> impl IntoElement {
-        self.btn(
-            self.ace.display_name(),
-            "lcd-engine",
-            Some(ICE),
-            cx,
-            Self::cycle_engine,
-        )
-    }
     pub(super) fn recent(&self, cx: &Context<Self>) -> gpui::Div {
         let mut strip = row().gap_1().flex_shrink_0();
         for (i, r) in self.v8_runs.iter().enumerate() {
@@ -192,7 +183,7 @@ impl LyraStudio {
                     if r.hook_approved_by_human { "✓" } else { "" }
                 ),
                 format!("recent-{i}"),
-                selected.then_some(ICE),
+                selected.then_some(SELECTED),
                 cx,
                 move |s, _, _| {
                     if let Some(run) = s.v8_runs.get(i).cloned() {
@@ -224,16 +215,21 @@ impl LyraStudio {
     }
     pub(super) fn ai_header_controls(&self, cx: &Context<Self>) -> gpui::Div {
         let local = self.ace.engine == 0;
-        let mut controls = row().gap_1().flex_wrap().child(self.btn(
-            format!("Engine  {}  ›", ENGINES[self.ace.engine]),
-            "engine",
-            None,
-            cx,
-            Self::cycle_engine,
-        ));
+        let mut controls = row()
+            .gap_1()
+            .flex_wrap()
+            .justify_end()
+            .min_w_0()
+            .child(self.btn(
+                format!("Engine  {}  ›", ENGINES[self.ace.engine]),
+                "engine",
+                None,
+                cx,
+                Self::cycle_engine,
+            ));
         if local {
             controls = controls.child(self.btn(
-                format!("Composer  {}  ›", COMPOSERS[self.ace.composer]),
+                format!("Composer  {}  ›", self.ace.display_name()),
                 "composer",
                 None,
                 cx,
@@ -300,7 +296,7 @@ impl LyraStudio {
             controls = controls.child(self.btn(
                 format!("History ({})", self.v8_runs.len()),
                 "toggle-runs",
-                open.then_some(ICE),
+                open.then_some(SELECTED),
                 cx,
                 |s, _, _| {
                     s.ace.show_runs = !s.ace.show_runs;
@@ -424,7 +420,7 @@ impl LyraStudio {
                         d.child(self.btn(
                             "Confirm & Send",
                             "colab-confirm",
-                            Some(M3_SUCCESS),
+                            None,
                             cx,
                             |s, _, cx| s.confirm_job(cx),
                         ))
@@ -635,7 +631,7 @@ impl LyraStudio {
             } else {
                 "preview-action"
             },
-            Some(ICE),
+            active.then_some(SELECTED),
             cx,
             move |s, _, cx| {
                 if active {
@@ -744,7 +740,7 @@ impl LyraStudio {
                 gate = gate.child(self.btn(
                     "Master Match · 0 CU",
                     "master-match",
-                    Some(ICE),
+                    None,
                     cx,
                     move |s, _, cx| {
                         let dir = dir.clone();
@@ -774,7 +770,7 @@ impl LyraStudio {
                     gate = gate.child(self.btn(
                         "Render REAPER Stems",
                         "v8-render-reaper",
-                        Some(ICE),
+                        None,
                         cx,
                         move |s, _, cx| {
                             let repo = root();
@@ -793,7 +789,7 @@ impl LyraStudio {
                     gate = gate.child(self.btn(
                         "Open in REAPER",
                         "v8-open-reaper",
-                        Some(M3_SUCCESS),
+                        None,
                         cx,
                         move |s, _, cx| {
                             let repo = root();

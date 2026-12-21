@@ -54,7 +54,11 @@ pub(super) fn loop_band(a: f32, b: f32) -> gpui::Div {
         )
 }
 
-pub(super) fn arrangement_grid(bars: u32, studio: bool, cx: &Context<LyraStudio>) -> gpui::Div {
+pub(super) fn arrangement_grid(
+    bars: u32,
+    title: Option<&str>,
+    cx: &Context<LyraStudio>,
+) -> gpui::Div {
     let mut ruler = row().flex_1().gap_0().h_full().overflow_hidden();
     let mut grid = row()
         .absolute()
@@ -93,11 +97,17 @@ pub(super) fn arrangement_grid(bars: u32, studio: bool, cx: &Context<LyraStudio>
             .gap_0()
             .bg(rgb(HEADER))
             .h(px(RULER_HEIGHT))
-            .child(m3_caption().pl_3().w(px(TRACK_WIDTH)).child(if studio {
-                "ARRANGEMENT"
-            } else {
-                "TRACKS"
-            }))
+            .child(
+                m3_caption()
+                    .px_2()
+                    .w(px(TRACK_WIDTH))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(title.map_or_else(
+                        || "ARRANGEMENT".to_owned(),
+                        |name| format!("ARRANGEMENT · {name}"),
+                    )),
+            )
             .child(seekable(ruler, cx)),
     )
 }
@@ -319,7 +329,7 @@ impl LyraStudio {
                             self.btn(
                                 format!("{}  {}", (b'A' + (i % 26) as u8) as char, r.name),
                                 format!("region{i}"),
-                                (pos >= start && pos < r.end).then_some(COLORS[i % 7]),
+                                (pos >= start && pos < r.end).then_some(SELECTED),
                                 cx,
                                 move |s, _, _| {
                                     if let Some(p) = &s.player {
@@ -537,7 +547,7 @@ impl LyraStudio {
                             self.btn(
                                 name.clone(),
                                 format!("cue{i}"),
-                                (now >= at && now < *b).then_some(LILAC),
+                                (now >= at && now < *b).then_some(SELECTED),
                                 cx,
                                 move |s, _, _| {
                                     if let Some(p) = &s.player {

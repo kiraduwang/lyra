@@ -8,6 +8,13 @@ pub(super) enum Drawer {
     Ai,
     Mixer,
     Study,
+    Export,
+}
+
+impl Drawer {
+    pub(super) fn studio(self) -> bool {
+        matches!(self, Self::Ai | Self::Study)
+    }
 }
 
 pub(super) fn role(name: &str) -> (u32, &'static str) {
@@ -61,7 +68,7 @@ fn meter(levels: [f32; 2]) -> impl IntoElement {
 
 impl LyraStudio {
     pub(super) fn track_name(&self, i: usize) -> &str {
-        if self.stems.len() == 1 && self.decoded.is_none() && self.mode == StudioMode::Studio {
+        if self.stems.len() == 1 && self.decoded.is_none() && self.drawer.studio() {
             "Reference"
         } else {
             &self.stems[i].name
@@ -149,8 +156,10 @@ impl LyraStudio {
         let name = self.track_name(i);
         let (color, hint) = role(name);
         let mut pads = row().justify_center().gap_1();
-        for (solo, cap, on, accent) in [(false, "M", t.mute, M3_WARNING), (true, "S", t.solo, ICE)]
-        {
+        for (solo, cap, on, accent) in [
+            (false, "Mute", t.mute, M3_WARNING),
+            (true, "Solo", t.solo, ICE),
+        ] {
             pads = pads.child(
                 m3_button(on.then_some(accent))
                     .id(format!("pad-{large}-{i}-{cap}"))
@@ -242,9 +251,6 @@ impl LyraStudio {
             )
             .child(pads)
             .pb_2()
-            .when(large, |d| {
-                d.child(m3_caption().text_center().child("M = Mute     S = Solo"))
-            })
     }
 
     pub(super) fn toggle_pad(&mut self, i: usize, solo: bool) {
@@ -263,11 +269,6 @@ impl LyraStudio {
     }
 
     pub(super) fn inspector_panel(&self, cx: &Context<Self>) -> impl IntoElement {
-        let bpm = if self.visual.bpm > 0. {
-            format!("{:.1}", self.visual.bpm)
-        } else {
-            "—".into()
-        };
         let status = match (self.loop_a, self.loop_b) {
             (Some(_), Some(_)) if self.preview.is_some() => "Paused",
             (Some(_), Some(_)) => "Active",
@@ -275,29 +276,30 @@ impl LyraStudio {
             (None, Some(_)) => "Set A next",
             _ => "Off",
         };
-        let dna = col()
+        let study = col()
             .gap_1()
             .p_2()
             .rounded_md()
-            .bg(rgb(LCD))
+            .bg(rgb(M3_SURFACE_2))
             .border_1()
-            .border_color(rgb(0x314756))
-            .child(label("SESSION DNA", ICE).font_weight(gpui::FontWeight::SEMIBOLD))
-            .children(
-                [
-                    ("BPM", bpm.as_str()),
-                    ("Key", V8_KEYS[self.v8_key_idx]),
-                    ("Meter", V8_METERS[self.v8_meter_idx]),
-                    ("A-B Loop", status),
-                ]
-                .into_iter()
-                .map(|(k, v)| {
-                    row()
-                        .justify_between()
-                        .child(m3_caption().child(k))
-                        .child(label(v.to_owned(), M3_TEXT))
-                }),
-            );
+            .border_color(rgb(M3_OUTLINE))
+            .child(
+                row()
+                    .justify_between()
+                    .child(label("Loop & Study", M3_TEXT).font_weight(gpui::FontWeight::SEMIBOLD))
+                    .when(self.player.is_some(), |d| {
+                        d.child(m3_caption().child(status))
+                    }),
+            )
+            .when(self.player.is_none(), |d| {
+                d.child(m3_caption().child("1. Open · 2. Decode · 3. Create"))
+            })
+            .when(self.player.is_some(), |d| {
+                d.when(self.preview.is_none(), |d| {
+                    d.child(self.loop_controls(row().gap_1(), "strip", cx))
+                })
+                .child(self.speed_button("strip-half", "0.5× Half-Speed", cx))
+            });
         col()
             .id("channel-inspector")
             .overflow_y_scroll()
@@ -313,7 +315,7 @@ impl LyraStudio {
                 col()
                     .p_2()
                     .border_t_4()
-                    .border_color(rgb(ICE))
+                    .border_color(rgb(M3_OUTLINE))
                     .bg(graphite())
                     .child(m3_title().child("Reference"))
                     .child(
@@ -325,7 +327,7 @@ impl LyraStudio {
                 self.strip(self.selected, gains(&self.stems)[self.selected], true, cx)
             })
             .child(div().flex_1())
-            .child(dna.flex_shrink_0())
+            .child(study.flex_shrink_0())
     }
 
     pub(super) fn study_grid(
@@ -371,27 +373,34 @@ impl LyraStudio {
     }
 
     pub(super) fn drawer_panel(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let mut tabs = row().gap_0().p(px(3.)).rounded_md().bg(rgb(LCD));
+        let mut tabs = row()
+            .flex_shrink_0()
+            .gap_0()
+            .p(px(3.))
+            .rounded_md()
+            .bg(rgb(LCD));
         for (tab, title) in [
             (Drawer::Ai, "AI Studio"),
             (Drawer::Mixer, "Mixer"),
             (Drawer::Study, "Notes & Chords"),
+            (Drawer::Export, "Export"),
         ] {
             tabs = tabs.child(self.btn(
                 title,
                 title,
-                (self.drawer == tab).then_some(ICE),
+                (self.drawer == tab).then_some(SELECTED),
                 cx,
                 move |s, w, cx| {
-                    s.drawer = tab;
-                    if tab == Drawer::Ai {
-                        s.mode = StudioMode::Studio;
+                    if !tab.studio() {
+                        s.stop_preview();
                     }
+                    s.drawer = tab;
                     w.focus(&s.focus, cx);
                 },
             ));
         }
         let content = match self.drawer {
+            Drawer::Export => self.export_panel(cx),
             Drawer::Ai => self.v8_workspace(window, cx),
             Drawer::Study => self.decoded.as_ref().map_or_else(
                 || {
@@ -430,6 +439,9 @@ impl LyraStudio {
                     .child(div().flex_1())
                     .when(self.drawer == Drawer::Ai, |d| {
                         d.child(self.ai_header_controls(cx))
+                    })
+                    .when(!self.drawer.studio() && !self.stems.is_empty(), |d| {
+                        d.child(self.mix_controls(cx))
                     }),
             )
             .child(
@@ -449,6 +461,15 @@ impl LyraStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_are_confined_to_studio_drawers() {
+        assert!(Drawer::Ai.studio());
+        assert!(Drawer::Study.studio());
+        assert!(!Drawer::Mixer.studio());
+        assert!(!Drawer::Export.studio());
+    }
+
     #[test]
     fn fader_is_continuous_and_clamped() {
         assert_eq!(fader_db(-1.), 6.);

@@ -9,10 +9,10 @@ pub const COLORS: [u32; 7] = [
 pub const STEPS: [u32; 4] = [0x2DD4BF, 0x3B82F6, 0x6366F1, 0xA855F7];
 pub const M3_BG: u32 = 0x0D1017;
 pub const M3_SURFACE_1: u32 = 0x121721;
-pub const M3_SURFACE_2: u32 = 0x242C3A;
-pub const M3_SURFACE_3: u32 = 0x303C50;
-pub const M3_OUTLINE: u32 = 0x3A4154;
-pub const M3_OUTLINE_SOFT: u32 = 0x2C313C;
+pub const M3_SURFACE_2: u32 = 0x181E29;
+pub const M3_SURFACE_3: u32 = 0x263142;
+pub const M3_OUTLINE: u32 = 0x2A3342;
+pub const M3_OUTLINE_SOFT: u32 = M3_OUTLINE;
 
 pub const M3_PRIMARY: u32 = 0x22D3EE;
 pub const M3_ON_PRIMARY: u32 = 0x07232D;
@@ -48,8 +48,11 @@ pub fn m3_caption() -> Div {
     div().text_size(px(12.)).text_color(rgb(M3_TEXT_MUTED))
 }
 
+pub const SELECTED: u32 = M3_SURFACE_3;
+
 pub fn m3_button(accent: Option<u32>) -> Div {
     let (bg, fg, border) = match accent {
+        Some(SELECTED) => (SELECTED, 0xFFFFFF, M3_OUTLINE),
         Some(M3_PRIMARY) => (M3_PRIMARY, M3_ON_PRIMARY, M3_PRIMARY),
         Some(color) => (color, M3_BG, color),
         None => (M3_SURFACE_2, M3_TEXT, M3_OUTLINE),
@@ -70,11 +73,23 @@ pub fn m3_button(accent: Option<u32>) -> Div {
         .text_color(rgb(fg))
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::MEDIUM)
+        .when(accent == Some(SELECTED), |d| {
+            d.relative().child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_2()
+                    .right_2()
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(rgb(M3_PRIMARY)),
+            )
+        })
         .hover(move |s| {
-            if accent.is_some() {
+            if accent.is_some() && accent != Some(SELECTED) {
                 s.bg(rgb(0xD3E3FD)).border_color(rgb(0xD3E3FD))
             } else {
-                s.bg(rgb(M3_SURFACE_3)).border_color(rgb(M3_PRIMARY))
+                s.bg(rgb(M3_SURFACE_3)).border_color(rgb(0x43536A))
             }
         })
 }
