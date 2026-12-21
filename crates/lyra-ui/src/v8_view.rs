@@ -565,6 +565,7 @@ impl LyraStudio {
             self.title.clone()
         };
         let prompt_s = self.text.clone();
+        let bpm = self.decoded.as_ref().map(|study| study.bpm);
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -587,7 +588,7 @@ impl LyraStudio {
                     strength,
                     target_meter: meter_s,
                     target_key: key_s,
-                    target_bpm: None,
+                    target_bpm: bpm,
                 };
                 Ok(Done::V8Complete(v8_bridge::run_v8_colab_approved(
                     &repo, &req,
